@@ -1064,8 +1064,9 @@ export default function SeriesOverview() {
     return memberList.filter((m) => !m.isCurrentUser);
   }, [memberList]);
 
-  // Total count of joined learners: strictly the real number of joined users
+  // Total count of joined learners: uses server joinedCount (accurate even when joinedBy is capped at 30)
   const totalJoinedCount = useMemo(() => {
+    const serverCount = Number((seriesData as any)?.joinedCount) || 0;
     const rawJoined = seriesData?.joinedBy;
     if (Array.isArray(rawJoined)) {
       const currentUserId = user?._id ? String(user._id) : null;
@@ -1074,13 +1075,11 @@ export default function SeriesOverview() {
       );
 
       // If user is currently joined locally but not yet present in rawJoined array
-      if (isJoined && !userInRaw) {
-        return rawJoined.length + 1;
-      }
-      return rawJoined.length;
+      const arrayCount = isJoined && !userInRaw ? rawJoined.length + 1 : rawJoined.length;
+      return Math.max(serverCount, arrayCount);
     }
-    return isJoined ? 1 : 0;
-  }, [seriesData?.joinedBy, isJoined, user?._id]);
+    return Math.max(serverCount, isJoined ? 1 : 0);
+  }, [(seriesData as any)?.joinedCount, seriesData?.joinedBy, isJoined, user?._id]);
 
   if (!seriesData && !isConnected) {
     return (
