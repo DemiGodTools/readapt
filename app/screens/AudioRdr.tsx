@@ -1342,9 +1342,18 @@ const AudioPlayerScreen = ({ route }: Props) => {
                 (typeof cleanPrev?.likes === "number" ? cleanPrev.likes : undefined) ??
                 downloaded.likes ??
                 0;
+              const prevComments =
+                typeof (cleanPrev as any)?.commentsCount === "number"
+                  ? (cleanPrev as any).commentsCount
+                  : typeof (cleanPrev as any)?.comments === "number"
+                  ? (cleanPrev as any).comments
+                  : Array.isArray((cleanPrev as any)?.comments)
+                  ? (cleanPrev as any).comments.length
+                  : undefined;
               const bestComments =
                 cachedStats?.commentsCount ??
-                (cleanPrev ? resolveCommentsCount(cleanPrev) : undefined) ??
+                prevComments ??
+                (downloaded as any).commentsCount ??
                 downloaded.comments ??
                 0;
               return {
@@ -1923,9 +1932,18 @@ const AudioPlayerScreen = ({ route }: Props) => {
             (typeof cleanPrev?.likes === "number" ? cleanPrev.likes : undefined) ??
             downloaded.likes ??
             0;
+          const prevComments =
+            typeof (cleanPrev as any)?.commentsCount === "number"
+              ? (cleanPrev as any).commentsCount
+              : typeof (cleanPrev as any)?.comments === "number"
+              ? (cleanPrev as any).comments
+              : Array.isArray((cleanPrev as any)?.comments)
+              ? (cleanPrev as any).comments.length
+              : undefined;
           const bestComments =
             cachedStats?.commentsCount ??
-            (cleanPrev ? resolveCommentsCount(cleanPrev) : undefined) ??
+            prevComments ??
+            (downloaded as any).commentsCount ??
             downloaded.comments ??
             0;
           return {

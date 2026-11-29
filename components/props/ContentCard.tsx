@@ -190,11 +190,14 @@ const ContentCard = memo(
       ? finalBookData.likes
       : 0;
 
-    const commentsCount = Array.isArray(finalBookData.comments)
-      ? finalBookData.comments.length
-      : typeof finalBookData.comments === "number"
-      ? finalBookData.comments
-      : 0;
+    const commentsCount =
+      typeof finalBookData.commentsCount === "number"
+        ? finalBookData.commentsCount
+        : Array.isArray(finalBookData.comments)
+        ? finalBookData.comments.length
+        : typeof finalBookData.comments === "number"
+        ? finalBookData.comments
+        : 0;
 
     const effectiveLiked =
       likeOverride?.liked ?? (cachedLike !== undefined ? cachedLike.liked : isItemLiked);

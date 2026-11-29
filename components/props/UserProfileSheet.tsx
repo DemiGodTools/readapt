@@ -181,42 +181,44 @@ export default function UserProfileSheet({
     "";
   const lookupKey = rawKey.replace(/^@+/, "").trim();
 
+  const initialUserRef = useRef(initialUser);
+  initialUserRef.current = initialUser;
+
   useEffect(() => {
     if (!visible || !lookupKey) {
       if (!visible) setProfile(null);
       return;
     }
 
-    // 1. Instant RAM Cache hit (0ms paint)
+    // 1. Instant RAM Cache hit (0ms paint), followed by background SWR revalidation
     const cached =
       profileClientCache.get(lookupKey.toLowerCase()) ||
       profileClientCache.get(lookupKey);
-    const isCacheFresh = cached && Date.now() - cached.timestamp < CACHE_TTL_MS;
+    const seedUser = initialUserRef.current;
 
     if (cached) {
       setProfile(cached.data);
-      if (isCacheFresh) return; // Zero network call, zero DB hammering
-    } else if (initialUser) {
+    } else if (seedUser) {
       // Paint initial known data immediately with 0ms delay while background fetching
       const initIsPrivate = Boolean(
-        initialUser.isPrivate || initialUser.visibility === "Private"
+        seedUser.isPrivate || seedUser.visibility === "Private"
       );
       setProfile({
-        _id: initialUser._id || "",
-        name: initialUser.name || "Reader",
-        userId: (initialUser.userId || initialUser.handle || "reader").replace(/^@+/, "").trim(),
-        image: initialUser.image || "",
-        bio: initialUser.bio || "",
-        profession: initialUser.profession || "",
+        _id: seedUser._id || "",
+        name: seedUser.name || "Reader",
+        userId: (seedUser.userId || seedUser.handle || "reader").replace(/^@+/, "").trim(),
+        image: seedUser.image || "",
+        bio: seedUser.bio || "",
+        profession: seedUser.profession || "",
         visibility: initIsPrivate ? "Private" : "Public",
         isPrivate: initIsPrivate,
-        streak: Number(initialUser.streak ?? 0),
-        isCompletedToday: Boolean(initialUser.isCompletedToday),
+        streak: Number(seedUser.streak ?? 0),
+        isCompletedToday: Boolean(seedUser.isCompletedToday),
         joinedSeries: null,
       });
     }
 
-    // 2. Fetch fresh profile from server
+    // 2. Always fetch fresh profile from server (Stale-While-Revalidate)
     if (abortControllerRef.current) abortControllerRef.current.abort();
     const controller = new AbortController();
     abortControllerRef.current = controller;
@@ -229,7 +231,7 @@ export default function UserProfileSheet({
         try {
           res = await api.get(`/profile/${encodeURIComponent(lookupKey)}`, {
             signal: controller.signal,
-            timeout: 6000,
+            timeout: 12000,
           });
         } catch (apiErr: any) {
           if (apiErr?.name === "CanceledError" || apiErr?.message === "canceled") return;
@@ -240,7 +242,7 @@ export default function UserProfileSheet({
                 `${LOCAL_API_BASE}/user/profile/${encodeURIComponent(lookupKey)}`,
                 {
                   signal: controller.signal,
-                  timeout: 5000,
+                  timeout: 8000,
                 }
               );
             } catch (_) {}
@@ -275,7 +277,7 @@ export default function UserProfileSheet({
     return () => {
       controller.abort();
     };
-  }, [visible, lookupKey, initialUser]);
+  }, [visible, lookupKey]);
 
   if (!visible) return null;
 
@@ -291,8 +293,8 @@ export default function UserProfileSheet({
       ? initialUser.image.trim()
       : "";
 
-  const displayProfession = profile?.profession || initialUser?.profession || "";
-  const displayBio = profile?.bio || initialUser?.bio || "";
+  const displayProfession = profile?.profession ?? initialUser?.profession ?? "";
+  const displayBio = profile?.bio ?? initialUser?.bio ?? "";
   const streakCount = profile?.streak ?? initialUser?.streak ?? 0;
   const isCompletedToday = Boolean(
     profile ? profile.isCompletedToday : initialUser?.isCompletedToday

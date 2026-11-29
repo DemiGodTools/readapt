@@ -2130,9 +2130,9 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
                   ...list[idx].content,
                   ...freshData,
                   questions: freshQuestions,
-                  comments: Array.isArray(freshData.comments)
-                    ? freshData.comments.length
-                    : 0,
+                  comments: resolveCommentsCount(freshData, 0),
+                  commentsCount: resolveCommentsCount(freshData, 0),
+                  qnaCommentsCount: resolveQnaCommentsCount(freshData, 0),
                   category:
                     freshData.category?.name || freshData.category?._id || "",
                 } as any;

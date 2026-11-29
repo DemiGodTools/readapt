@@ -511,9 +511,13 @@ const CommentsDrawer = ({
     const fallbackInit = initialCommentsRef.current;
     if (commentsMemoryCache.has(cacheKey)) {
       const memory = stripTempComments(commentsMemoryCache.get(cacheKey) || []);
-      commentsMemoryCache.set(cacheKey, memory);
-      setComments(memory);
-      setLoading(false);
+      if (memory.length > 0) {
+        commentsMemoryCache.set(cacheKey, memory);
+        setComments(memory);
+        setLoading(false);
+      } else {
+        setLoading(true);
+      }
     } else if (Array.isArray(fallbackInit) && fallbackInit.length > 0) {
       const valid = stripTempComments(fallbackInit);
       if (valid.length > 0) {
@@ -527,24 +531,17 @@ const CommentsDrawer = ({
       setLoading(true);
       AsyncStorage.getItem(`${COMMENTS_STORAGE_PREFIX}${cacheKey}`)
         .then((raw) => {
-          if (!mountedRef.current) return;
-          if (!raw) {
-            setLoading(false);
-            return;
-          }
+          if (!mountedRef.current || !raw) return;
           const parsed = JSON.parse(raw);
-          if (!Array.isArray(parsed)) {
-            setLoading(false);
-            return;
-          }
+          if (!Array.isArray(parsed)) return;
           const valid = stripTempComments(parsed);
-          commentsMemoryCache.set(cacheKey, valid);
-          setComments(valid);
-          setLoading(false);
+          if (valid.length > 0) {
+            commentsMemoryCache.set(cacheKey, valid);
+            setComments(valid);
+            setLoading(false);
+          }
         })
-        .catch(() => {
-          if (mountedRef.current) setLoading(false);
-        });
+        .catch(() => {});
     }
   }, [visible, chapterId, isQuestion]);
 
@@ -669,27 +666,12 @@ const CommentsDrawer = ({
 
       if (controller.signal.aborted || !mountedRef.current) return;
 
-      let freshComments = res?.data?.data ?? res?.data?.comments;
+      const freshComments = res?.data?.data ?? res?.data?.comments;
       const serverHasMore = Boolean(res?.data?.hasMore);
       const serverNextCursor =
         typeof res?.data?.nextCursor === "string" ? res.data.nextCursor : null;
       const serverTotal =
         typeof res?.data?.total === "number" ? res.data.total : null;
-
-      // Fallback ONLY for legacy backends where /chapter/comment returns non-array
-      if (!Array.isArray(freshComments) && !append && !controller.signal.aborted) {
-        const legacy = await api
-          .get(`/chapter/${chapterId}`, {
-            headers,
-            timeout: 15000,
-            signal: controller.signal,
-          })
-          .catch(() => null);
-        if (controller.signal.aborted || !mountedRef.current) return;
-        freshComments = isQuestion
-          ? legacy?.data?.data?.qnaComments
-          : legacy?.data?.data?.comments;
-      }
 
       if (Array.isArray(freshComments)) {
         const valid = stripTempComments(freshComments);
@@ -728,8 +710,7 @@ const CommentsDrawer = ({
           updateTotalCount(Math.max(valid.length, totalCountRef.current));
         }
       } else if (!append && !hasKnownData) {
-        commentsMemoryCache.set(cacheKey, []);
-        setComments([]);
+        // Network failed or timed out without returning a valid array: do NOT poison cache with []
         setHasMore(false);
         nextCursorRef.current = null;
       }
