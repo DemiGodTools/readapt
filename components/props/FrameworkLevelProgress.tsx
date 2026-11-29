@@ -230,11 +230,14 @@ export default function FrameworkLevelProgress({
   // Questions calculation
   const totalQuestions = useMemo(() => {
     if (propQuestions && propQuestions.length > 0) return propQuestions.length;
+    if (typeof currentChapter?.questionsCount === "number" && currentChapter.questionsCount > 0) {
+      return currentChapter.questionsCount;
+    }
     if (Array.isArray(currentChapter?.questions) && currentChapter.questions.length > 0) {
       return currentChapter.questions.length;
     }
     return 5;
-  }, [propQuestions, currentChapter?.questions]);
+  }, [propQuestions, currentChapter?.questions, currentChapter?.questionsCount]);
 
   // Attempted questions calculation
   const answeredQuestions = useMemo(() => {
@@ -246,6 +249,7 @@ export default function FrameworkLevelProgress({
     const qList = propQuestions || currentChapter?.questions || [];
     if (Array.isArray(qList)) {
       qList.forEach((q: any) => {
+        if (!q || typeof q !== "object") return;
         const qText = q?.question || q?.title;
         if (qText && userAttempts.some((att) => att.question === qText)) {
           count++;

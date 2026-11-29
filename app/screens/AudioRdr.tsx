@@ -42,6 +42,7 @@ import ContentCard from "../../components/props/ContentCard";
 import CachedImage from "../../components/props/CachedImage";
 import { IChapter } from "../../types/Chapter";
 import PopButton from "../../components/props/PopButton";
+import { extractValidQuestions, getExpectedQnaCount } from "../../lib/questionUtils";
 import {
   useGlobalAudio,
   getTrackId,
@@ -1394,6 +1395,8 @@ const AudioPlayerScreen = ({ route }: Props) => {
   const [userAnswersMap, setUserAnswersMap] = useState<Record<string, { selectedIndex: number; isCorrect: boolean }>>({});
 
   useEffect(() => {
+    setQuestions(null);
+    setCurrentQnaIndex(0);
     setSolvedIds(new Set());
     setUserAnswersMap({});
     if (!chapterId) return;
@@ -1786,14 +1789,15 @@ const AudioPlayerScreen = ({ route }: Props) => {
   const fetchQuestions = useCallback(async () => {
     if (!chapterId) return;
 
-    // 1. Instant RAM / Offline cache check
+    // 1. Instant RAM / Offline cache check (strictly validate populated objects, ignore raw ObjectId strings)
+    const validInitQs = extractValidQuestions(initialData?.questions);
+    const validBookQs = extractValidQuestions(book?.questions);
     const initialQs =
-      (Array.isArray(initialData?.questions) && initialData.questions.length > 0
-        ? initialData.questions
-        : null) ||
-      (Array.isArray(book?.questions) && book.questions.length > 0
-        ? book.questions
-        : null);
+      validInitQs.length > 0
+        ? validInitQs
+        : validBookQs.length > 0
+          ? validBookQs
+          : null;
 
     if (initialQs) {
       setQuestions(initialQs);
@@ -1804,8 +1808,9 @@ const AudioPlayerScreen = ({ route }: Props) => {
     setIsQnaLoading(true);
     try {
       const downloaded = await getSingleDownloaded(chapterId);
-      if (downloaded && Array.isArray(downloaded.questions) && downloaded.questions.length > 0) {
-        setQuestions(downloaded.questions);
+      const validDlQs = extractValidQuestions(downloaded?.questions);
+      if (validDlQs.length > 0) {
+        setQuestions(validDlQs);
         setIsQnaLoading(false);
         return;
       }
@@ -1814,8 +1819,9 @@ const AudioPlayerScreen = ({ route }: Props) => {
       if (cachedQuestionsRaw) {
         try {
           const parsed = JSON.parse(cachedQuestionsRaw);
-          if (Array.isArray(parsed) && parsed.length > 0) {
-            setQuestions(parsed);
+          const validCachedQs = extractValidQuestions(parsed);
+          if (validCachedQs.length > 0) {
+            setQuestions(validCachedQs);
             setIsQnaLoading(false);
             return;
           }
@@ -1825,24 +1831,27 @@ const AudioPlayerScreen = ({ route }: Props) => {
       // 2. Network fetch if online
       if (isConnected) {
         const res = await api.get(`/question/by-chapter/${chapterId}`, { timeout: 12000 }).catch(() => null);
-        let freshQs: any[] | null = null;
-        if (res?.data?.data && Array.isArray(res.data.data)) {
-          freshQs = res.data.data;
-        } else if (res?.data?.questions && Array.isArray(res.data.questions)) {
-          freshQs = res.data.questions;
-        }
+        const rawFresh =
+          Array.isArray(res?.data?.data)
+            ? res.data.data
+            : Array.isArray(res?.data?.questions)
+              ? res.data.questions
+              : null;
+        const freshQs = rawFresh ? extractValidQuestions(rawFresh) : null;
 
         if (freshQs) {
           setQuestions(freshQs);
-          AsyncStorage.setItem(`@chapter_questions_${chapterId}`, JSON.stringify(freshQs)).catch(() => {});
-          if (downloaded) {
-            updateDownloadedChapterMetadata(chapterId, { questions: freshQs }).catch(() => {});
+          if (freshQs.length > 0) {
+            AsyncStorage.setItem(`@chapter_questions_${chapterId}`, JSON.stringify(freshQs)).catch(() => {});
+            if (downloaded) {
+              updateDownloadedChapterMetadata(chapterId, { questions: freshQs }).catch(() => {});
+            }
           }
           return;
         }
       }
 
-      // If no questions found anywhere, set empty array so empty state shows instantly
+      // If no questions found anywhere, set empty array so empty state shows cleanly
       setQuestions([]);
     } catch (_) {
       setQuestions([]);
@@ -2818,17 +2827,26 @@ const AudioPlayerScreen = ({ route }: Props) => {
                   onPress={() => {
                     triggerTactileHaptic("light");
                     setShowQnaModal(true);
+                    if ((!questions || questions.length === 0) && !isQnaLoading) {
+                      void fetchQuestions();
+                    }
                   }}
                 >
                   <View style={styles.controlItem}>
                     <Feather name="help-circle" size={22} color="#e5e7eb" />
-                    {questions && questions.length > 0 ? (
-                      <View style={styles.qnaCountBadge}>
-                        <Text style={styles.qnaCountBadgeText}>
-                          {questions.length}
-                        </Text>
-                      </View>
-                    ) : null}
+                    {(() => {
+                      const badgeCount =
+                        questions && questions.length > 0
+                          ? questions.length
+                          : getExpectedQnaCount(book || initialData);
+                      return badgeCount > 0 ? (
+                        <View style={styles.qnaCountBadge}>
+                          <Text style={styles.qnaCountBadgeText}>
+                            {badgeCount}
+                          </Text>
+                        </View>
+                      ) : null;
+                    })()}
                   </View>
                 </PopButton>
               </View>
@@ -2848,7 +2866,12 @@ const AudioPlayerScreen = ({ route }: Props) => {
                 : (route?.params as any)?.seriesId || undefined
             }
             questions={questions || undefined}
-            onOpenQna={() => setShowQnaModal(true)}
+            onOpenQna={() => {
+              setShowQnaModal(true);
+              if ((!questions || questions.length === 0) && !isQnaLoading) {
+                void fetchQuestions();
+              }
+            }}
             onOpenNextLevel={handleOpenNextLevel}
           />
         ) : isSeriesContent ? (
@@ -3404,11 +3427,7 @@ const AudioPlayerScreen = ({ route }: Props) => {
                           question={item}
                           index={index}
                           total={questions.length}
-                          qnaCommentCount={
-                            Array.isArray((book as any)?.qnaComments)
-                              ? (book as any).qnaComments.length
-                              : 0
-                          }
+                          qnaCommentCount={resolveQnaCommentsCount(book)}
                           initialAnswer={userAnswersMap[String(item._id)]}
                           onCommentClick={() => {
                             setCommentedQueId(item._id);

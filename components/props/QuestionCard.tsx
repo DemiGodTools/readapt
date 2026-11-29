@@ -89,6 +89,12 @@ const QuestionCard = ({
       setShowExplanation(true);
       explanationOpacity.setValue(1);
       explanationTranslateY.setValue(0);
+    } else {
+      setSelectedIndex(null);
+      setIsCorrect(null);
+      setShowExplanation(false);
+      explanationOpacity.setValue(0);
+      explanationTranslateY.setValue(15);
     }
   }, [initialAnswer]);
 

@@ -1976,10 +1976,15 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
         if (!mountedLocalUri) {
           const downloaded = await getSingleDownloaded(targetId);
           if (downloaded) {
-            if (!isCancelledRef?.current)
+            if (!isCancelledRef?.current) {
               setBook(
                 (prev) => prev || (downloaded as unknown as BookPopulated)
               );
+              const dlQs = extractValidQuestions((downloaded as any).questions);
+              if (dlQs.length > 0) {
+                setQuestions((prev) => (prev && prev.length > 0 ? prev : dlQs));
+              }
+            }
             const dlUri = (downloaded as any).localUri || downloaded.media;
             if (dlUri && dlUri.startsWith("file://")) {
               const dlInfo = await FileSystem.getInfoAsync(dlUri);
@@ -2013,6 +2018,18 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
               setPdfPath(cachedUri);
             }
           });
+        }
+        if (!isConnected) {
+          const cachedQsRaw = await AsyncStorage.getItem(`@chapter_questions_${targetId}`).catch(() => null);
+          if (cachedQsRaw && !isCancelledRef?.current) {
+            try {
+              const parsedQs = extractValidQuestions(JSON.parse(cachedQsRaw));
+              if (parsedQs.length > 0) {
+                setQuestions((prev) => (prev && prev.length > 0 ? prev : parsedQs));
+              }
+            } catch {}
+          }
+          return;
         }
       } catch (e) {}
 
@@ -2168,7 +2185,7 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
 
   const handleOpenQnaModal = useCallback(async () => {
     setShowQnaPanel(true);
-    if (questions === null && activeChapterId) {
+    if ((!questions || questions.length === 0) && activeChapterId && !isQnaLoading) {
       setIsQnaLoading(true);
       try {
         const resolved = await resolveQuestionsFallback(
@@ -2185,6 +2202,7 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
   }, [
     questions,
     activeChapterId,
+    isQnaLoading,
     book?.questions,
     resolveQuestionsFallback,
   ]);
@@ -2226,7 +2244,8 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
       max: incomingPage + BUFFER_LOOKAHEAD_PAGES,
     };
     const initialValidQs = extractValidQuestions(initialBookParam?.questions);
-    setQuestions(initialValidQs.length > 0 ? initialValidQs : initialBookParam ? [] : null);
+    setQuestions(initialValidQs.length > 0 ? initialValidQs : null);
+    setCurrentQnaIndex(0);
     setShowQnaPanel(false);
     setSolvedIds(new Set());
     setUserAnswersMap({});
@@ -3443,7 +3462,7 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
                     : (route?.params as any)?.seriesId || undefined
                 }
                 questions={questions || undefined}
-                onOpenQna={() => setShowQnaPanel(true)}
+                onOpenQna={handleOpenQnaModal}
                 onOpenNextLevel={handleOpenNextLevel}
               />
             ) : isSeriesContent ? (
@@ -4171,11 +4190,7 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
                               question={item}
                               index={index}
                               total={questions.length}
-                              qnaCommentCount={
-                                Array.isArray(book?.qnaComments)
-                                  ? book.qnaComments.length
-                                  : 0
-                              }
+                              qnaCommentCount={resolveQnaCommentsCount(book)}
                               initialAnswer={userAnswersMap[String(item._id)]}
                               onCommentClick={() => {
                                 setCommentedQueId(item._id);
