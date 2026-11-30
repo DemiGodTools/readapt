@@ -1,7 +1,6 @@
 import { StatusBar } from "expo-status-bar";
 import {
   Platform,
-  StatusBar as RNStatusBar,
   StyleSheet,
   View,
 } from "react-native";
@@ -19,8 +18,7 @@ import { ErrorBoundary } from "./components/props/ErrorBoundary";
 export default function App() {
   useEffect(() => {
     if (Platform.OS === "android") {
-      RNStatusBar.setTranslucent(false);
-      NavigationBar.setStyle("dark");
+      NavigationBar.setButtonStyleAsync("light").catch(() => {});
     }
   }, []);
 

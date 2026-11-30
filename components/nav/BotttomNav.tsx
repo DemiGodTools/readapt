@@ -351,7 +351,7 @@ const MD3TabBar = ({
           isTablet && styles.navContainerTablet,
           {
             paddingBottom: Math.max(insets.bottom, 8),
-            height: 66 + Math.max(insets.bottom, 8),
+            minHeight: 66 + Math.max(insets.bottom, 8),
           },
         ]}
       >

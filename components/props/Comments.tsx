@@ -13,7 +13,9 @@ import {
   ActivityIndicator,
   Keyboard,
   Vibration,
+  useWindowDimensions,
 } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { FlashList } from "@shopify/flash-list";
 import {
   Gesture,
@@ -218,12 +220,12 @@ const CommentRow = memo(
             <TouchableOpacity
               activeOpacity={0.75}
               onPress={() => onPressProfile(author)}
-              style={{ flexDirection: "row", alignItems: "center", gap: 5 }}
+              style={{ flexDirection: "row", alignItems: "center", gap: 5, flexShrink: 1 }}
             >
-              <Text style={[styles.userName, isThisPosting && styles.textSubtleGray]}>
+              <Text style={[styles.userName, isThisPosting && styles.textSubtleGray]} numberOfLines={1}>
                 {author.name}
               </Text>
-              <Text style={styles.userHandle}>@{author.handle}</Text>
+              <Text style={styles.userHandle} numberOfLines={1}>@{author.handle}</Text>
             </TouchableOpacity>
             <Text style={styles.commentDate}>
               {isThisPosting ? "Posting..." : formatDate(item.createdAt)}
@@ -340,6 +342,13 @@ const CommentsDrawer = ({
   onCommentsUpdated,
   onCommentCountChange,
 }: Props) => {
+  const insets = useSafeAreaInsets();
+  const { height: winHeight } = useWindowDimensions();
+  const baseWindowHeightRef = useRef(winHeight);
+  if (winHeight > baseWindowHeightRef.current) {
+    baseWindowHeightRef.current = winHeight;
+  }
+
   const { accessToken } = useAuth();
   const { user, reload: reloadUser } = useUser() as any;
   const { showToast } = useToast();
@@ -574,29 +583,35 @@ const CommentsDrawer = ({
   }, [visible, chapterId, isQuestion]);
 
   useEffect(() => {
-    const showEvent = Platform.OS === "ios" ? "keyboardWillShow" : "keyboardDidShow";
-    const hideEvent = Platform.OS === "ios" ? "keyboardWillHide" : "keyboardDidHide";
+    if (Platform.OS === "ios") {
+      // iOS is handled by KeyboardAvoidingView (behavior="padding"); avoid double-offset
+      keyboardOffset.value = 0;
+      return;
+    }
 
-    const showListener = Keyboard.addListener(showEvent, (e) => {
-      keyboardOffset.value = withTiming(e.endCoordinates.height, {
-        duration: Platform.OS === "ios" ? e.duration : 180,
-      });
+    const showListener = Keyboard.addListener("keyboardDidShow", (e) => {
+      const kbHeight = e?.endCoordinates?.height || 0;
+      const currentH = Dimensions.get("window").height;
+      const shrankBy = baseWindowHeightRef.current - currentH;
+      // Only apply manual offset on Android if adjustResize did not shrink the window (edge-to-edge)
+      const needed =
+        shrankBy > kbHeight * 0.5 ? 0 : Math.max(0, kbHeight - insets.bottom);
+      keyboardOffset.value = withTiming(needed, { duration: 180 });
     });
 
-    const hideListener = Keyboard.addListener(hideEvent, () => {
-      keyboardOffset.value = withTiming(0, {
-        duration: Platform.OS === "ios" ? 200 : 180,
-      });
+    const hideListener = Keyboard.addListener("keyboardDidHide", () => {
+      keyboardOffset.value = withTiming(0, { duration: 180 });
     });
 
     return () => {
       showListener.remove();
       hideListener.remove();
     };
-  }, []);
+  }, [insets.bottom, keyboardOffset]);
 
   const inputAnimatedStyle = useAnimatedStyle(() => ({
     marginBottom: keyboardOffset.value,
+    paddingBottom: Math.max(insets.bottom, Platform.OS === "ios" ? 28 : 16),
   }));
 
   const floatingMenuAnimatedStyle = useAnimatedStyle(() => ({
@@ -1506,7 +1521,13 @@ const CommentsDrawer = ({
           </Animated.View>
 
           <GestureDetector gesture={confirmPanGesture}>
-            <Animated.View style={[styles.confirmSheet, confirmSheetAnimatedStyle]}>
+            <Animated.View
+              style={[
+                styles.confirmSheet,
+                confirmSheetAnimatedStyle,
+                { paddingBottom: Math.max(insets.bottom, 20) },
+              ]}
+            >
               <View style={styles.confirmDragHandleArea}>
                 <View style={styles.confirmDragHandle} />
               </View>
@@ -1872,7 +1893,7 @@ const styles = StyleSheet.create({
     left: 0,
     right: 0,
     bottom: 0,
-    height: CONFIRM_SHEET_HEIGHT,
+    minHeight: CONFIRM_SHEET_HEIGHT,
     backgroundColor: "#141416",
     borderTopLeftRadius: 24,
     borderTopRightRadius: 24,

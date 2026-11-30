@@ -422,7 +422,10 @@ export default function AllSeries() {
           keyExtractor={(item: any, index: number) => String(item?._id ?? index)}
           renderItem={renderCard}
           numColumns={3}
-          contentContainerStyle={styles.listContent}
+          contentContainerStyle={[
+            styles.listContent,
+            { paddingBottom: Math.max(insets.bottom + 32, 40) },
+          ]}
           showsVerticalScrollIndicator={false}
           refreshControl={
             <RefreshControl
@@ -452,7 +455,13 @@ export default function AllSeries() {
           </Animated.View>
 
           {/* Draggable Panel */}
-          <Animated.View style={[styles.sheetPanel, panelAnimatedStyle]}>
+          <Animated.View
+            style={[
+              styles.sheetPanel,
+              panelAnimatedStyle,
+              { paddingBottom: Math.max(insets.bottom + 16, 24) },
+            ]}
+          >
             <GestureDetector gesture={panGesture}>
               <View style={styles.sheetHandleArea}>
                 <View style={styles.sheetHandle} />

@@ -23,6 +23,7 @@ import Animated, {
   Extrapolation,
 } from "react-native-reanimated";
 import pallete from "../../lib/Colors";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 const { height: SCREEN_HEIGHT } = Dimensions.get("window");
 
@@ -51,6 +52,7 @@ const UpgradeSheet = ({
   subtitle,
   children,
 }: Props) => {
+  const insets = useSafeAreaInsets();
   const [sheetOpen, setSheetOpen] = useState(false);
   const sheetOpenRef = useRef(false);
 
@@ -145,7 +147,13 @@ const UpgradeSheet = ({
         </Animated.View>
 
         {/* Sheet */}
-        <Animated.View style={[styles.panel, panelAnimatedStyle]}>
+        <Animated.View
+          style={[
+            styles.panel,
+            panelAnimatedStyle,
+            { paddingBottom: Math.max(insets.bottom + 16, 28) },
+          ]}
+        >
           <GestureDetector gesture={panGesture}>
             <View>
               <View style={styles.grabberArea}>

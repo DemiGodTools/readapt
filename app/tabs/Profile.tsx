@@ -1624,7 +1624,7 @@ const ProfileScreen = () => {
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: "#050505" },
   centered: { alignItems: "center", justifyContent: "center", paddingHorizontal: 24 },
-  scrollContent: { paddingBottom: 36 },
+  scrollContent: { paddingBottom: 110 },
 
   identityRow: {
     flexDirection: "row",
@@ -1923,7 +1923,8 @@ const styles = StyleSheet.create({
   actionRow: {
     flexDirection: "row",
     alignItems: "center",
-    height: 62,
+    minHeight: 62,
+    paddingVertical: 12,
     paddingHorizontal: 18,
     borderRadius: 16,
     backgroundColor: "rgba(255,255,255,0.045)",

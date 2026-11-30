@@ -4048,6 +4048,7 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
                 flex: 1,
                 backgroundColor: "#08090a",
                 paddingTop: insets.top + 8,
+                paddingBottom: insets.bottom,
               }}
             >
               <View style={styles.qnaHeader}>

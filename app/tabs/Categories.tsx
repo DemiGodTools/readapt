@@ -671,7 +671,7 @@ const styles = StyleSheet.create({
     overflow: "hidden",
   },
   card: {
-    height: 185,
+    minHeight: 185,
     position: "relative",
     justifyContent: "flex-end",
   },

@@ -26,6 +26,7 @@ import { useNavigation } from "@react-navigation/native";
 import { RootStackParamList } from "../../components/nav/MainNavigation";
 import { NativeStackNavigationProp } from "@react-navigation/native-stack";
 import { safeNavigate } from "../../lib/safeNav";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 const ACCENT = "#01796F";
 
@@ -130,6 +131,7 @@ export default function Downloads() {
     refreshDownloads,
   } = useDownloads();
   const { user } = useUser();
+  const insets = useSafeAreaInsets();
   const navigation = useNavigation<NativeStackNavigationProp<RootStackParamList>>();
 
   const [continueReading, setContinueReading] = useState<IRecentRead[] | null>(null);
@@ -286,7 +288,10 @@ export default function Downloads() {
         <ScrollView
           style={{ flex: 1 }}
           showsVerticalScrollIndicator={true}
-          contentContainerStyle={styles.listContent}>
+          contentContainerStyle={[
+            styles.listContent,
+            { paddingTop: 70 + insets.top + 16, paddingBottom: 110 },
+          ]}>
           {/* Active Downloads Section */}
           {activeDownloads.length > 0 && (
             <View style={styles.activeSection}>
@@ -438,15 +443,11 @@ function EmptyDownloads({reload}: {reload: () => void}) {
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    
-    paddingBottom: 40,
     backgroundColor: "#090314",
   },
 
   listContent: {
     paddingHorizontal: 24,
-    paddingTop: 20,
-    marginTop: 120,
   },
 
   dateGroup: {

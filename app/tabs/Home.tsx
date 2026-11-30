@@ -6,6 +6,7 @@ import {
   StyleSheet,
   ScrollView,
   Dimensions,
+  useWindowDimensions,
   LayoutAnimation,
   Platform,
   UIManager,
@@ -179,15 +180,23 @@ function SkellyCrousel() {
 }
 
 const HeroGradientTitle = ({ text }: { text: string }) => {
+  const { width: winWidth } = useWindowDimensions();
+  const isCompact = winWidth < 360;
+  const fontSize = isCompact ? 28 : 32;
+  const lineHeight = Math.round(fontSize * 1.22);
+  // Compute character budget dynamically from available width (hero paddingHorizontal: 24 * 2 = 48)
+  const availableWidth = Math.max(220, winWidth - 48);
+  const maxCharsPerLine = Math.max(12, Math.floor(availableWidth / (fontSize * 0.54)));
+
   const upper = (text || "Good to see you again.").toUpperCase().trim();
-  const words = upper.split(" ");
+  const words = upper.split(/\s+/);
   const lines: string[] = [];
   let cur = "";
 
   for (const w of words) {
     if (!cur) {
       cur = w;
-    } else if ((cur + " " + w).length <= 20) {
+    } else if ((cur + " " + w).length <= maxCharsPerLine) {
       cur += " " + w;
     } else {
       lines.push(cur);
@@ -196,9 +205,7 @@ const HeroGradientTitle = ({ text }: { text: string }) => {
   }
   if (cur) lines.push(cur);
 
-  const fontSize = 34;
-  const lineHeight = 38;
-  const svgHeight = lines.length * lineHeight + 8;
+  const svgHeight = lines.length * lineHeight + 12;
   const fontFamily = Platform.select({
     ios: "Bebas Neue",
     android: "sans-serif-condensed",
@@ -226,7 +233,7 @@ const HeroGradientTitle = ({ text }: { text: string }) => {
             fontSize={fontSize}
             fontWeight="bold"
             x="0"
-            y={lineHeight * (idx + 1) - 6}
+            y={lineHeight * (idx + 1) - 4}
           >
             {line}
           </SvgText>
@@ -825,7 +832,7 @@ const HomeScreen = () => {
         scrollEventThrottle={64}
         contentContainerStyle={{
           paddingTop: topNavHeight + 16,
-          paddingBottom: 60,
+          paddingBottom: 110,
         }}
       >
         <View style={styles.hero}>
@@ -1149,7 +1156,7 @@ const styles = StyleSheet.create({
     fontSize: 15,
     lineHeight: 24,
     color: "#9ca3af",
-    width: "85%",
+    maxWidth: "95%",
   },
   sectionHeader: {
     paddingHorizontal: 24,

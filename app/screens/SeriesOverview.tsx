@@ -1573,7 +1573,13 @@ export default function SeriesOverview() {
         <View style={StyleSheet.absoluteFillObject} pointerEvents="box-none">
           <Pressable style={styles.sheetBackdrop} onPress={closeSwitchSheet} />
           <GestureDetector gesture={switchSheetGesture}>
-            <Animated.View style={[styles.bottomSheetPanel, switchSheetAnimatedStyle]}>
+            <Animated.View
+              style={[
+                styles.bottomSheetPanel,
+                switchSheetAnimatedStyle,
+                { paddingBottom: Math.max(insets.bottom + 16, 24) },
+              ]}
+            >
               <View style={styles.sheetDragHandle} />
 
               <View style={styles.sheetHeaderIconWrap}>
@@ -1625,7 +1631,13 @@ export default function SeriesOverview() {
         <View style={StyleSheet.absoluteFillObject} pointerEvents="box-none">
           <Pressable style={styles.sheetBackdrop} onPress={closeExitSheet} />
           <GestureDetector gesture={exitSheetGesture}>
-            <Animated.View style={[styles.bottomSheetPanel, exitSheetAnimatedStyle]}>
+            <Animated.View
+              style={[
+                styles.bottomSheetPanel,
+                exitSheetAnimatedStyle,
+                { paddingBottom: Math.max(insets.bottom + 16, 24) },
+              ]}
+            >
               <View style={styles.sheetDragHandle} />
 
               <View style={[styles.sheetHeaderIconWrap, { backgroundColor: "rgba(239, 68, 68, 0.12)" }]}>
