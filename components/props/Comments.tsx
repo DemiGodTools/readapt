@@ -13,7 +13,6 @@ import {
   ActivityIndicator,
   Keyboard,
   Vibration,
-  useWindowDimensions,
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { FlashList } from "@shopify/flash-list";
@@ -343,11 +342,17 @@ const CommentsDrawer = ({
   onCommentCountChange,
 }: Props) => {
   const insets = useSafeAreaInsets();
-  const { height: winHeight } = useWindowDimensions();
-  const baseWindowHeightRef = useRef(winHeight);
-  if (winHeight > baseWindowHeightRef.current) {
-    baseWindowHeightRef.current = winHeight;
-  }
+  const rootRef = useRef<View>(null);
+  const rootBottomRef = useRef(0);
+  const keyboardVisibleSV = useSharedValue(0);
+
+  const measureRootBottom = useCallback(() => {
+    rootRef.current?.measureInWindow((_x, y, _w, h) => {
+      if (typeof y === "number" && typeof h === "number" && h > 0) {
+        rootBottomRef.current = y + h;
+      }
+    });
+  }, []);
 
   const { accessToken } = useAuth();
   const { user, reload: reloadUser } = useUser() as any;
@@ -586,32 +591,48 @@ const CommentsDrawer = ({
     if (Platform.OS === "ios") {
       // iOS is handled by KeyboardAvoidingView (behavior="padding"); avoid double-offset
       keyboardOffset.value = 0;
+      keyboardVisibleSV.value = 0;
       return;
     }
 
     const showListener = Keyboard.addListener("keyboardDidShow", (e) => {
+      keyboardVisibleSV.value = 1;
+      const kbTop = e?.endCoordinates?.screenY;
       const kbHeight = e?.endCoordinates?.height || 0;
-      const currentH = Dimensions.get("window").height;
-      const shrankBy = baseWindowHeightRef.current - currentH;
-      // Only apply manual offset on Android if adjustResize did not shrink the window (edge-to-edge)
-      const needed =
-        shrankBy > kbHeight * 0.5 ? 0 : Math.max(0, kbHeight - insets.bottom);
-      keyboardOffset.value = withTiming(needed, { duration: 180 });
+
+      rootRef.current?.measureInWindow((_x, y, _w, h) => {
+        const measuredBottom =
+          typeof y === "number" && typeof h === "number" && h > 0
+            ? y + h
+            : rootBottomRef.current;
+        if (measuredBottom > 0) rootBottomRef.current = measuredBottom;
+
+        let needed = 0;
+        if (typeof kbTop === "number" && kbTop > 0 && measuredBottom > 0) {
+          // Exact pixel overlap between drawer bottom and top of Gboard
+          needed = Math.max(0, measuredBottom - kbTop);
+        } else {
+          needed = kbHeight;
+        }
+        keyboardOffset.value = withTiming(needed, { duration: 160 });
+      });
     });
 
     const hideListener = Keyboard.addListener("keyboardDidHide", () => {
-      keyboardOffset.value = withTiming(0, { duration: 180 });
+      keyboardVisibleSV.value = 0;
+      keyboardOffset.value = withTiming(0, { duration: 160 });
     });
 
     return () => {
       showListener.remove();
       hideListener.remove();
     };
-  }, [insets.bottom, keyboardOffset]);
+  }, [keyboardOffset, keyboardVisibleSV]);
 
+  const closedBottomPad = Math.max(insets.bottom, Platform.OS === "ios" ? 28 : 16);
   const inputAnimatedStyle = useAnimatedStyle(() => ({
     marginBottom: keyboardOffset.value,
-    paddingBottom: Math.max(insets.bottom, Platform.OS === "ios" ? 28 : 16),
+    paddingBottom: keyboardVisibleSV.value > 0 ? 12 : closedBottomPad,
   }));
 
   const floatingMenuAnimatedStyle = useAnimatedStyle(() => ({
@@ -1397,6 +1418,12 @@ const CommentsDrawer = ({
   return (
     <GestureHandlerRootView
       style={[styles.rootContainer, { zIndex: 9999, elevation: 9999 }]}>
+      <View
+        ref={rootRef}
+        onLayout={measureRootBottom}
+        style={StyleSheet.absoluteFill}
+        pointerEvents="none"
+      />
       <Animated.View style={[styles.backdrop, backdropStyle]}>
         <Pressable style={StyleSheet.absoluteFill} onPress={closeDrawer} />
       </Animated.View>
