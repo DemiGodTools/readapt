@@ -5,7 +5,7 @@ import {
   Text,
   StyleSheet,
   TextInput,
-  Dimensions,
+  useWindowDimensions,
   KeyboardAvoidingView,
   Platform,
   Pressable,
@@ -13,6 +13,7 @@ import {
   ActivityIndicator,
   Keyboard,
   Vibration,
+  LayoutChangeEvent,
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { FlashList } from "@shopify/flash-list";
@@ -44,8 +45,6 @@ import CachedImage from "./CachedImage";
 import { avatarUri } from "../../lib/imageUpload";
 import UserProfileSheet from "./UserProfileSheet";
 
-const { height: SCREEN_HEIGHT, width: SCREEN_WIDTH } = Dimensions.get("window");
-const DRAWER_HEIGHT = SCREEN_HEIGHT * 0.85;
 const CLOSE_THRESHOLD = 120;
 const BUTTON_WIDTH = 96;
 const BUTTON_HEIGHT = 36;
@@ -161,6 +160,7 @@ type Props = {
   initialComments?: Comment[];
   initialTotalCount?: number;
   isQuestion?: boolean;
+  bottomInset?: number;
   onCommentsUpdated?: (comments: Comment[]) => void;
   onCommentCountChange?: (totalCount: number) => void;
 };
@@ -338,21 +338,31 @@ const CommentsDrawer = ({
   initialComments = [],
   initialTotalCount,
   isQuestion = false,
+  bottomInset,
   onCommentsUpdated,
   onCommentCountChange,
 }: Props) => {
+  const { width: windowWidth, height: windowHeight } = useWindowDimensions();
   const insets = useSafeAreaInsets();
-  const rootRef = useRef<View>(null);
-  const rootBottomRef = useRef(0);
+  const effectiveBottomInset = Math.max(insets.bottom, bottomInset ?? 0);
+  const drawerHeight = Math.round(windowHeight * 0.85);
+  const [containerHeight, setContainerHeight] = useState<number>(windowHeight);
+  const baseHeightRef = useRef<number>(windowHeight);
+  const containerHeightRef = useRef<number>(windowHeight);
+  const kbHeightRef = useRef<number>(0);
+  const keyboardOffsetNowRef = useRef<number>(0);
   const keyboardVisibleSV = useSharedValue(0);
+  const drawerHeightSV = useSharedValue(drawerHeight);
 
-  const measureRootBottom = useCallback(() => {
-    rootRef.current?.measureInWindow((_x, y, _w, h) => {
-      if (typeof y === "number" && typeof h === "number" && h > 0) {
-        rootBottomRef.current = y + h;
-      }
-    });
-  }, []);
+  useEffect(() => {
+    drawerHeightSV.value = drawerHeight;
+  }, [drawerHeight, drawerHeightSV]);
+
+  const effectiveDrawerHeight = useMemo(() => {
+    const safeTopAllowance = Platform.OS === "ios" ? insets.top : 0;
+    const maxAllowed = Math.max(240, containerHeight - safeTopAllowance);
+    return Math.min(drawerHeight, maxAllowed);
+  }, [drawerHeight, containerHeight, insets.top]);
 
   const { accessToken } = useAuth();
   const { user, reload: reloadUser } = useUser() as any;
@@ -449,11 +459,11 @@ const CommentsDrawer = ({
   }, []);
 
   const touchCoordsRef = useRef<{ pageX: number; pageY: number }>({
-    pageX: SCREEN_WIDTH / 2,
+    pageX: windowWidth / 2,
     pageY: 300,
   });
 
-  const translateY = useSharedValue(DRAWER_HEIGHT);
+  const translateY = useSharedValue(drawerHeight);
   const context = useSharedValue({ y: 0 });
   const keyboardOffset = useSharedValue(0);
 
@@ -560,7 +570,7 @@ const CommentsDrawer = ({
 
   useEffect(() => {
     if (visible) {
-      translateY.value = DRAWER_HEIGHT;
+      translateY.value = drawerHeight;
       translateY.value = withSpring(0, {
         damping: 48,
         stiffness: 220,
@@ -581,58 +591,81 @@ const CommentsDrawer = ({
       setLoading(false);
       setLoadingMore(false);
       fetchAbortRef.current?.abort();
-      translateY.value = withTiming(DRAWER_HEIGHT, { duration: 200 });
+      translateY.value = withTiming(drawerHeight, { duration: 200 });
       setActiveMenu(null);
       setConfirmComment(null);
     }
   }, [visible, chapterId, isQuestion]);
 
+  const syncAndroidKeyboardOffset = useCallback(
+    (kbHeight: number, layoutHeight: number, animate: boolean) => {
+      if (kbHeight <= 0) {
+        keyboardOffsetNowRef.current = 0;
+        keyboardOffset.value = animate ? withTiming(0, { duration: 140 }) : 0;
+        return;
+      }
+      // If Android windowSoftInputMode="adjustResize" already shrank our root container,
+      // subtract that OS shrink so we never double-push or flicker on low-end devices.
+      const shrunkByOS = Math.max(0, baseHeightRef.current - layoutHeight);
+      const needed = Math.max(0, kbHeight - shrunkByOS);
+      keyboardOffsetNowRef.current = needed;
+      if (shrunkByOS > 20 || !animate) {
+        keyboardOffset.value = needed;
+      } else {
+        keyboardOffset.value = withTiming(needed, { duration: 140 });
+      }
+    },
+    [keyboardOffset]
+  );
+
+  const handleRootLayout = useCallback(
+    (e: LayoutChangeEvent) => {
+      const h = e.nativeEvent.layout.height;
+      if (typeof h !== "number" || h <= 0) return;
+      containerHeightRef.current = h;
+      setContainerHeight(h);
+      if (kbHeightRef.current <= 0) {
+        baseHeightRef.current = h;
+      } else {
+        syncAndroidKeyboardOffset(kbHeightRef.current, h, false);
+      }
+    },
+    [syncAndroidKeyboardOffset]
+  );
+
   useEffect(() => {
     if (Platform.OS === "ios") {
       // iOS is handled by KeyboardAvoidingView (behavior="padding"); avoid double-offset
+      kbHeightRef.current = 0;
+      keyboardOffsetNowRef.current = 0;
       keyboardOffset.value = 0;
       keyboardVisibleSV.value = 0;
       return;
     }
 
     const showListener = Keyboard.addListener("keyboardDidShow", (e) => {
-      keyboardVisibleSV.value = 1;
-      const kbTop = e?.endCoordinates?.screenY;
       const kbHeight = e?.endCoordinates?.height || 0;
-
-      rootRef.current?.measureInWindow((_x, y, _w, h) => {
-        const measuredBottom =
-          typeof y === "number" && typeof h === "number" && h > 0
-            ? y + h
-            : rootBottomRef.current;
-        if (measuredBottom > 0) rootBottomRef.current = measuredBottom;
-
-        let needed = 0;
-        if (typeof kbTop === "number" && kbTop > 0 && measuredBottom > 0) {
-          // Exact pixel overlap between drawer bottom and top of Gboard
-          needed = Math.max(0, measuredBottom - kbTop);
-        } else {
-          needed = kbHeight;
-        }
-        keyboardOffset.value = withTiming(needed, { duration: 160 });
-      });
+      kbHeightRef.current = kbHeight;
+      keyboardVisibleSV.value = 1;
+      syncAndroidKeyboardOffset(kbHeight, containerHeightRef.current, true);
     });
 
     const hideListener = Keyboard.addListener("keyboardDidHide", () => {
+      kbHeightRef.current = 0;
       keyboardVisibleSV.value = 0;
-      keyboardOffset.value = withTiming(0, { duration: 160 });
+      syncAndroidKeyboardOffset(0, containerHeightRef.current, true);
     });
 
     return () => {
       showListener.remove();
       hideListener.remove();
     };
-  }, [keyboardOffset, keyboardVisibleSV]);
+  }, [keyboardOffset, keyboardVisibleSV, syncAndroidKeyboardOffset]);
 
-  const closedBottomPad = Math.max(insets.bottom, Platform.OS === "ios" ? 28 : 16);
+  const closedBottomPad = Math.max(effectiveBottomInset, Platform.OS === "ios" ? 28 : 16);
   const inputAnimatedStyle = useAnimatedStyle(() => ({
     marginBottom: keyboardOffset.value,
-    paddingBottom: keyboardVisibleSV.value > 0 ? 12 : closedBottomPad,
+    paddingBottom: keyboardVisibleSV.value > 0 ? 10 : closedBottomPad,
   }));
 
   const floatingMenuAnimatedStyle = useAnimatedStyle(() => ({
@@ -770,10 +803,10 @@ const CommentsDrawer = ({
   const closeDrawer = useCallback(() => {
     setActiveMenu(null);
     setConfirmComment(null);
-    translateY.value = withTiming(DRAWER_HEIGHT, { duration: 200 }, (finished) => {
+    translateY.value = withTiming(drawerHeightSV.value, { duration: 200 }, (finished) => {
       if (finished) runOnJS(onClose)();
     });
-  }, [onClose]);
+  }, [onClose, drawerHeightSV]);
 
   const panGesture = useMemo(() => Gesture.Pan()
     .onStart(() => {
@@ -788,7 +821,7 @@ const CommentsDrawer = ({
     })
     .onEnd((event) => {
       if (event.translationY > CLOSE_THRESHOLD || event.velocityY > 750) {
-        translateY.value = withTiming(DRAWER_HEIGHT, { duration: 200 }, (finished) => {
+        translateY.value = withTiming(drawerHeightSV.value, { duration: 200 }, (finished) => {
           if (finished) runOnJS(onClose)();
         });
       } else {
@@ -797,7 +830,7 @@ const CommentsDrawer = ({
           stiffness: 220,
         });
       }
-    }), [activeMenu, closeDeleteMenu, context, onClose, translateY]);
+    }), [activeMenu, closeDeleteMenu, context, drawerHeightSV, onClose, translateY]);
 
   const confirmPanGesture = Gesture.Pan()
     .onStart(() => {
@@ -825,7 +858,7 @@ const CommentsDrawer = ({
   const backdropStyle = useAnimatedStyle(() => {
     const opacity = interpolate(
       translateY.value,
-      [0, DRAWER_HEIGHT],
+      [0, drawerHeightSV.value],
       [0.6, 0],
       Extrapolation.CLAMP,
     );
@@ -933,34 +966,40 @@ const CommentsDrawer = ({
     const touchX =
       e.nativeEvent?.pageX ??
       touchCoordsRef.current.pageX ??
-      SCREEN_WIDTH / 2;
+      windowWidth / 2;
     const touchY =
       e.nativeEvent?.pageY ??
       touchCoordsRef.current.pageY ??
       300;
 
     let targetX =
-      touchX > SCREEN_WIDTH / 2
+      touchX > windowWidth / 2
         ? touchX - BUTTON_WIDTH - 10
         : touchX + 10;
 
-    targetX = Math.max(16, Math.min(targetX, SCREEN_WIDTH - BUTTON_WIDTH - 16));
+    targetX = Math.max(16, Math.min(targetX, windowWidth - BUTTON_WIDTH - 16));
 
     let targetY = touchY - BUTTON_HEIGHT - 12;
-    const drawerTop = SCREEN_HEIGHT - DRAWER_HEIGHT;
+    const drawerTop = Math.max(0, containerHeight - effectiveDrawerHeight);
+    const inputClearance =
+      (kbHeightRef.current > 0 ? keyboardOffsetNowRef.current : effectiveBottomInset) +
+      76 +
+      BUTTON_HEIGHT +
+      12;
+    const maxY = Math.max(drawerTop + 16, containerHeight - inputClearance);
 
     if (targetY < drawerTop + 50) {
       targetY = touchY + 16;
     }
 
-    targetY = Math.max(drawerTop + 16, Math.min(targetY, SCREEN_HEIGHT - 90));
+    targetY = Math.max(drawerTop + 16, Math.min(targetY, maxY));
 
     setActiveMenu({
       comment: item,
       x: targetX,
       y: targetY,
     });
-  }, [isMyComment]);
+  }, [isMyComment, windowWidth, containerHeight, effectiveDrawerHeight, effectiveBottomInset]);
 
   // Called when user confirms deletion from the bottom sheet
   const executeCommentDeletion = async (targetComment: Comment) => {
@@ -1417,18 +1456,13 @@ const CommentsDrawer = ({
 
   return (
     <GestureHandlerRootView
+      onLayout={handleRootLayout}
       style={[styles.rootContainer, { zIndex: 9999, elevation: 9999 }]}>
-      <View
-        ref={rootRef}
-        onLayout={measureRootBottom}
-        style={StyleSheet.absoluteFill}
-        pointerEvents="none"
-      />
       <Animated.View style={[styles.backdrop, backdropStyle]}>
         <Pressable style={StyleSheet.absoluteFill} onPress={closeDrawer} />
       </Animated.View>
 
-      <Animated.View style={[styles.drawer, animatedStyle]}>
+      <Animated.View style={[styles.drawer, { height: effectiveDrawerHeight }, animatedStyle]}>
         <GestureDetector gesture={panGesture}>
           <View>
             <View style={styles.dragHandleArea}>
@@ -1453,6 +1487,8 @@ const CommentsDrawer = ({
           keyExtractor={commentKeyExtractor}
           renderItem={renderComment}
           scrollEnabled={true}
+          keyboardShouldPersistTaps="handled"
+          keyboardDismissMode="on-drag"
           contentContainerStyle={styles.listContent}
           showsVerticalScrollIndicator={false}
           onEndReachedThreshold={0.4}
@@ -1552,7 +1588,7 @@ const CommentsDrawer = ({
               style={[
                 styles.confirmSheet,
                 confirmSheetAnimatedStyle,
-                { paddingBottom: Math.max(insets.bottom, 20) },
+                { paddingBottom: Math.max(effectiveBottomInset, 20) },
               ]}
             >
               <View style={styles.confirmDragHandleArea}>
@@ -1652,7 +1688,6 @@ const styles = StyleSheet.create({
     left: 0,
     right: 0,
     bottom: 0,
-    height: DRAWER_HEIGHT,
     backgroundColor: "#0f0f0f",
     borderTopLeftRadius: 24,
     borderTopRightRadius: 24,

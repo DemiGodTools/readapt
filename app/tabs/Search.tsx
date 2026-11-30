@@ -783,11 +783,6 @@ export default function Search() {
                     <Text style={styles.trendingAuthor} numberOfLines={1}>
                       {finalBook?.author || "READAPT"}
                     </Text>
-                    {finalBook?.total ? (
-                      <Text style={styles.trendingMeta} numberOfLines={1}>
-                        {finalBook.total} pages
-                      </Text>
-                    ) : null}
                   </TouchableOpacity>
                 );
               })}
@@ -1066,11 +1061,6 @@ export default function Search() {
                                 <Text style={styles.bookAuthor} numberOfLines={1}>
                                   {book.author || "READAPT"}
                                 </Text>
-                                {book.total ? (
-                                  <Text style={styles.bookMeta} numberOfLines={1}>
-                                    {book.total} pages
-                                  </Text>
-                                ) : null}
                               </TouchableOpacity>
                             );
                           })}
@@ -1290,11 +1280,6 @@ const styles = StyleSheet.create({
   trendingAuthor: {
     fontSize: 11.5,
     color: "#94a3b8",
-    marginTop: 2,
-  },
-  trendingMeta: {
-    fontSize: 10.5,
-    color: "#64748b",
     marginTop: 2,
   },
 
@@ -1525,11 +1510,6 @@ const styles = StyleSheet.create({
   bookAuthor: {
     fontSize: 11,
     color: "#94a3b8",
-    marginTop: 2,
-  },
-  bookMeta: {
-    fontSize: 10,
-    color: "#64748b",
     marginTop: 2,
   },
 

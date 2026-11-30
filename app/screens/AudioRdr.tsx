@@ -3512,29 +3512,30 @@ const AudioPlayerScreen = ({ route }: Props) => {
           </View>
         </View>
 
-        <CommentsDrawer
-          visible={showQnaComments}
-          reload={fetchChapter}
-          onClose={() => {
-            setShowQnaComments(false);
-            setCommentedQueId("");
-          }}
-          chapterId={String((book as any)?._id || chapterId || (currentTrack ? getTrackId(currentTrack) : "") || "").trim()}
-          initialComments={
-            Array.isArray((book as any)?.qnaComments)
-              ? ((book as any).qnaComments as any)
-              : []
-          }
-          initialTotalCount={resolveQnaCommentsCount(book)}
-          onCommentCountChange={(nextTotal) => {
-            const targetId = String((book as any)?._id || chapterId || "").trim();
-            updateChapterStats(targetId, { qnaCommentsCount: nextTotal });
-            setBook((prev: any) =>
-              prev ? { ...prev, qnaCommentsCount: nextTotal, qnaComments: nextTotal } : prev
-            );
-          }}
-          isQuestion={true}
-        />
+      <CommentsDrawer
+        visible={showQnaComments}
+        reload={fetchChapter}
+        onClose={() => {
+          setShowQnaComments(false);
+          setCommentedQueId("");
+        }}
+        chapterId={String((book as any)?._id || chapterId || (currentTrack ? getTrackId(currentTrack) : "") || "").trim()}
+        initialComments={
+          Array.isArray((book as any)?.qnaComments)
+            ? ((book as any).qnaComments as any)
+            : []
+        }
+        initialTotalCount={resolveQnaCommentsCount(book)}
+        bottomInset={insets.bottom}
+        onCommentCountChange={(nextTotal) => {
+          const targetId = String((book as any)?._id || chapterId || "").trim();
+          updateChapterStats(targetId, { qnaCommentsCount: nextTotal });
+          setBook((prev: any) =>
+            prev ? { ...prev, qnaCommentsCount: nextTotal, qnaComments: nextTotal } : prev
+          );
+        }}
+        isQuestion={true}
+      />
       </Modal>
 
       <LevelCompletionModal

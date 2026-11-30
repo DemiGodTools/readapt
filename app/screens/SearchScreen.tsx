@@ -855,11 +855,6 @@ export default function SearchScreen() {
                                 <Text style={styles.bookAuthor} numberOfLines={1}>
                                   {book.author || "READAPT"}
                                 </Text>
-                                {book.total ? (
-                                  <Text style={styles.bookMeta} numberOfLines={1}>
-                                    {book.total} pages
-                                  </Text>
-                                ) : null}
                               </TouchableOpacity>
                             );
                           })}
@@ -1184,11 +1179,6 @@ const styles = StyleSheet.create({
   bookAuthor: {
     fontSize: 11,
     color: "#94a3b8",
-    marginTop: 2,
-  },
-  bookMeta: {
-    fontSize: 10,
-    color: "#64748b",
     marginTop: 2,
   },
   seriesGridWrap: {

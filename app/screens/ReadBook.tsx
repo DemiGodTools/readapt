@@ -4257,31 +4257,32 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
               </View>
             </View>
 
-            <CommentsDrawer
-              visible={showQnaComments}
-              reload={() => loadChapterAndPdfFast(activeChapterId)}
-              onClose={() => {
-                setShowQnaComments(false);
-                setCommentedQueId("");
-              }}
-              chapterId={String(book?._id || activeChapterId || "").trim()}
-              initialComments={
-                Array.isArray(book?.qnaComments)
-                  ? (book?.qnaComments as any)
-                  : []
-              }
-              initialTotalCount={resolveQnaCommentsCount(book)}
-              onCommentCountChange={(nextTotal) => {
-                const targetId = String(book?._id || activeChapterId || "").trim();
-                updateChapterStats(targetId, { qnaCommentsCount: nextTotal });
-                setBook((prev) =>
-                  prev
-                    ? ({ ...prev, qnaCommentsCount: nextTotal, qnaComments: nextTotal } as any)
-                    : prev
-                );
-              }}
-              isQuestion={true}
-            />
+          <CommentsDrawer
+            visible={showQnaComments}
+            reload={() => loadChapterAndPdfFast(activeChapterId)}
+            onClose={() => {
+              setShowQnaComments(false);
+              setCommentedQueId("");
+            }}
+            chapterId={String(book?._id || activeChapterId || "").trim()}
+            initialComments={
+              Array.isArray(book?.qnaComments)
+                ? (book?.qnaComments as any)
+                : []
+            }
+            initialTotalCount={resolveQnaCommentsCount(book)}
+            bottomInset={insets.bottom}
+            onCommentCountChange={(nextTotal) => {
+              const targetId = String(book?._id || activeChapterId || "").trim();
+              updateChapterStats(targetId, { qnaCommentsCount: nextTotal });
+              setBook((prev) =>
+                prev
+                  ? ({ ...prev, qnaCommentsCount: nextTotal, qnaComments: nextTotal } as any)
+                  : prev
+              );
+            }}
+            isQuestion={true}
+          />
           </Modal>
 
           <LevelCompletionModal
