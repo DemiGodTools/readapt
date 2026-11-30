@@ -189,17 +189,15 @@ const CommentRow = memo(
     onPressProfile,
   }: CommentRowProps) => (
     <Pressable
-      onPressIn={isMine && !isThisPosting ? onPressInMine : undefined}
+      onPressIn={isMine ? onPressInMine : undefined}
       delayLongPress={HOLD_DURATION_MS}
-      onLongPress={
-        isMine && !isThisPosting ? (e) => onLongPressMine(item, e) : undefined
-      }
+      onLongPress={isMine ? (e) => onLongPressMine(item, e) : undefined}
       style={({ pressed }) => [
         styles.commentItemWrapper,
         isThisPosting && styles.commentItemPosting,
         isThisBlinking && styles.commentItemBlinking,
         isSelected && styles.commentItemSelected,
-        pressed && isMine && !isThisPosting && styles.commentItemPressed,
+        pressed && isMine && styles.commentItemPressed,
       ]}
     >
       <View style={styles.commentItem}>
@@ -377,6 +375,7 @@ const CommentsDrawer = ({
   totalCountRef.current = totalCount;
   const deletingIdsRef = useRef<Set<string>>(new Set());
   const inFlightTempIdsRef = useRef<Set<string>>(new Set());
+  const cancelledTempIdsRef = useRef<Set<string>>(new Set());
   const mutationQueueRef = useRef<Map<string, Promise<void>>>(new Map());
   const fetchAbortRef = useRef<AbortController | null>(null);
 
@@ -505,18 +504,19 @@ const CommentsDrawer = ({
 
   useEffect(() => {
     if (!visible) return;
+    if (!chapterId) {
+      setComments([]);
+      setLoading(false);
+      return;
+    }
 
     const cacheKey = commentsCacheKey(chapterId, isQuestion);
     const fallbackInit = initialCommentsRef.current;
     if (commentsMemoryCache.has(cacheKey)) {
       const memory = stripTempComments(commentsMemoryCache.get(cacheKey) || []);
-      if (memory.length > 0) {
-        commentsMemoryCache.set(cacheKey, memory);
-        setComments(memory);
-        setLoading(false);
-      } else {
-        setLoading(true);
-      }
+      commentsMemoryCache.set(cacheKey, memory);
+      setComments(memory);
+      setLoading(false);
     } else if (Array.isArray(fallbackInit) && fallbackInit.length > 0) {
       const valid = stripTempComments(fallbackInit);
       if (valid.length > 0) {
@@ -564,6 +564,8 @@ const CommentsDrawer = ({
       isPostingRef.current = false;
       setIsPosting(false);
       setPostingCommentId(null);
+      setLoading(false);
+      setLoadingMore(false);
       fetchAbortRef.current?.abort();
       translateY.value = withTiming(DRAWER_HEIGHT, { duration: 200 });
       setActiveMenu(null);
@@ -617,7 +619,11 @@ const CommentsDrawer = ({
   });
 
   const fetchComments = async (cursorId: string | null = null, append = false) => {
-    if (!chapterId) return;
+    if (!chapterId) {
+      setLoading(false);
+      setLoadingMore(false);
+      return;
+    }
     if (!append) {
       fetchAbortRef.current?.abort();
     }
@@ -718,7 +724,7 @@ const CommentsDrawer = ({
         console.warn("Silent comments fetch warning:", err);
       }
     } finally {
-      if (!controller.signal.aborted && mountedRef.current) {
+      if (mountedRef.current && fetchAbortRef.current === controller) {
         setLoading(false);
         setLoadingMore(false);
       }
@@ -925,13 +931,35 @@ const CommentsDrawer = ({
     if (!targetComment || !targetComment._id) return;
 
     const commentIdToDelete = targetComment._id;
-    // Guard: cannot delete posting comment or trigger duplicate delete on same comment
-    if (
-      commentIdToDelete === postingCommentId ||
+    if (deletingIdsRef.current.has(commentIdToDelete)) {
+      return;
+    }
+
+    // If user deletes a comment while it's still in "Posting..." / Outbox state,
+    // mark it cancelled so handleSend either skips posting or deletes the realId silently.
+    const isPendingOptimistic =
       (targetComment as any).isPosting ||
       String(commentIdToDelete).startsWith("posting_") ||
-      deletingIdsRef.current.has(commentIdToDelete)
-    ) {
+      inFlightTempIdsRef.current.has(commentIdToDelete);
+
+    if (isPendingOptimistic) {
+      cancelledTempIdsRef.current.add(commentIdToDelete);
+      inFlightTempIdsRef.current.delete(commentIdToDelete);
+      closeConfirmSheet();
+      triggerHaptic(14);
+      setComments((prev) => prev.filter((c) => c._id !== commentIdToDelete));
+      AsyncStorage.getItem(COMMENT_OUTBOX_KEY)
+        .then((raw) => {
+          if (!raw) return;
+          const arr = JSON.parse(raw);
+          if (!Array.isArray(arr)) return;
+          return AsyncStorage.setItem(
+            COMMENT_OUTBOX_KEY,
+            JSON.stringify(arr.filter((x: any) => x?.tempId !== commentIdToDelete))
+          );
+        })
+        .catch(() => {});
+      showToast({ title: "Comment deleted" });
       return;
     }
 
@@ -1129,6 +1157,12 @@ const CommentsDrawer = ({
 
       await enqueueMutation(cacheKey, async () => {
         try {
+          // If user already deleted this optimistic comment while queued, skip network POST completely
+          if (cancelledTempIdsRef.current.has(tempId)) {
+            cancelledTempIdsRef.current.delete(tempId);
+            return;
+          }
+
           let res: any = null;
           const retryDelays = [1200, 3000];
           for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
@@ -1136,6 +1170,10 @@ const CommentsDrawer = ({
               res = await postOnce();
               break;
             } catch (err: any) {
+          if (cancelledTempIdsRef.current.has(tempId)) {
+            cancelledTempIdsRef.current.delete(tempId);
+            return;
+          }
               const isTransient = !err?.response;
               if (isTransient && attempt < retryDelays.length) {
                 await new Promise((r) => setTimeout(r, retryDelays[attempt]));
@@ -1155,11 +1193,37 @@ const CommentsDrawer = ({
             }
             const realId = String(realComment._id);
 
+            // If user deleted this comment while the POST was in-flight, immediately delete realId silently
+            if (cancelledTempIdsRef.current.has(tempId)) {
+              cancelledTempIdsRef.current.delete(tempId);
+              await api
+                .post(
+                  "/chapter/comment/remove",
+                  { commentId: realId, chapterId: validChapterId },
+                  { headers, timeout: 10000 }
+                )
+                .catch(() => {});
+              return;
+            }
+
             // Ensure "Posting..." state stays visible for at least MIN_POSTING_MS (2s)
             const elapsed = Date.now() - postStartedAt;
             const remaining = Math.max(0, MIN_POSTING_MS - elapsed);
             if (remaining > 0) {
               await new Promise((r) => setTimeout(r, remaining));
+            }
+
+            // Check again after the 2s wait in case user deleted during the wait
+            if (cancelledTempIdsRef.current.has(tempId)) {
+              cancelledTempIdsRef.current.delete(tempId);
+              await api
+                .post(
+                  "/chapter/comment/remove",
+                  { commentId: realId, chapterId: validChapterId },
+                  { headers, timeout: 10000 }
+                )
+                .catch(() => {});
+              return;
             }
 
             const finalizedComment: Comment = {
@@ -1219,6 +1283,10 @@ const CommentsDrawer = ({
             throw new Error(res?.data?.message || "Failed to post comment");
           }
         } catch (err: any) {
+          if (cancelledTempIdsRef.current.has(tempId)) {
+            cancelledTempIdsRef.current.delete(tempId);
+            return;
+          }
           const msg =
             err?.response?.data?.message ||
             (err?.code === "ECONNABORTED"
