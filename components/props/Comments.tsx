@@ -345,6 +345,8 @@ const CommentsDrawer = ({
   const { width: windowWidth, height: windowHeight } = useWindowDimensions();
   const insets = useSafeAreaInsets();
   const effectiveBottomInset = Math.max(insets.bottom, bottomInset ?? 0);
+  const effectiveBottomInsetRef = useRef<number>(effectiveBottomInset);
+  effectiveBottomInsetRef.current = effectiveBottomInset;
   const drawerHeight = Math.round(windowHeight * 0.85);
   const [containerHeight, setContainerHeight] = useState<number>(windowHeight);
   const baseHeightRef = useRef<number>(windowHeight);
@@ -604,12 +606,18 @@ const CommentsDrawer = ({
         keyboardOffset.value = animate ? withTiming(0, { duration: 140 }) : 0;
         return;
       }
-      // If Android windowSoftInputMode="adjustResize" already shrank our root container,
-      // subtract that OS shrink so we never double-push or flicker on low-end devices.
+      // On Android edgeToEdgeEnabled=true, ReactRootView reports
+      // e.endCoordinates.height = imeInsets.bottom - barInsets.bottom, while our
+      // rootContainer extends to the physical screen bottom (behind the nav bar).
+      // When the OS does NOT shrink the window (shrunkByOS <= 20), add back the
+      // bottom nav inset so the input is never cut off on gesture or 3-button nav.
       const shrunkByOS = Math.max(0, baseHeightRef.current - layoutHeight);
-      const needed = Math.max(0, kbHeight - shrunkByOS);
+      const isEdgeToEdge = shrunkByOS <= 20;
+      const needed = isEdgeToEdge
+        ? kbHeight + effectiveBottomInsetRef.current
+        : Math.max(0, kbHeight - shrunkByOS);
       keyboardOffsetNowRef.current = needed;
-      if (shrunkByOS > 20 || !animate) {
+      if (!isEdgeToEdge || !animate) {
         keyboardOffset.value = needed;
       } else {
         keyboardOffset.value = withTiming(needed, { duration: 140 });
