@@ -54,6 +54,8 @@ const CONFIRM_SHEET_HEIGHT = 280;
 const Shimmer = createShimmerPlaceholder(LinearGradient);
 const SKELETON_COLORS: string[] = ["#191525", "#221e2e", "#191525"];
 const COMMENTS_STORAGE_PREFIX = "@comments_";
+const COMMENT_OUTBOX_KEY = "@comment_outbox";
+const MIN_POSTING_MS = 2000;
 
 // Keeps the last known comments for a chapter in memory so reopening the sheet
 // (or switching between a chapter and its Q&A) paints instantly.
@@ -267,7 +269,8 @@ const CommentInputBar = memo(
     }, [restoreDraftSignal]);
 
     const trimmed = text.trim();
-    const canSend = Boolean(trimmed) && !isPosting;
+    // Always keep Send unlocked whenever text is non-empty so users can post back-to-back
+    const canSend = Boolean(trimmed);
 
     const handleSubmit = () => {
       if (!canSend) return;
@@ -297,21 +300,17 @@ const CommentInputBar = memo(
               <View
                 style={[styles.sendBtn, !canSend && styles.sendBtnDisabled]}
               >
-                {isPosting ? (
-                  <ActivityIndicator size="small" color="#fff" />
-                ) : (
-                  <Svg
-                    width={20}
-                    height={20}
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="#fff"
-                    strokeWidth="2.2"
-                  >
-                    <Line x1="12" y1="19" x2="12" y2="5" />
-                    <Polyline points="5 12 12 5 19 12" />
-                  </Svg>
-                )}
+                <Svg
+                  width={20}
+                  height={20}
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="#fff"
+                  strokeWidth="2.2"
+                >
+                  <Line x1="12" y1="19" x2="12" y2="5" />
+                  <Polyline points="5 12 12 5 19 12" />
+                </Svg>
               </View>
             </PopButton>
           </View>
@@ -884,7 +883,7 @@ const CommentsDrawer = ({
     [isMyComment, user, cachedUserAvatar]
   );
 
-  const handleLongPress = (item: Comment, e: any) => {
+  const handleLongPress = useCallback((item: Comment, e: any) => {
     if (!isMyComment(item)) return;
 
     triggerHaptic(12);
@@ -919,7 +918,7 @@ const CommentsDrawer = ({
       x: targetX,
       y: targetY,
     });
-  };
+  }, [isMyComment]);
 
   // Called when user confirms deletion from the bottom sheet
   const executeCommentDeletion = async (targetComment: Comment) => {
@@ -1038,7 +1037,7 @@ const CommentsDrawer = ({
       }
 
       const trimmed = submittedText.trim();
-      if (!trimmed || isPostingRef.current) return;
+      if (!trimmed) return;
 
       const validChapterId = String(chapterId || "").trim();
       if (!validChapterId || validChapterId === "undefined" || validChapterId === "null") {
@@ -1047,7 +1046,7 @@ const CommentsDrawer = ({
         return;
       }
 
-      isPostingRef.current = true;
+      const postStartedAt = Date.now();
       const myPostToken = ++activePostTokenRef.current;
       const clientRequestId = `req_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
       const tempId = `posting_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
@@ -1075,8 +1074,16 @@ const CommentsDrawer = ({
       const cacheKey = commentsCacheKey(validChapterId, isQuestion);
       inFlightTempIdsRef.current.add(tempId);
       setComments((prev) => [optimisticComment, ...prev]);
-      setIsPosting(true);
-      setPostingCommentId(tempId);
+
+      // Persist in local Outbox while in-flight
+      AsyncStorage.getItem(COMMENT_OUTBOX_KEY)
+        .then((raw) => {
+          const arr = raw ? JSON.parse(raw) : [];
+          const list = Array.isArray(arr) ? arr : [];
+          list.push({ tempId, clientRequestId, chapterId: validChapterId, text: trimmed, isQuestion: Boolean(isQuestion), createdAt: optimisticComment.createdAt });
+          return AsyncStorage.setItem(COMMENT_OUTBOX_KEY, JSON.stringify(list.slice(-30)));
+        })
+        .catch(() => {});
 
       const headers: Record<string, string> = {};
       let token = accessToken;
@@ -1101,7 +1108,7 @@ const CommentsDrawer = ({
 
       const requestConfig = {
         headers,
-        timeout: 12000,
+        timeout: 8000,
       };
 
       const postOnce = async () => {
@@ -1123,16 +1130,18 @@ const CommentsDrawer = ({
       await enqueueMutation(cacheKey, async () => {
         try {
           let res: any = null;
-          try {
-            res = await postOnce();
-          } catch (firstErr: any) {
-            // Retry ONCE automatically on transient transport/socket drop (no HTTP response),
-            // safe because clientRequestId guarantees server idempotency with zero duplicates.
-            if (!firstErr?.response) {
-              await new Promise((r) => setTimeout(r, 350));
+          const retryDelays = [1200, 3000];
+          for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
+            try {
               res = await postOnce();
-            } else {
-              throw firstErr;
+              break;
+            } catch (err: any) {
+              const isTransient = !err?.response;
+              if (isTransient && attempt < retryDelays.length) {
+                await new Promise((r) => setTimeout(r, retryDelays[attempt]));
+                continue;
+              }
+              throw err;
             }
           }
 
@@ -1145,6 +1154,14 @@ const CommentsDrawer = ({
               throw new Error("Invalid server response");
             }
             const realId = String(realComment._id);
+
+            // Ensure "Posting..." state stays visible for at least MIN_POSTING_MS (2s)
+            const elapsed = Date.now() - postStartedAt;
+            const remaining = Math.max(0, MIN_POSTING_MS - elapsed);
+            if (remaining > 0) {
+              await new Promise((r) => setTimeout(r, remaining));
+            }
+
             const finalizedComment: Comment = {
               ...optimisticComment,
               ...(typeof realComment === "object" ? realComment : {}),
@@ -1218,6 +1235,15 @@ const CommentsDrawer = ({
           }
         } finally {
           inFlightTempIdsRef.current.delete(tempId);
+          AsyncStorage.getItem(COMMENT_OUTBOX_KEY)
+            .then((raw) => {
+              if (!raw) return;
+              const arr = JSON.parse(raw);
+              if (!Array.isArray(arr)) return;
+              const next = arr.filter((x: any) => x?.tempId !== tempId);
+              return AsyncStorage.setItem(COMMENT_OUTBOX_KEY, JSON.stringify(next));
+            })
+            .catch(() => {});
           if (activePostTokenRef.current === myPostToken) {
             isPostingRef.current = false;
             if (mountedRef.current) {
@@ -1273,6 +1299,7 @@ const CommentsDrawer = ({
       confirmComment?._id,
       getCommentDisplay,
       handlePressInMine,
+      handleLongPress,
       handleOpenUserProfile,
     ]
   );
