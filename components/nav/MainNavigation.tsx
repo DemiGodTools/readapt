@@ -29,7 +29,11 @@ import { configureApiInterceptor } from "../../lib/api";
 import { ISubCategory } from "../../types/Category";
 import { checkAppVersion, VersionInfo } from "../../lib/versionCheck";
 import ForceUpdateModal from "../props/ForceUpdateModal";
-import { registerForPushNotificationsAsync, setupNotificationListeners } from "../../lib/notifications";
+import {
+  flushPendingNotificationNavigation,
+  registerForPushNotificationsAsync,
+  setupNotificationListeners,
+} from "../../lib/notifications";
 import { ErrorBoundary } from "../props/ErrorBoundary";
 import { setAnalyticsUser, trackEvent, trackScreenView } from "../../lib/analytics";
 
@@ -107,6 +111,10 @@ export default function MainNavigation() {
       } else {
         setInitialPage("Tabs");
       }
+      const timer = setTimeout(() => {
+        flushPendingNotificationNavigation();
+      }, 250);
+      return () => clearTimeout(timer);
     }
   }, [isLoggedIn, isLoading]);
 
@@ -148,6 +156,7 @@ export default function MainNavigation() {
           if (currentRoute) {
             trackScreenView(currentRoute);
           }
+          flushPendingNotificationNavigation();
         }}
         onStateChange={() => {
           const currentRoute = (navigationRef.getCurrentRoute() as any)?.name;

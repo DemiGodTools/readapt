@@ -124,7 +124,11 @@ export async function displayNotifeeNotification({
       ? "sticky_alerts"
       : "default";
 
-    const notificationId = id || `notif_${Date.now()}`;
+    const notificationId =
+      id ||
+      (typeof data?.notificationId === "string" && data.notificationId.trim()
+        ? data.notificationId.trim()
+        : `notif_${Date.now()}`);
 
     const mergedData: Record<string, string> = {
       ...(typeof data === "object" && data !== null ? data : {}),
@@ -135,31 +139,38 @@ export async function displayNotifeeNotification({
     };
 
     if (Platform.OS === "android") {
+      const androidConfig: Record<string, any> = {
+        channelId,
+        importance: AndroidImportance.HIGH,
+        ongoing: isSticky,
+        autoCancel: !isSticky,
+        showChronometer: hasCountdown,
+        showTimestamp: !hasCountdown,
+        color: "#00D2B4",
+        pressAction: {
+          id: "default",
+        },
+      };
+
+      // Notifee validates key presence; never pass undefined for optional fields like chronometerDirection
+      if (hasCountdown && targetTimestamp) {
+        androidConfig.chronometerDirection = "down";
+        androidConfig.timestamp = targetTimestamp;
+      }
+
+      if (imageUrl) {
+        androidConfig.style = {
+          type: AndroidStyle.BIGPICTURE,
+          picture: imageUrl,
+        };
+      }
+
       await notifee.displayNotification({
         id: notificationId,
         title,
         body,
         data: mergedData,
-        android: {
-          channelId,
-          importance: AndroidImportance.HIGH,
-          ongoing: isSticky,
-          autoCancel: !isSticky,
-          showChronometer: hasCountdown,
-          chronometerDirection: hasCountdown ? "down" : undefined,
-          timestamp: targetTimestamp,
-          showTimestamp: !hasCountdown,
-          color: "#00D2B4",
-          style: imageUrl
-            ? {
-                type: AndroidStyle.BIGPICTURE,
-                picture: imageUrl,
-              }
-            : undefined,
-          pressAction: {
-            id: "default",
-          },
-        },
+        android: androidConfig,
       });
       return notificationId;
     } else {
@@ -206,6 +217,15 @@ export async function registerForPushNotificationsAsync(): Promise<string | null
         importance: Notifications.AndroidImportance.MAX,
         vibrationPattern: [0, 250, 250, 250],
         lightColor: "#FF5252",
+        sound: "default",
+        lockscreenVisibility: Notifications.AndroidNotificationVisibility.PUBLIC,
+      });
+
+      await Notifications.setNotificationChannelAsync("countdown_channel", {
+        name: "Countdowns & Launches",
+        importance: Notifications.AndroidImportance.MAX,
+        vibrationPattern: [0, 250, 250, 250],
+        lightColor: "#6366F1",
         sound: "default",
         lockscreenVisibility: Notifications.AndroidNotificationVisibility.PUBLIC,
       });
@@ -313,12 +333,29 @@ export async function triggerLocalTestNotification(
   }
 }
 
+let pendingNotificationData: Record<string, any> | null = null;
+
+/**
+ * Flushes any notification tap received before NavigationContainer was ready (e.g. cold-start).
+ */
+export function flushPendingNotificationNavigation() {
+  if (pendingNotificationData && navigationRef.isReady()) {
+    const data = pendingNotificationData;
+    pendingNotificationData = null;
+    handleNotificationNavigation(data);
+  }
+}
+
 /**
  * Handles navigation to specific screen/content from notification data.
  */
 export function handleNotificationNavigation(data?: Record<string, any>) {
   try {
-    if (!data || !navigationRef.isReady()) return;
+    if (!data) return;
+    if (!navigationRef.isReady()) {
+      pendingNotificationData = data;
+      return;
+    }
 
     const nav = navigationRef as any;
     const target = data.targetScreen || data.screen;
@@ -330,7 +367,7 @@ export function handleNotificationNavigation(data?: Record<string, any>) {
     } else if (target === "Series" || target === "AllSeries") {
       nav.navigate("AllSeries");
     } else if (target === "Profile") {
-      nav.navigate("Tabs");
+      nav.navigate("Tabs", { screen: "Profile" });
     } else if (target === "AudioRdr" && data.bookId) {
       nav.navigate("AudioRdr", { bookId: data.bookId });
     } else if (data.seriesId) {
@@ -367,6 +404,25 @@ export function handleNotifeeEvent(event: Event) {
  * Subscribes to notification listeners and returns cleanup function.
  */
 export function setupNotificationListeners(): () => void {
+  // 0. Check if app was cold-started by tapping a Notifee or Expo notification
+  notifee
+    .getInitialNotification()
+    .then((initial) => {
+      if (initial?.notification?.data) {
+        handleNotificationNavigation(initial.notification.data);
+      }
+    })
+    .catch(() => {});
+
+  Notifications.getLastNotificationResponseAsync()
+    .then((response) => {
+      const data = response?.notification?.request?.content?.data;
+      if (data) {
+        handleNotificationNavigation(data);
+      }
+    })
+    .catch(() => {});
+
   // 1. Notifee foreground events (notification pressed / dismissed)
   const unsubscribeNotifee = notifee.onForegroundEvent(handleNotifeeEvent);
 
@@ -386,8 +442,12 @@ export function setupNotificationListeners(): () => void {
         const countdownTarget = data.countdownTarget as string | undefined;
         const isSticky = data.isSticky === "true" || data.isSticky === true;
         const targetScreen = (data.targetScreen || "Tabs") as string;
+        const id =
+          (data.notificationId as string | undefined) ||
+          notification.request.identifier;
 
         await displayNotifeeNotification({
+          id,
           title,
           body,
           imageUrl,
@@ -429,6 +489,9 @@ TaskManager.defineTask(
 
         if (isSticky || countdownTarget || imageUrl) {
           await displayNotifeeNotification({
+            id:
+              notifData.notificationId ||
+              (data as any)?.notification?.request?.identifier,
             title,
             body,
             imageUrl,
