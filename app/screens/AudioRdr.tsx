@@ -85,7 +85,7 @@ import {
 } from "../../lib/chapterStats";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { useDownloads } from "../../hooks/useDownloads";
-import CommentsDrawer from "../../components/props/Comments";
+import CommentsDrawer, { prefetchComments } from "../../components/props/Comments";
 import Offline from "../../components/state/Offline";
 import { useReadingTracker } from "../../hooks/useReadingTracker";
 import { useNetworkStatus } from "../../hooks/useNetwork";
@@ -1434,6 +1434,13 @@ const AudioPlayerScreen = ({ route }: Props) => {
       .catch(() => {});
   }, [chapterId]);
   const [showComments, setShowComments] = useState(false);
+
+  useEffect(() => {
+    const targetId = String((book as any)?._id || chapterId || "").trim();
+    if (targetId) {
+      void prefetchComments(targetId, false, accessToken, user?.email);
+    }
+  }, [(book as any)?._id, chapterId, accessToken, user?.email]);
   const [activeTranscriptionIndex, setActiveTranscriptionIndex] = useState(-1);
   const [isDetached, setIsDetached] = useState(false);
   const isUserScrollingRef = useRef(false);

@@ -102,7 +102,7 @@ import {
   resolveQnaCommentsCount,
   updateChapterStats,
 } from "../../lib/chapterStats";
-import CommentsDrawer from "../../components/props/Comments";
+import CommentsDrawer, { prefetchComments } from "../../components/props/Comments";
 import { SubscriptionPlan } from "../../enums";
 import { useDownloads } from "../../hooks/useDownloads";
 import NextChapter from "../../components/props/NextChapter";
@@ -1093,6 +1093,13 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
   const heartScale = useRef(new Animated.Value(1)).current;
   const particleAnim = useRef(new Animated.Value(0)).current;
   const [showComments, setShowComments] = useState(false);
+
+  useEffect(() => {
+    const targetId = String(book?._id || activeChapterId || "").trim();
+    if (targetId) {
+      void prefetchComments(targetId, false, accessToken, user?.email);
+    }
+  }, [book?._id, activeChapterId, accessToken, user?.email]);
   const [showDetailsPanel, setShowDetailsPanel] = useState(false);
   const [isTocOpen, setIsTocOpen] = useState(false);
   const [isLocked, setIsLocked] = useState(true);
