@@ -1,6 +1,7 @@
 import * as SecureStore from "expo-secure-store";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import axios from "axios";
+import { recordCrashlyticsError } from "./analytics";
 
 export const PROD_API_BASE = "https://redapt-admin.vercel.app/api";
 export const LOCAL_API_BASE =
@@ -253,6 +254,13 @@ api.interceptors.response.use(
           await AsyncStorage.removeItem("accessToken").catch(() => {});
         } catch {}
       }
+    }
+    if (error?.response?.status >= 500) {
+      const reqUrl = String(error.config?.url || "unknown");
+      recordCrashlyticsError(
+        new Error(`API ${error.response.status}: ${reqUrl}`),
+        `api:${error.config?.method || "GET"}:${reqUrl}`
+      );
     }
     return Promise.reject(error);
   }

@@ -31,7 +31,7 @@ import { checkAppVersion, VersionInfo } from "../../lib/versionCheck";
 import ForceUpdateModal from "../props/ForceUpdateModal";
 import { registerForPushNotificationsAsync, setupNotificationListeners } from "../../lib/notifications";
 import { ErrorBoundary } from "../props/ErrorBoundary";
-import { setAnalyticsUser, trackScreenView } from "../../lib/analytics";
+import { setAnalyticsUser, trackEvent, trackScreenView } from "../../lib/analytics";
 
 export type RootStackParamList = {
   Tabs: undefined;
@@ -116,6 +116,7 @@ export default function MainNavigation() {
   const [versionInfo, setVersionInfo] = useState<VersionInfo | null>(null);
 
   useEffect(() => {
+    void trackEvent("app_open");
     registerForPushNotificationsAsync();
     const cleanup = setupNotificationListeners();
     return () => cleanup();

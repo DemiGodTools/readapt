@@ -2,6 +2,7 @@ import {
   getAnalytics,
   logEvent,
   logScreenView,
+  setAnalyticsCollectionEnabled,
   setUserId,
   setUserProperties,
 } from "@react-native-firebase/analytics";
@@ -9,8 +10,28 @@ import {
   getCrashlytics,
   log as crashlyticsLog,
   recordError as crashlyticsRecordError,
+  setCrashlyticsCollectionEnabled,
   setUserId as crashlyticsSetUserId,
 } from "@react-native-firebase/crashlytics";
+
+let collectionInitialized = false;
+
+async function ensureCollectionEnabled() {
+  if (collectionInitialized) return;
+  collectionInitialized = true;
+  try {
+    const analyticsInstance = getAnalytics();
+    await setAnalyticsCollectionEnabled(analyticsInstance, true);
+  } catch (err) {
+    if (__DEV__) console.warn("[Analytics] setAnalyticsCollectionEnabled failed:", err);
+  }
+  try {
+    const crashlyticsInstance = getCrashlytics();
+    await setCrashlyticsCollectionEnabled(crashlyticsInstance, true);
+  } catch (err) {
+    if (__DEV__) console.warn("[Crashlytics] setCrashlyticsCollectionEnabled failed:", err);
+  }
+}
 
 /**
  * Safe wrapper around Firebase Analytics screen view tracking.
@@ -19,13 +40,14 @@ import {
 export async function trackScreenView(screenName: string, screenClass?: string) {
   try {
     if (!screenName) return;
+    await ensureCollectionEnabled();
     const analyticsInstance = getAnalytics();
     await logScreenView(analyticsInstance, {
       screen_name: screenName,
       screen_class: screenClass || screenName,
     });
-  } catch {
-    // Non-fatal in dev/Expo Go
+  } catch (err) {
+    if (__DEV__) console.warn("[Analytics] trackScreenView failed:", err);
   }
 }
 
@@ -38,12 +60,13 @@ export async function trackEvent(
 ) {
   try {
     if (!eventName) return;
+    await ensureCollectionEnabled();
     // Firebase event names must be <= 40 chars, alphanumeric + underscore
     const safeName = eventName.replace(/[^a-zA-Z0-9_]/g, "_").slice(0, 40);
     const analyticsInstance = getAnalytics();
     await logEvent(analyticsInstance, safeName as any, params);
-  } catch {
-    // Non-fatal
+  } catch (err) {
+    if (__DEV__) console.warn("[Analytics] trackEvent failed:", eventName, err);
   }
 }
 
@@ -59,6 +82,7 @@ export async function setAnalyticsUser(
   } | null
 ) {
   try {
+    await ensureCollectionEnabled();
     const analyticsInstance = getAnalytics();
     const crashlyticsInstance = getCrashlytics();
 
@@ -76,8 +100,21 @@ export async function setAnalyticsUser(
       }),
       crashlyticsSetUserId(crashlyticsInstance, uid),
     ]);
-  } catch {
-    // Non-fatal
+  } catch (err) {
+    if (__DEV__) console.warn("[Analytics] setAnalyticsUser failed:", err);
+  }
+}
+
+/**
+ * Logs a lightweight breadcrumb to Firebase Crashlytics.
+ */
+export function logAnalyticsBreadcrumb(message: string) {
+  try {
+    if (!message) return;
+    const crashlyticsInstance = getCrashlytics();
+    crashlyticsLog(crashlyticsInstance, message);
+  } catch (err) {
+    if (__DEV__) console.warn("[Crashlytics] log failed:", err);
   }
 }
 
@@ -95,7 +132,7 @@ export function recordCrashlyticsError(error: unknown, context?: string) {
     } else {
       crashlyticsRecordError(crashlyticsInstance, new Error(String(error)));
     }
-  } catch {
-    // Non-fatal
+  } catch (err) {
+    if (__DEV__) console.warn("[Crashlytics] recordError failed:", err);
   }
 }

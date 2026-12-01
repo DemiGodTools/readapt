@@ -11,6 +11,7 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 import { AudioCacheManager } from "./AudioCacheManager";
 import { IChapter } from "../types/Chapter";
 import { WEB_PORTAL_BASE } from "../lib/api";
+import { trackEvent, recordCrashlyticsError } from "../lib/analytics";
 
 let Notifications: any = null;
 try {
@@ -439,6 +440,10 @@ const attachStatusListener = (entry: HotPlayerEntry) => {
     // Only yield to native false if playback naturally finishes.
     if (st.didJustFinish) {
       globalPlayIntent = false;
+      void trackEvent("audio_complete", {
+        chapter_id: entry.trackId,
+        duration_sec: Math.round(rawDurSec || 0),
+      });
       updateGlobalStatus({ isLoaded: true, playing: false, isBuffering: false, currentTime: rawDurSec, duration: rawDurSec }, true);
       return;
     }
@@ -548,16 +553,21 @@ const playTrackInternal = async (track: IChapter, initialPositionSec = 0) => {
   }
   void AudioCacheManager.cancelAllBackgroundDownloads(trackId);
 
-  // ⚡ Complete isolation: pause the old player and clear previous lock-screen controls immediately
+  // ⚡ Pause old player on track switch; keep MediaSession alive when switching to a valid track
+  // so Android doesn't thrash stopForeground -> startForegroundService.
   if (globalPlayer) {
     try {
-      clearLockScreenControls(globalPlayer);
+      if (!remoteUrl) {
+        clearLockScreenControls(globalPlayer);
+      }
       globalPlayer.pause();
     } catch (_) {}
   }
 
   if (!remoteUrl) {
     console.warn("No audio media URL found for track:", trackId);
+    recordCrashlyticsError(new Error("Audio file unavailable"), `playTrack:${trackId}`);
+    void trackEvent("audio_error", { chapter_id: trackId, reason: "missing_url" });
     updateGlobalStatus({
       isLoaded: false,
       playing: false,
@@ -566,6 +576,11 @@ const playTrackInternal = async (track: IChapter, initialPositionSec = 0) => {
     }, true);
     return;
   }
+
+  void trackEvent("audio_play", {
+    chapter_id: trackId,
+    title: String((track as any)?.title || "").slice(0, 80),
+  });
 
   // ⚡ Warm Player Reuse: If track already has an active player in pool with matching URL, activate it instantly
   const existingWarmEntry = hotPlayerPool.get(trackId);

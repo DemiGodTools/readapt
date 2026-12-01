@@ -44,6 +44,7 @@ import { useNetworkStatus } from "../../hooks/useNetwork";
 import CachedImage from "./CachedImage";
 import { avatarUri } from "../../lib/imageUpload";
 import UserProfileSheet from "./UserProfileSheet";
+import { trackEvent, recordCrashlyticsError } from "../../lib/analytics";
 
 const CLOSE_THRESHOLD = 120;
 const BUTTON_WIDTH = 96;
@@ -1111,6 +1112,10 @@ const CommentsDrawer = ({
         }
 
         if (res?.data?.success) {
+          void trackEvent("comment_delete", {
+            chapter_id: String(chapterId || ""),
+            is_qna: Boolean(isQuestion),
+          });
           if (mountedRef.current) {
             showToast({ title: "Comment deleted" });
           }
@@ -1330,6 +1335,10 @@ const CommentsDrawer = ({
 
             if (mountedRef.current) {
               updateTotalCount(totalCountRef.current + 1);
+              void trackEvent("comment_post", {
+                chapter_id: validChapterId,
+                is_qna: Boolean(isQuestion),
+              });
               setComments((prev) => {
                 const withoutDup = prev.filter(
                   (c) =>
@@ -1379,6 +1388,7 @@ const CommentsDrawer = ({
                 : err?.message) ||
             "Could not post comment";
           console.error("Comment post error:", err);
+          recordCrashlyticsError(err, `comment_post:${validChapterId}`);
           if (mountedRef.current) {
             setComments((prev) => prev.filter((c) => c._id !== tempId));
             setRestoreDraftSignal({ id: Date.now(), text: trimmed });
