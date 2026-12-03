@@ -1,3 +1,5 @@
+import { DeviceEventEmitter } from "react-native";
+
 /**
  * Passive RAM cache for confirmed chapter engagement counters (likes & comments).
  * Prevents initialBookData / downloads / disk-cache hydration passes from flickering
@@ -75,5 +77,11 @@ export function updateChapterStats(
     const oldestKey = statsMap.keys().next().value;
     if (oldestKey) statsMap.delete(oldestKey);
   }
+  try {
+    DeviceEventEmitter.emit("chapter-stats-updated", {
+      chapterId: id,
+      ...next,
+    });
+  } catch {}
   return next;
 }

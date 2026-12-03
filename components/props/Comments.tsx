@@ -635,9 +635,12 @@ const CommentsDrawer = ({
       });
       nextCursorRef.current = null;
       setHasMore(false);
-      if (typeof initialTotalRef.current === "number") {
-        setTotalCount(Math.max(0, initialTotalRef.current));
-      }
+      const resetCount =
+        typeof initialTotalRef.current === "number"
+          ? Math.max(0, initialTotalRef.current)
+          : 0;
+      totalCountRef.current = resetCount;
+      setTotalCount(resetCount);
       // ⚡ Always fetch fresh cursor-paginated comments from server on open
       void fetchComments(null, false);
     } else {

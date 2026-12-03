@@ -259,6 +259,7 @@ const HomeScreen = () => {
   const hasVibratedAtEnd = useRef(false);
   const joinedSeriesReqRef = useRef(0);
   const joinedSeriesMetaRef = useRef<{ id: string; at: number }>({ id: "", at: 0 });
+  const lastFeedFetchRef = useRef(0);
 
   const navigation = useNavigation<NativeStackNavigationProp<RootStackParamList>>();
   const { isConnected } = useNetworkStatus();
@@ -416,6 +417,7 @@ const HomeScreen = () => {
       const res = await api.get("/feed", { headers, timeout: 15000 });
       const payload = res?.data?.data ?? res?.data;
       if (payload) {
+        lastFeedFetchRef.current = Date.now();
         setFeedData(payload);
         AsyncStorage.setItem("cached_feed_data", JSON.stringify(payload)).catch(() => {});
 
@@ -438,7 +440,7 @@ const HomeScreen = () => {
     useCallback(() => {
       loadRecentReads();
       refreshStreak();
-      if (!feedData) {
+      if (!feedData || Date.now() - lastFeedFetchRef.current > 15000) {
         fetchFeed();
       }
       let isMounted = true;

@@ -14,6 +14,7 @@ import { IUser } from "../../types/User";
 import { canUserAccessChapter } from "../../lib/entitlements";
 import CachedImage from "./CachedImage";
 import { LikeManager } from "../../lib/likeManager";
+import { getChapterStats } from "../../lib/chapterStats";
 import { safeNavigate } from "../../lib/safeNav";
 
 const { width } = Dimensions.get("window");
@@ -172,8 +173,22 @@ const ContentCard = memo(
       return null;
     });
 
+    const [commentOverride, setCommentOverride] = useState<number | null>(() => {
+      const stats = cardChapterId ? getChapterStats(cardChapterId) : undefined;
+      return typeof stats?.commentsCount === "number" ? stats.commentsCount : null;
+    });
+
     useEffect(() => {
-      const subscription = DeviceEventEmitter.addListener("like-updated", (event: any) => {
+      const freshLike = cardChapterId ? LikeManager.get(cardChapterId) : undefined;
+      setLikeOverride(freshLike ? { liked: freshLike.liked, count: freshLike.count } : null);
+      const freshStats = cardChapterId ? getChapterStats(cardChapterId) : undefined;
+      setCommentOverride(
+        typeof freshStats?.commentsCount === "number" ? freshStats.commentsCount : null
+      );
+    }, [cardChapterId]);
+
+    useEffect(() => {
+      const likeSub = DeviceEventEmitter.addListener("like-updated", (event: any) => {
         if (!cardChapterId || String(event?.chapterId) !== cardChapterId) return;
         if (typeof event?.count !== "number") return;
         setLikeOverride({
@@ -181,7 +196,22 @@ const ContentCard = memo(
           count: Number(event.count),
         });
       });
-      return () => subscription.remove();
+      const statsSub = DeviceEventEmitter.addListener("chapter-stats-updated", (event: any) => {
+        if (!cardChapterId || String(event?.chapterId) !== cardChapterId) return;
+        if (typeof event?.commentsCount === "number") {
+          setCommentOverride(Math.max(0, event.commentsCount));
+        }
+        if (typeof event?.likes === "number" || typeof event?.liked === "boolean") {
+          setLikeOverride((prev) => ({
+            liked: typeof event.liked === "boolean" ? event.liked : (prev?.liked ?? false),
+            count: typeof event.likes === "number" ? Math.max(0, event.likes) : (prev?.count ?? 0),
+          }));
+        }
+      });
+      return () => {
+        likeSub.remove();
+        statsSub.remove();
+      };
     }, [cardChapterId]);
 
     const likesCount = Array.isArray(finalBookData.likes)
@@ -190,7 +220,7 @@ const ContentCard = memo(
       ? finalBookData.likes
       : 0;
 
-    const commentsCount =
+    const baseCommentsCount =
       typeof finalBookData.commentsCount === "number"
         ? finalBookData.commentsCount
         : Array.isArray(finalBookData.comments)
@@ -199,14 +229,14 @@ const ContentCard = memo(
         ? finalBookData.comments
         : 0;
 
+    const commentsCount = commentOverride !== null ? commentOverride : baseCommentsCount;
+
     const effectiveLiked =
       likeOverride?.liked ?? (cachedLike !== undefined ? cachedLike.liked : isItemLiked);
     const effectiveLikesCount =
       likeOverride?.count ?? (cachedLike !== undefined ? cachedLike.count : likesCount);
 
-    const displayLikesCount = effectiveLiked
-      ? Math.max(1, effectiveLikesCount)
-      : Math.max(0, effectiveLikesCount);
+    const displayLikesCount = Math.max(0, effectiveLikesCount);
 
     return (
       <PopButton
