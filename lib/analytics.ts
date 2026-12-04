@@ -1,3 +1,4 @@
+import { Platform } from "react-native";
 import {
   getAnalytics,
   logEvent,
@@ -58,11 +59,31 @@ export async function trackEvent(
   eventName: string,
   params?: Record<string, string | number | boolean>
 ) {
+  if (!eventName) return;
+  const safeName = eventName.replace(/[^a-zA-Z0-9_]/g, "_").slice(0, 40);
+
+  // First-party relay via own domain so AdGuard / Private DNS never blocks core product metrics
   try {
-    if (!eventName) return;
+    const { api } = require("./api");
+    void api
+      .post(
+        "/analytics/event",
+        {
+          eventName: safeName,
+          platform: Platform.OS,
+          params: params || {},
+        },
+        {
+          headers: { "x-silent-offline": "1" },
+          timeout: 5000,
+        }
+      )
+      .catch(() => {});
+  } catch {}
+
+  try {
     await ensureCollectionEnabled();
     // Firebase event names must be <= 40 chars, alphanumeric + underscore
-    const safeName = eventName.replace(/[^a-zA-Z0-9_]/g, "_").slice(0, 40);
     const analyticsInstance = getAnalytics();
     await logEvent(analyticsInstance, safeName as any, params);
   } catch (err) {
