@@ -1,14 +1,14 @@
 // File: components/nav/PlanPill.tsx
-import React, { useEffect, useState } from "react";
-import { View, Text, StyleSheet } from "react-native";
+import React, { useEffect, useState, useRef } from "react";
+import { View, Text, StyleSheet, Modal, Pressable, Dimensions, Animated } from "react-native";
 import { BlurView } from "expo-blur";
 import Svg, { Path } from "react-native-svg";
 import { useUser } from "../../hooks/useUser";
 import { getEntitlementState } from "../../lib/entitlements";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 /**
- * Official Material Design 3 (MD3) Lock Clock Icon
- * Represents Early Access: A secure lock with an attached clockface and clock hands
+ * Clean, minimal Early Access icon (crisp 4-point sparkle/diamond)
  */
 export const LockClockIcon = ({
   size = 18,
@@ -19,9 +19,7 @@ export const LockClockIcon = ({
 }) => (
   <Svg width={size} height={size} viewBox="0 0 24 24" fill="none">
     <Path
-      fillRule="evenodd"
-      clipRule="evenodd"
-      d="M18 11c.34 0 .68.03 1 .08V10c0-1.1-.9-2-2-2h-1V6c0-2.76-2.24-5-5-5S6 3.24 6 6v2H5c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h7.26c-.17-.64-.26-1.31-.26-2 0-3.31 2.69-6 6-6zM8 6c0-1.66 1.34-3 3-3s3 1.34 3 3v2H8V6zm10 7c-2.76 0-5 2.24-5 5s2.24 5 5 5 5-2.24 5-5-2.24-5-5-5zm.5 5.5H16v-4h1.5v2.5h1V18.5z"
+      d="M12 2.5L14.3 9.7L21.5 12L14.3 14.3L12 21.5L9.7 14.3L2.5 12L9.7 9.7L12 2.5Z"
       fill={color}
     />
   </Svg>
@@ -29,16 +27,64 @@ export const LockClockIcon = ({
 
 interface PlanPillProps {
   iconOnly?: boolean;
+  chipVisible?: boolean;
+  onDismissChip?: () => void;
 }
 
-const PlanPill: React.FC<PlanPillProps> = ({ iconOnly = true }) => {
+const PlanPill: React.FC<PlanPillProps> = ({
+  iconOnly = true,
+  chipVisible = false,
+  onDismissChip,
+}) => {
   const { user } = useUser();
+  const insets = useSafeAreaInsets();
   const [now, setNow] = useState(Date.now());
+  const iconRef = useRef<View>(null);
+  const chipAnim = useRef(new Animated.Value(0)).current;
+  const [chipPos, setChipPos] = useState<{
+    top: number;
+    right: number;
+    arrowRight: number;
+  }>({
+    top: 84,
+    right: 16,
+    arrowRight: 12,
+  });
 
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 10000);
     return () => clearInterval(timer);
   }, []);
+
+  useEffect(() => {
+    if (chipVisible) {
+      chipAnim.setValue(0);
+      Animated.timing(chipAnim, {
+        toValue: 1,
+        duration: 120,
+        useNativeDriver: true,
+      }).start();
+    }
+  }, [chipVisible, chipAnim]);
+
+  useEffect(() => {
+    if (chipVisible && iconRef.current) {
+      const screenWidth = Dimensions.get("window").width;
+      iconRef.current.measureInWindow((x, y, w, h) => {
+        const chipRight = Math.max(12, screenWidth - (x + w) - 4);
+        const iconCenterFromRight = screenWidth - (x + w / 2);
+        const arrowRight = Math.max(12, iconCenterFromRight - chipRight - 5);
+        // TopNav is 70 + insets.top tall and centers the 32px pill inside 70px (~19px below pill),
+        // so place the chip cleanly below the navbar bottom border.
+        const belowNavTop = Math.max(y + h + 22, insets.top + 54);
+        setChipPos({
+          top: belowNavTop,
+          right: chipRight,
+          arrowRight,
+        });
+      });
+    }
+  }, [chipVisible]);
 
   const { effectivePlanName } = getEntitlementState(user, now);
   const isEarlyAccess = effectivePlanName === "Early Access";
@@ -46,22 +92,70 @@ const PlanPill: React.FC<PlanPillProps> = ({ iconOnly = true }) => {
 
   if (iconOnly) {
     return (
-      <View
-        style={[
-          styles.iconContainer,
-          isEarlyAccess ? styles.earlyIconBorder : styles.standardIconBorder,
-        ]}
-      >
-        <BlurView intensity={35} tint="dark" style={StyleSheet.absoluteFill}>
-          <View
-            style={[
-              styles.iconGlass,
-              isEarlyAccess && styles.earlyIconGlass,
-            ]}
-          />
-        </BlurView>
-        <LockClockIcon size={18} color={iconColor} />
-      </View>
+      <>
+        <View
+          ref={iconRef}
+          collapsable={false}
+          style={[
+            styles.iconContainer,
+            isEarlyAccess ? styles.earlyIconBorder : styles.standardIconBorder,
+          ]}
+        >
+          <BlurView intensity={35} tint="dark" style={StyleSheet.absoluteFill}>
+            <View
+              style={[
+                styles.iconGlass,
+                isEarlyAccess && styles.earlyIconGlass,
+              ]}
+            />
+          </BlurView>
+          <LockClockIcon size={17} color={iconColor} />
+        </View>
+
+        <Modal
+          visible={chipVisible}
+          transparent
+          statusBarTranslucent
+          animationType="none"
+          onRequestClose={onDismissChip}
+        >
+          <Pressable style={styles.modalBackdrop} onPress={onDismissChip}>
+            <Animated.View
+              style={[
+                styles.floatingChipWrapper,
+                {
+                  top: chipPos.top,
+                  right: chipPos.right,
+                  opacity: chipAnim,
+                  transform: [
+                    {
+                      translateY: chipAnim.interpolate({
+                        inputRange: [0, 1],
+                        outputRange: [-4, 0],
+                      }),
+                    },
+                    {
+                      scale: chipAnim.interpolate({
+                        inputRange: [0, 1],
+                        outputRange: [0.94, 1],
+                      }),
+                    },
+                  ],
+                },
+              ]}
+            >
+              <View
+                style={[styles.chipArrow, { marginRight: chipPos.arrowRight }]}
+              />
+              <View style={styles.floatingChip}>
+                <Text style={styles.floatingChipText} numberOfLines={1}>
+                  {isEarlyAccess ? "Early Access Active" : effectivePlanName}
+                </Text>
+              </View>
+            </Animated.View>
+          </Pressable>
+        </Modal>
+      </>
     );
   }
 
@@ -135,6 +229,42 @@ const styles = StyleSheet.create({
   },
   earlyText: {
     color: "#00D2B4",
+  },
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: "transparent",
+  },
+  floatingChipWrapper: {
+    position: "absolute",
+    alignItems: "flex-end",
+  },
+  chipArrow: {
+    width: 0,
+    height: 0,
+    borderLeftWidth: 6,
+    borderRightWidth: 6,
+    borderBottomWidth: 6,
+    borderLeftColor: "transparent",
+    borderRightColor: "transparent",
+    borderBottomColor: "#FFFFFF",
+    marginBottom: -1,
+  },
+  floatingChip: {
+    backgroundColor: "#FFFFFF",
+    borderRadius: 999,
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    shadowColor: "#000",
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.14,
+    shadowRadius: 8,
+    elevation: 6,
+  },
+  floatingChipText: {
+    color: "#0F172A",
+    fontSize: 12,
+    fontWeight: "600",
+    letterSpacing: 0.2,
   },
 });
 

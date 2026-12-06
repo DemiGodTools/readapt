@@ -1,4 +1,4 @@
-import React, { useRef, useMemo } from "react";
+import React, { useRef, useMemo, useEffect } from "react";
 import {
   View,
   Text,
@@ -6,6 +6,7 @@ import {
   Pressable,
   Image,
   Animated,
+  Easing,
   StyleProp,
   ViewStyle,
   Platform,
@@ -21,6 +22,95 @@ interface StreakBadgeProps {
   style?: StyleProp<ViewStyle>;
 }
 
+interface ParticleConfig {
+  id: number;
+  leftPct: number;
+  topPct: number;
+  size: number;
+  color: string;
+  driftX: number;
+  riseY: number;
+  duration: number;
+  delay: number;
+}
+
+const PARTICLE_CONFIGS: ParticleConfig[] = [
+  { id: 1, leftPct: 54, topPct: 68, size: 2.5, color: "#FFD166", driftX: -3, riseY: -13, duration: 2200, delay: 0 },
+  { id: 2, leftPct: 76, topPct: 72, size: 2, color: "#FFA200", driftX: 4, riseY: -15, duration: 2600, delay: 450 },
+  { id: 3, leftPct: 88, topPct: 58, size: 2.2, color: "#FFE599", driftX: 2.5, riseY: -12, duration: 2000, delay: 900 },
+  { id: 4, leftPct: 64, topPct: 45, size: 1.8, color: "#FF7B00", driftX: -2, riseY: -14, duration: 2400, delay: 1300 },
+  { id: 5, leftPct: 42, topPct: 65, size: 2.2, color: "#FFB703", driftX: -3.5, riseY: -11, duration: 2300, delay: 700 },
+  { id: 6, leftPct: 82, topPct: 40, size: 1.6, color: "#FFF3B0", driftX: 3, riseY: -12, duration: 2100, delay: 1650 },
+];
+
+const EmberParticle: React.FC<{ config: ParticleConfig }> = ({ config }) => {
+  const progress = useRef(new Animated.Value(0)).current;
+
+  useEffect(() => {
+    let anim: Animated.CompositeAnimation | null = null;
+    const timeout = setTimeout(() => {
+      anim = Animated.loop(
+        Animated.sequence([
+          Animated.timing(progress, {
+            toValue: 0,
+            duration: 0,
+            useNativeDriver: true,
+          }),
+          Animated.timing(progress, {
+            toValue: 1,
+            duration: config.duration,
+            easing: Easing.out(Easing.quad),
+            useNativeDriver: true,
+          }),
+        ])
+      );
+      anim.start();
+    }, config.delay);
+
+    return () => {
+      clearTimeout(timeout);
+      if (anim) anim.stop();
+    };
+  }, [config.delay, config.duration, progress]);
+
+  const translateY = progress.interpolate({
+    inputRange: [0, 1],
+    outputRange: [0, config.riseY],
+  });
+
+  const translateX = progress.interpolate({
+    inputRange: [0, 0.5, 1],
+    outputRange: [0, config.driftX * 0.6, config.driftX],
+  });
+
+  const opacity = progress.interpolate({
+    inputRange: [0, 0.2, 0.75, 1],
+    outputRange: [0, 0.85, 0.55, 0],
+  });
+
+  const scale = progress.interpolate({
+    inputRange: [0, 0.35, 1],
+    outputRange: [0.5, 1.15, 0.35],
+  });
+
+  return (
+    <Animated.View
+      pointerEvents="none"
+      style={{
+        position: "absolute",
+        left: `${config.leftPct}%`,
+        top: `${config.topPct}%`,
+        width: config.size,
+        height: config.size,
+        borderRadius: config.size / 2,
+        backgroundColor: config.color,
+        opacity,
+        transform: [{ translateX }, { translateY }, { scale }],
+      }}
+    />
+  );
+};
+
 export const StreakBadge: React.FC<StreakBadgeProps> = ({
   streak: propStreak,
   isCompletedToday: propIsCompleted,
@@ -31,6 +121,7 @@ export const StreakBadge: React.FC<StreakBadgeProps> = ({
   const { streak: hookStreak, isCompletedToday: hookIsCompleted } = useStreak();
   const navigation = useNavigation<any>();
   const scaleAnim = useRef(new Animated.Value(1)).current;
+  const aliveAnim = useRef(new Animated.Value(1)).current;
 
   // Prioritize explicit prop, otherwise use reactive hook streak
   const effectiveStreak =
@@ -44,6 +135,31 @@ export const StreakBadge: React.FC<StreakBadgeProps> = ({
   // Active if streak > 0 OR completed today
   const isActive = effectiveStreak > 0 || effectiveCompleted;
   const displayCount = Math.max(0, effectiveStreak);
+
+  useEffect(() => {
+    if (!isActive) {
+      aliveAnim.setValue(1);
+      return;
+    }
+    const pulse = Animated.loop(
+      Animated.sequence([
+        Animated.timing(aliveAnim, {
+          toValue: 1.035,
+          duration: 1600,
+          easing: Easing.inOut(Easing.sin),
+          useNativeDriver: true,
+        }),
+        Animated.timing(aliveAnim, {
+          toValue: 1,
+          duration: 1600,
+          easing: Easing.inOut(Easing.sin),
+          useNativeDriver: true,
+        }),
+      ])
+    );
+    pulse.start();
+    return () => pulse.stop();
+  }, [isActive, aliveAnim]);
 
   const handlePressIn = () => {
     Animated.spring(scaleAnim, {
@@ -113,18 +229,30 @@ export const StreakBadge: React.FC<StreakBadgeProps> = ({
 
         {/* Dynamic native text rendered only when streak is active (>0). streakoff.png already has the pristine metallic 0. */}
         {isActive && (
-          <View style={styles.numberSlot} pointerEvents="none">
-            <Text
+          <>
+            <Animated.View
               style={[
-                styles.streakNumber,
-                styles.streakNumberActive,
-                { fontSize: dimensions.fontSize },
+                styles.numberSlot,
+                { transform: [{ scale: aliveAnim }] },
               ]}
-              numberOfLines={1}
+              pointerEvents="none"
             >
-              {displayCount}
-            </Text>
-          </View>
+              <Text
+                style={[
+                  styles.streakNumber,
+                  styles.streakNumberActive,
+                  { fontSize: dimensions.fontSize },
+                ]}
+                numberOfLines={1}
+              >
+                {displayCount}
+              </Text>
+            </Animated.View>
+            {displayCount > 0 &&
+              PARTICLE_CONFIGS.map((p) => (
+                <EmberParticle key={p.id} config={p} />
+              ))}
+          </>
         )}
       </Animated.View>
     </Pressable>

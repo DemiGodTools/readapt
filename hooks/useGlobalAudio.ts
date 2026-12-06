@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo } from "react";
+import { useCallback, useMemo, useSyncExternalStore } from "react";
 import { Platform } from "react-native";
 import {
   createAudioPlayer,
@@ -6,17 +6,10 @@ import {
   AudioPlayer,
   AudioStatus as ExpoAudioStatus,
 } from "expo-audio";
-import * as FileSystem from "expo-file-system/legacy";
-import AsyncStorage from "@react-native-async-storage/async-storage";
 import { AudioCacheManager } from "./AudioCacheManager";
 import { IChapter } from "../types/Chapter";
 import { WEB_PORTAL_BASE } from "../lib/api";
 import { trackEvent, recordCrashlyticsError } from "../lib/analytics";
-
-let Notifications: any = null;
-try {
-  Notifications = require("expo-notifications");
-} catch (_) {}
 
 export type StreamProtocol = "hls" | "dash" | "range-chunk" | "local";
 
@@ -35,46 +28,41 @@ export interface AudioStatus {
   error?: string | null;
 }
 
-interface HotPlayerEntry {
-  trackId: string;
-  mediaUrl: string;
-  resolvedUri: string;
-  protocol: StreamProtocol;
-  player: AudioPlayer;
-  subscription?: { remove: () => void };
-  durationSec: number;
-  lastUsedAt: number;
-  lockScreenMetadataSynced?: boolean;
+export interface AudioStoreSnapshot {
+  status: AudioStatus;
+  currentTrack: IChapter | null;
+  currentTrackId: string;
 }
 
-const MAX_HOT_RAM_PLAYERS = 3;
 const FORWARD_BUFFER_HORIZON_SEC = 120;
-const DEFAULT_FALLBACK_URL = "https://www.soundhelix.com/examples/mp3/SoundHelix-Song-1.mp3";
-const MEDIA_NOTIFICATION_ID = "readapt-active-media-notification";
+const LOCK_SCREEN_OPTIONS = { showSeekForward: true, showSeekBackward: true };
 
-const hotPlayerPool: Map<string, HotPlayerEntry> = new Map();
+// ==========================================
+// SINGLE-INSTANCE NATIVE AUDIO ENGINE
+// ==========================================
 let globalPlayer: AudioPlayer | null = null;
+let globalPlayerSub: { remove: () => void } | null = null;
 let globalCurrentTrack: IChapter | null = null;
+let globalCurrentTrackId = "";
+let globalActiveMediaUrl = "";
+let globalDurationFallbackSec = 0;
+let lockScreenMetadataSynced = false;
 
 let globalPlayIntent = false;
 let globalPlaybackRate = 1.0;
 let globalVolume = 1.0;
 
 let currentLoadToken = 0;
+let activeSeekSeq = 0;
 let seekLockUntil = 0;
 let seekDebounceTimer: ReturnType<typeof setTimeout> | null = null;
-let userScrubbing = false; 
+let userScrubbing = false;
 let pendingInitialSeekSec = 0;
 let targetSeekPosition: number | null = null;
 let targetSeekTimestamp = 0;
 
-// Lock-screen / notification-center (system transport controls)
-const LOCK_SCREEN_OPTIONS = { showSeekForward: true, showSeekBackward: true };
 let lockScreenTrackId = "";
 let lockScreenOwnerPlayer: AudioPlayer | null = null;
-
-// Window during which a play() we just issued is trusted over the native state.
-// Outside it, play/pause coming from the lock screen or notification must win.
 let playIntentLockUntil = 0;
 let backgroundCacheTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -89,6 +77,12 @@ let globalStatus: AudioStatus = {
   protocol: "range-chunk",
   bufferedAheadSec: 0,
   isCached: false,
+};
+
+let storeSnapshot: AudioStoreSnapshot = {
+  status: globalStatus,
+  currentTrack: globalCurrentTrack,
+  currentTrackId: globalCurrentTrackId,
 };
 
 export const getTrackId = (track?: IChapter | null): string => {
@@ -123,7 +117,6 @@ interface LockScreenMetadata {
 const buildLockScreenMetadata = (track?: IChapter | null): LockScreenMetadata | null => {
   if (!track) return null;
 
-  // Unpack nested track wrappers (e.g. content, book, data, item)
   const raw: any =
     (track as any).content && typeof (track as any).content === "object"
       ? (track as any).content
@@ -155,15 +148,30 @@ const buildLockScreenMetadata = (track?: IChapter | null): LockScreenMetadata | 
     ? String((raw.toc || (track as any).toc)[0]?.title || "").trim()
     : "";
 
-  const candidateTitle =
-    String(raw.title || (track as any).title || raw.name || (track as any).name || raw.chapterTitle || tocTitle || seriesTitle || "").trim();
+  const candidateTitle = String(
+    raw.title ||
+      (track as any).title ||
+      raw.name ||
+      (track as any).name ||
+      raw.chapterTitle ||
+      tocTitle ||
+      seriesTitle ||
+      ""
+  ).trim();
   const title = candidateTitle || "Readapt Audio";
 
-  const candidateAuthor =
-    String(raw.author || (track as any).author || raw.creator || (track as any).creator || seriesAuthor || "").trim();
+  const candidateAuthor = String(
+    raw.author ||
+      (track as any).author ||
+      raw.creator ||
+      (track as any).creator ||
+      seriesAuthor ||
+      ""
+  ).trim();
   const artist = candidateAuthor || (seriesTitle ? seriesTitle : "Readapt");
 
-  const albumTitle = seriesTitle || String(raw.category?.name || raw.category || "Readapt Audio").trim();
+  const albumTitle =
+    seriesTitle || String(raw.category?.name || raw.category || "Readapt Audio").trim();
 
   const metadata: LockScreenMetadata = {
     title,
@@ -171,12 +179,12 @@ const buildLockScreenMetadata = (track?: IChapter | null): LockScreenMetadata | 
     albumTitle,
   };
 
-  // Resolve cover artwork to a valid absolute HTTP/HTTPS URL
-  const rawCoverCandidate = [ownCover, seriesCover]
-    .find((c) => Boolean(c && typeof c === "string" && c.trim().length > 0))
-    ?.trim() || "";
-  let resolvedArtworkUrl: string | undefined = undefined;
+  const rawCoverCandidate =
+    [ownCover, seriesCover]
+      .find((c) => Boolean(c && typeof c === "string" && c.trim().length > 0))
+      ?.trim() || "";
 
+  let resolvedArtworkUrl: string | undefined;
   if (rawCoverCandidate) {
     if (/^https?:\/\//i.test(rawCoverCandidate)) {
       resolvedArtworkUrl = rawCoverCandidate;
@@ -196,16 +204,7 @@ const buildLockScreenMetadata = (track?: IChapter | null): LockScreenMetadata | 
   return metadata;
 };
 
-/**
- * Publishes the current track to the OS media session so Android shows its stock
- * MediaStyle playback notification and iOS fills the lock screen / control center
- * with the default system transport controls (play/pause + skip).
- */
-const syncLockScreenControls = (
-  player: AudioPlayer | null,
-  track: IChapter | null,
-  force = false
-) => {
+const syncLockScreenControls = (player: AudioPlayer | null, track: IChapter | null) => {
   if (!player || !track) return;
   const trackId = getTrackId(track);
   if (!trackId) return;
@@ -213,7 +212,8 @@ const syncLockScreenControls = (
   const metadata = buildLockScreenMetadata(track);
   if (!metadata) return;
 
-  const isAlreadyActiveOwner = lockScreenOwnerPlayer === player && lockScreenTrackId === trackId;
+  const isAlreadyActiveOwner =
+    lockScreenOwnerPlayer === player && lockScreenTrackId === trackId;
 
   if (!isAlreadyActiveOwner) {
     try {
@@ -258,6 +258,10 @@ const clearLockScreenControls = (player?: AudioPlayer | null) => {
   lockScreenTrackId = "";
   lockScreenOwnerPlayer = null;
   if (!target || !isOwner) return;
+  // Android expo-audio bug: clearLockScreenControls() triggers startForegroundService()
+  // without calling startForeground(), causing ForegroundServiceDidNotStartInTimeException.
+  // On Android, pause() + release()/remove() safely dismisses the media session.
+  if (Platform.OS === "android") return;
   try {
     if (typeof (target as any).clearLockScreenControls === "function") {
       (target as any).clearLockScreenControls();
@@ -274,7 +278,6 @@ export const detectStreamProtocol = (uri: string): StreamProtocol => {
   return "range-chunk";
 };
 
-// UI Thread Communication
 export const setUserScrubbingActive = (active: boolean) => {
   userScrubbing = active;
   if (active) {
@@ -298,41 +301,63 @@ export const parseAnyDurationToSec = (val: any): number => {
 
   if (str.includes(":")) {
     const parts = str.split(":").map((p) => parseFloat(p) || 0);
-    if (parts.length === 3) {
-      return parts[0] * 3600 + parts[1] * 60 + parts[2];
-    }
-    if (parts.length === 2) {
-      return parts[0] * 60 + parts[1];
-    }
-    if (parts.length === 1) {
-      return parts[0];
-    }
+    if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+    if (parts.length === 2) return parts[0] * 60 + parts[1];
+    if (parts.length === 1) return parts[0];
   }
 
   return 0;
 };
 
+// ==========================================
+// SUBSCRIPTION HUB (ATOMIC + TIME STREAM)
+// ==========================================
 const stateListeners: Set<() => void> = new Set();
 const timeListeners: Set<(currentTime: number, duration: number) => void> = new Set();
 const volumeListeners: Set<(volume: number) => void> = new Set();
+const trackEndListeners: Set<(trackId: string) => void> = new Set();
 
-const notifyStateListeners = () => {
+const emitSnapshot = () => {
+  storeSnapshot = {
+    status: globalStatus,
+    currentTrack: globalCurrentTrack,
+    currentTrackId: globalCurrentTrackId,
+  };
   stateListeners.forEach((l) => {
-    try { l(); } catch (_) {}
+    try {
+      l();
+    } catch (_) {}
   });
 };
+
+const subscribeToStore = (listener: () => void) => {
+  stateListeners.add(listener);
+  return () => {
+    stateListeners.delete(listener);
+  };
+};
+
+const getStoreSnapshot = () => storeSnapshot;
+
 const notifyTimeListeners = (c: number, d: number) => {
   timeListeners.forEach((l) => {
-    try { l(c, d); } catch (_) {}
-  });
-};
-const notifyVolumeListeners = (v: number) => {
-  volumeListeners.forEach((l) => {
-    try { l(v); } catch (_) {}
+    try {
+      l(c, d);
+    } catch (_) {}
   });
 };
 
-export const subscribeToPlaybackTime = (listener: (c: number, d: number) => void): (() => void) => {
+const notifyVolumeListeners = (v: number) => {
+  volumeListeners.forEach((l) => {
+    try {
+      l(v);
+    } catch (_) {}
+  });
+};
+
+export const subscribeToPlaybackTime = (
+  listener: (c: number, d: number) => void
+): (() => void) => {
   timeListeners.add(listener);
   listener(globalStatus.currentTime, globalStatus.duration);
   return () => {
@@ -345,6 +370,13 @@ export const subscribeToVolume = (listener: (v: number) => void): (() => void) =
   listener(globalVolume);
   return () => {
     volumeListeners.delete(listener);
+  };
+};
+
+export const subscribeToTrackEnd = (listener: (trackId: string) => void): (() => void) => {
+  trackEndListeners.add(listener);
+  return () => {
+    trackEndListeners.delete(listener);
   };
 };
 
@@ -367,15 +399,26 @@ const updateGlobalStatus = (patch: Partial<AudioStatus>, forceNotify = false) =>
   if (patch.currentTime !== undefined || patch.duration !== undefined) {
     notifyTimeListeners(globalStatus.currentTime, globalStatus.duration);
   }
-  if (forceNotify || prev.playing !== globalStatus.playing || prev.isLoaded !== globalStatus.isLoaded || prev.error !== globalStatus.error) {
-    notifyStateListeners();
+
+  const discreteChanged =
+    prev.playing !== globalStatus.playing ||
+    prev.isLoaded !== globalStatus.isLoaded ||
+    prev.isBuffering !== globalStatus.isBuffering ||
+    prev.playbackRate !== globalStatus.playbackRate ||
+    prev.duration !== globalStatus.duration ||
+    prev.error !== globalStatus.error;
+
+  if (forceNotify || discreteChanged) {
+    emitSnapshot();
   }
 };
 
 const applyRateToPlayer = (player: AudioPlayer | null, rate: number) => {
   if (!player) return;
   try {
-    if (typeof (player as any).setPlaybackRate === "function") (player as any).setPlaybackRate(rate);
+    if (typeof (player as any).setPlaybackRate === "function") {
+      (player as any).setPlaybackRate(rate);
+    }
     (player as any).playbackRate = rate;
   } catch (_) {}
 };
@@ -388,99 +431,162 @@ const applyVolumeToPlayer = (player: AudioPlayer | null, vol: number) => {
   } catch (_) {}
 };
 
-const enforceHotPoolLimit = (excludeTrackId?: string) => {
-  if (hotPlayerPool.size <= MAX_HOT_RAM_PLAYERS) return;
-  const activeId = getTrackId(globalCurrentTrack);
-  const sorted = Array.from(hotPlayerPool.values())
-    .filter((item) => item.trackId !== excludeTrackId && item.trackId !== activeId)
-    .sort((a, b) => a.lastUsedAt - b.lastUsedAt);
+const destroyActivePlayer = (clearLockScreen = false) => {
+  try {
+    globalPlayerSub?.remove();
+  } catch (_) {}
+  globalPlayerSub = null;
 
-  while (hotPlayerPool.size > MAX_HOT_RAM_PLAYERS && sorted.length > 0) {
-    const oldest = sorted.shift();
-    if (oldest) {
-      hotPlayerPool.delete(oldest.trackId);
-      try {
-        oldest.subscription?.remove();
-        if (lockScreenTrackId === oldest.trackId) clearLockScreenControls(oldest.player);
-        oldest.player.pause();
-        if (typeof (oldest.player as any).release === 'function') (oldest.player as any).release();
-        else oldest.player.remove();
-      } catch (_) {}
+  const oldPlayer = globalPlayer;
+  globalPlayer = null;
+  globalActiveMediaUrl = "";
+  lockScreenMetadataSynced = false;
+
+  if (!oldPlayer) return;
+  try {
+    if (clearLockScreen) {
+      clearLockScreenControls(oldPlayer);
     }
-  }
+    oldPlayer.pause();
+    if (typeof (oldPlayer as any).release === "function") {
+      (oldPlayer as any).release();
+    } else {
+      oldPlayer.remove();
+    }
+  } catch (_) {}
 };
 
-const attachStatusListener = (entry: HotPlayerEntry) => {
-  entry.subscription?.remove();
-  entry.subscription = entry.player.addListener("playbackStatusUpdate", (st: ExpoAudioStatus) => {
-    if (!st || getTrackId(globalCurrentTrack) !== entry.trackId) return;
+const attachStatusListener = (player: AudioPlayer, trackId: string) => {
+  try {
+    globalPlayerSub?.remove();
+  } catch (_) {}
+
+  globalPlayerSub = player.addListener("playbackStatusUpdate", (st: ExpoAudioStatus) => {
+    if (!st || globalCurrentTrackId !== trackId || globalPlayer !== player) return;
 
     const isLoadedBool = Boolean(st.isLoaded);
     const nativePlaying = Boolean(st.playing);
     const bufferingBool = Boolean(st.isBuffering);
     const now = Date.now();
 
-    const rawPosSec = typeof st.currentTime === "number" && !isNaN(st.currentTime) ? st.currentTime : 0;
-    const rawDurSec = typeof st.duration === "number" && !isNaN(st.duration) && st.duration > 0 ? st.duration : entry.durationSec;
+    const rawPosSec =
+      typeof st.currentTime === "number" && !isNaN(st.currentTime) ? st.currentTime : 0;
+    const rawDurSec =
+      typeof st.duration === "number" && !isNaN(st.duration) && st.duration > 0
+        ? st.duration
+        : globalDurationFallbackSec;
 
-    // Keep the system media session attached to the active player/track so the
-    // notification center + lock screen controls stay available while playing.
-    if (isLoadedBool && !entry.lockScreenMetadataSynced) {
-      entry.lockScreenMetadataSynced = true;
-      syncLockScreenControls(entry.player, globalCurrentTrack, true);
+    if (isLoadedBool && !lockScreenMetadataSynced) {
+      lockScreenMetadataSynced = true;
+      syncLockScreenControls(player, globalCurrentTrack);
     }
 
-    // Once native playback actually started, stop treating our play() request as fresh.
-    if (isLoadedBool && nativePlaying && now < playIntentLockUntil) {
-      playIntentLockUntil = Math.min(playIntentLockUntil, now + 1200);
+// Once native playback actually starts, release the lock immediately so OS/headset/call pauses win
+    if (isLoadedBool && nativePlaying && playIntentLockUntil > 0) {
+      playIntentLockUntil = 0;
     }
     const intentIsFresh = now < playIntentLockUntil;
 
-    // ELIMINATE FLICKERING: Trust the globalPlayIntent (user intent) as the source of truth.
-    // Only yield to native false if playback naturally finishes.
     if (st.didJustFinish) {
       globalPlayIntent = false;
       void trackEvent("audio_complete", {
-        chapter_id: entry.trackId,
+        chapter_id: trackId,
         duration_sec: Math.round(rawDurSec || 0),
       });
-      updateGlobalStatus({ isLoaded: true, playing: false, isBuffering: false, currentTime: rawDurSec, duration: rawDurSec }, true);
+      // Cache completed range-chunk tracks *after* playback finishes so replays are instant
+      // without competing with active cellular streaming bandwidth.
+      const finishedTrack = globalCurrentTrack;
+      if (finishedTrack && globalStatus.protocol === "range-chunk" && !globalStatus.isCached) {
+        const finishedUrl = resolveBestStreamUrl(finishedTrack);
+        if (finishedUrl) {
+          void AudioCacheManager.cacheTrackInBackground(trackId, finishedUrl).then(() => {
+            if (globalCurrentTrackId === trackId) {
+              updateGlobalStatus({ isCached: true }, true);
+            }
+          });
+        }
+      }
+      updateGlobalStatus(
+        {
+          isLoaded: true,
+          playing: false,
+          isBuffering: false,
+          currentTime: rawDurSec,
+          duration: rawDurSec,
+        },
+        true
+      );
+      trackEndListeners.forEach((l) => {
+        try {
+          l(trackId);
+        } catch (_) {}
+      });
       return;
     }
 
-    // Handle pending initial seek once loaded
+    const nativeErr = (st as any).error;
+    if (nativeErr) {
+      const errMsg = typeof nativeErr === "string" ? nativeErr : nativeErr?.message || "Playback error";
+      globalPlayIntent = false;
+      recordCrashlyticsError(new Error(errMsg), `playbackStatus:${trackId}`);
+      updateGlobalStatus(
+        {
+          playing: false,
+          isBuffering: false,
+          error: errMsg,
+        },
+        true
+      );
+      return;
+    }
+
+    // Seek to initial resume position BEFORE starting playback to eliminate 0:00 audio blip
     if (isLoadedBool && pendingInitialSeekSec > 0) {
       const seekTarget = pendingInitialSeekSec;
       pendingInitialSeekSec = 0;
       targetSeekPosition = seekTarget;
       targetSeekTimestamp = now;
-      seekLockUntil = now + 4000;
-      playIntentLockUntil = now + 6000;
+      seekLockUntil = now + 2500;
       try {
-        void entry.player.seekTo(seekTarget);
-        if (globalPlayIntent) {
-          void entry.player.play();
-        }
+        Promise.resolve(player.seekTo(seekTarget))
+          .then(() => {
+            if (globalPlayer === player && globalCurrentTrackId === trackId && globalPlayIntent) {
+              player.play();
+            }
+          })
+          .catch(() => {
+            if (globalPlayer === player && globalCurrentTrackId === trackId && globalPlayIntent) {
+              try {
+                player.play();
+              } catch (_) {}
+            }
+          });
       } catch (_) {}
     }
 
-    // Check if target seek has arrived at destination
     if (targetSeekPosition !== null) {
       const timeDiff = Math.abs(rawPosSec - targetSeekPosition);
-      if (timeDiff < 1.5 || (now - targetSeekTimestamp > 4500)) {
+      const elapsedSinceSeek = now - targetSeekTimestamp;
+      if ((timeDiff < 1.0 && elapsedSinceSeek > 120) || elapsedSinceSeek > 3500) {
         targetSeekPosition = null;
         seekLockUntil = now + 400;
         if (globalPlayIntent && isLoadedBool && !nativePlaying) {
-          try { entry.player.play(); } catch (_) {}
+          try {
+            player.play();
+          } catch (_) {}
         }
       }
     }
 
-    const isSeekingInProgress = targetSeekPosition !== null || userScrubbing || now < seekLockUntil;
+    const isSeekingInProgress =
+      targetSeekPosition !== null || userScrubbing || now < seekLockUntil;
 
-    // Play/pause that did not come from the app (notification, lock screen, headset
-    // button) owns the state now; adopt it instead of resuming against the user.
-    // ONLY adopt when seek/scrub is not in progress!
+    // Suppress transient <450ms buffering blinks during rapid seeks (Spotify/YT Music feel)
+    const effectiveBuffering =
+      targetSeekPosition !== null && now - targetSeekTimestamp < 450
+        ? false
+        : bufferingBool;
+
     if (
       isLoadedBool &&
       !bufferingBool &&
@@ -491,18 +597,20 @@ const attachStatusListener = (entry: HotPlayerEntry) => {
       globalPlayIntent = nativePlaying;
     }
 
+    // Only auto-resume after a seek completes — never override OS audio-focus interruptions
     if (
       globalPlayIntent &&
       isLoadedBool &&
       !nativePlaying &&
       !bufferingBool &&
       !userScrubbing &&
-      (intentIsFresh || isSeekingInProgress)
+      targetSeekPosition !== null
     ) {
-      try { entry.player.play(); } catch (_) {}
+      try {
+        player.play();
+      } catch (_) {}
     }
 
-    // Ignore native time updates if user is scrubbing or recently triggered a seek
     let resolvedTime = rawPosSec;
     if (targetSeekPosition !== null) {
       resolvedTime = targetSeekPosition;
@@ -515,9 +623,10 @@ const attachStatusListener = (entry: HotPlayerEntry) => {
       playing: globalPlayIntent,
       currentTime: resolvedTime,
       duration: rawDurSec,
-      isBuffering: bufferingBool,
+      isBuffering: effectiveBuffering,
       playbackRate: globalPlaybackRate,
-      bufferedAheadSec: FORWARD_BUFFER_HORIZON_SEC,
+      bufferedAheadSec: effectiveBuffering ? 0 : FORWARD_BUFFER_HORIZON_SEC,
+      error: null,
     });
   });
 };
@@ -536,13 +645,19 @@ const playTrackInternal = async (track: IChapter, initialPositionSec = 0) => {
   const remoteUrl = resolveBestStreamUrl(track);
   const protocol = detectStreamProtocol(remoteUrl);
 
-  // If already playing this track on globalPlayer, just resume or seek
-  if (globalPlayer && getTrackId(globalCurrentTrack) === trackId && hotPlayerPool.has(trackId)) {
+  // Already loaded on our single native player with same URL -> resume/seek directly
+  if (
+    globalPlayer &&
+    globalCurrentTrackId === trackId &&
+    globalActiveMediaUrl === remoteUrl
+  ) {
     globalPlayIntent = true;
     playIntentLockUntil = Date.now() + 2000;
     updateGlobalStatus({ playing: true }, true);
     if (initialPositionSec > 0) void seekToInternal(initialPositionSec);
-    try { globalPlayer.play(); } catch (_) {}
+    try {
+      globalPlayer.play();
+    } catch (_) {}
     syncLockScreenControls(globalPlayer, globalCurrentTrack);
     return;
   }
@@ -553,27 +668,20 @@ const playTrackInternal = async (track: IChapter, initialPositionSec = 0) => {
   }
   void AudioCacheManager.cancelAllBackgroundDownloads(trackId);
 
-  // ⚡ Pause old player on track switch; keep MediaSession alive when switching to a valid track
-  // so Android doesn't thrash stopForeground -> startForegroundService.
-  if (globalPlayer) {
-    try {
-      if (!remoteUrl) {
-        clearLockScreenControls(globalPlayer);
-      }
-      globalPlayer.pause();
-    } catch (_) {}
-  }
-
   if (!remoteUrl) {
+    destroyActivePlayer(true);
     console.warn("No audio media URL found for track:", trackId);
     recordCrashlyticsError(new Error("Audio file unavailable"), `playTrack:${trackId}`);
     void trackEvent("audio_error", { chapter_id: trackId, reason: "missing_url" });
-    updateGlobalStatus({
-      isLoaded: false,
-      playing: false,
-      isBuffering: false,
-      error: "Audio file unavailable",
-    }, true);
+    updateGlobalStatus(
+      {
+        isLoaded: false,
+        playing: false,
+        isBuffering: false,
+        error: "Audio file unavailable",
+      },
+      true
+    );
     return;
   }
 
@@ -582,82 +690,36 @@ const playTrackInternal = async (track: IChapter, initialPositionSec = 0) => {
     title: String((track as any)?.title || "").slice(0, 80),
   });
 
-  // ⚡ Warm Player Reuse: If track already has an active player in pool with matching URL, activate it instantly
-  const existingWarmEntry = hotPlayerPool.get(trackId);
-  if (existingWarmEntry && existingWarmEntry.player) {
-    if (existingWarmEntry.mediaUrl === remoteUrl) {
-      globalPlayer = existingWarmEntry.player;
-      globalCurrentTrack = track;
-      globalPlayIntent = true;
-      playIntentLockUntil = Date.now() + 6000;
-      existingWarmEntry.lastUsedAt = Date.now();
-      applyRateToPlayer(globalPlayer, globalPlaybackRate);
-      applyVolumeToPlayer(globalPlayer, globalVolume);
-      attachStatusListener(existingWarmEntry);
-
-      updateGlobalStatus({
-        isLoaded: true,
-        playing: true,
-        currentTime: initialPositionSec,
-        duration: existingWarmEntry.durationSec || 0,
-        isBuffering: false,
-        playbackRate: globalPlaybackRate,
-        volume: globalVolume,
-        protocol: existingWarmEntry.protocol,
-        error: null,
-      }, true);
-
-      if (initialPositionSec > 0) {
-        pendingInitialSeekSec = initialPositionSec;
-        void seekToInternal(initialPositionSec);
-      }
-      try { globalPlayer.play(); } catch (_) {}
-      syncLockScreenControls(globalPlayer, globalCurrentTrack, true);
-      return;
-    } else {
-      // Audio URL changed! Purge old warm player
-      try {
-        existingWarmEntry.subscription?.remove();
-        existingWarmEntry.player.pause();
-        if (typeof (existingWarmEntry.player as any).release === "function") (existingWarmEntry.player as any).release();
-        else existingWarmEntry.player.remove();
-      } catch (_) {}
-      hotPlayerPool.delete(trackId);
-    }
-  }
-
-  // Clean up any stale unlinked player entry for this trackId
-  if (hotPlayerPool.has(trackId)) {
-    const oldEntry = hotPlayerPool.get(trackId);
-    try {
-      oldEntry?.subscription?.remove();
-      oldEntry?.player.pause();
-      if (typeof (oldEntry?.player as any).release === "function") (oldEntry?.player as any).release();
-      else oldEntry?.player.remove();
-    } catch (_) {}
-    hotPlayerPool.delete(trackId);
-  }
+  // Strictly release previous native player BEFORE creating the next one (max 1 in RAM)
+  destroyActivePlayer(false);
 
   const loadToken = ++currentLoadToken;
   void ensureAudioSession();
 
   globalCurrentTrack = track;
+  globalCurrentTrackId = trackId;
+  globalDurationFallbackSec = parseAnyDurationToSec(
+    (track as any)?.duration || (track as any)?.audioDuration
+  );
   globalPlayIntent = true;
-  playIntentLockUntil = Date.now() + 8000;
-  
-  updateGlobalStatus({
-    isLoaded: false,
-    playing: true,
-    currentTime: initialPositionSec,
-    duration: 0,
-    isBuffering: true,
-    playbackRate: globalPlaybackRate,
-    volume: globalVolume,
-    protocol,
-    error: null,
-  }, true);
+  playIntentLockUntil = Date.now() + 2000;
 
-  // Instant Playback Fast-Track: Check cache instantly, fallback to direct stream
+  updateGlobalStatus(
+    {
+      isLoaded: false,
+      playing: true,
+      currentTime: initialPositionSec,
+      duration: globalDurationFallbackSec,
+      isBuffering: true,
+      playbackRate: globalPlaybackRate,
+      volume: globalVolume,
+      protocol,
+      error: null,
+    },
+    true
+  );
+
+  // Instant cache check -> fallback to direct stream
   let playbackUri = remoteUrl;
   let isCached = false;
   try {
@@ -673,53 +735,28 @@ const playTrackInternal = async (track: IChapter, initialPositionSec = 0) => {
   try {
     const player = createNativeStreamPlayer(playbackUri);
     globalPlayer = player;
+    globalActiveMediaUrl = remoteUrl;
+    lockScreenMetadataSynced = false;
+
     applyRateToPlayer(player, globalPlaybackRate);
     applyVolumeToPlayer(player, globalVolume);
+    attachStatusListener(player, trackId);
 
-    const initialDurationSec = parseAnyDurationToSec(
-      (track as any)?.duration || (track as any)?.audioDuration
-    );
-
-    const newEntry: HotPlayerEntry = {
-      trackId, mediaUrl: remoteUrl, resolvedUri: playbackUri,
-      protocol: isCached ? "local" : protocol,
-      player, durationSec: initialDurationSec, lastUsedAt: Date.now(),
-    };
-
-    attachStatusListener(newEntry);
-    hotPlayerPool.set(trackId, newEntry);
-    enforceHotPoolLimit(trackId);
-
-    pendingInitialSeekSec = initialPositionSec;
-    player.play();
-
-    // Hand the track to the OS so the system notification / lock screen controls appear
-    syncLockScreenControls(player, track, true);
-    
-    // Delay background full-file caching by 6s so ExoPlayer's initial buffering & seeking
-    // get 100% of the network bandwidth without competing against a parallel download.
-    if (!isCached && protocol === "range-chunk") {
-      if (backgroundCacheTimer) clearTimeout(backgroundCacheTimer);
-      backgroundCacheTimer = setTimeout(() => {
-        backgroundCacheTimer = null;
-        if (
-          loadToken === currentLoadToken &&
-          globalCurrentTrack &&
-          getTrackId(globalCurrentTrack) === trackId
-        ) {
-          AudioCacheManager.cacheTrackInBackground(trackId, remoteUrl)
-            .then(() => {
-              if (globalCurrentTrack && getTrackId(globalCurrentTrack) === trackId) {
-                updateGlobalStatus({ isCached: true }, true);
-              }
-            })
-            .catch(() => {});
-        }
-      }, 6000);
+    if (initialPositionSec > 0) {
+      // Wait for isLoadedBool in attachStatusListener to seek first, then play() (zero 0:00 blip)
+      pendingInitialSeekSec = initialPositionSec;
+    } else {
+      pendingInitialSeekSec = 0;
+      player.play();
     }
+    syncLockScreenControls(player, track);
+    updateGlobalStatus({ isCached }, true);
   } catch (err: any) {
     globalPlayIntent = false;
-    updateGlobalStatus({ isBuffering: false, playing: false, error: err?.message }, true);
+    updateGlobalStatus(
+      { isBuffering: false, playing: false, error: err?.message },
+      true
+    );
   }
 };
 
@@ -743,27 +780,32 @@ const seekToInternal = (seconds: number) => {
   const maxDur = globalStatus.duration > 0 ? globalStatus.duration : Number.MAX_SAFE_INTEGER;
   const clamped = Math.max(0, Math.min(seconds, maxDur));
 
+  const mySeekSeq = ++activeSeekSeq;
   targetSeekPosition = clamped;
   targetSeekTimestamp = Date.now();
-  seekLockUntil = Date.now() + 5000;
-  playIntentLockUntil = Date.now() + 8000;
+  seekLockUntil = Date.now() + 2500;
+  playIntentLockUntil = Date.now() + 1000;
 
-  // Optimistic UI Update immediately so UI slider moves instantaneously
-  updateGlobalStatus({ currentTime: clamped, isBuffering: true }, false);
+  // Update time immediately without flashing a buffering spinner on every tap/seek
+  updateGlobalStatus({ currentTime: clamped }, true);
 
-  // Debounce the native seek to bundle rapid clicks/scrubs
   const seekToken = currentLoadToken;
   if (seekDebounceTimer) clearTimeout(seekDebounceTimer);
   seekDebounceTimer = setTimeout(async () => {
     try {
-      if (seekToken !== currentLoadToken || !globalPlayer) return;
+      if (seekToken !== currentLoadToken || mySeekSeq !== activeSeekSeq || !globalPlayer) return;
       const targetPlayer = globalPlayer;
       await (targetPlayer as any).seekTo(clamped);
-      if (seekToken === currentLoadToken && globalPlayer === targetPlayer && globalPlayIntent) {
+      if (
+        seekToken === currentLoadToken &&
+        mySeekSeq === activeSeekSeq &&
+        globalPlayer === targetPlayer &&
+        globalPlayIntent
+      ) {
         targetPlayer.play();
       }
     } catch (_) {}
-  }, 50);
+  }, 30);
 };
 
 const setPlaybackRateInternal = (rate: number) => {
@@ -798,41 +840,84 @@ const removeAllTracksInternal = () => {
   }
   void AudioCacheManager.cancelAllBackgroundDownloads();
   globalPlayIntent = false;
-  const active = globalPlayer;
-  globalPlayer = null;
+  destroyActivePlayer(true);
   globalCurrentTrack = null;
+  globalCurrentTrackId = "";
+  globalDurationFallbackSec = 0;
 
-  updateGlobalStatus({ isLoaded: false, playing: false, currentTime: 0, duration: 0, isBuffering: false }, true);
-  
-  if (active) {
-    try {
-      clearLockScreenControls(active);
-      active.pause();
-      if (typeof (active as any).release === 'function') (active as any).release();
-      else active.remove();
-    } catch (_) {}
-  }
-  hotPlayerPool.forEach((entry) => {
-    try {
-      entry.subscription?.remove();
-      entry.player.pause();
-      if (typeof (entry.player as any).release === 'function') (entry.player as any).release();
-      else entry.player.remove();
-    } catch (_) {}
-  });
-  hotPlayerPool.clear();
+  updateGlobalStatus(
+    {
+      isLoaded: false,
+      playing: false,
+      currentTime: 0,
+      duration: 0,
+      isBuffering: false,
+    },
+    true
+  );
 };
 
 export const updateCurrentTrackMetadata = (track: Partial<IChapter>) => {
   if (!globalCurrentTrack) return;
-  const curId = getTrackId(globalCurrentTrack);
+  const curId = globalCurrentTrackId;
   const newId = getTrackId(track as IChapter);
   if (!newId || !curId || curId === newId) {
     globalCurrentTrack = { ...globalCurrentTrack, ...track };
     refreshLockScreenMetadata(globalCurrentTrack);
-    notifyStateListeners();
+    emitSnapshot();
   }
 };
+
+// ==========================================
+// GRANULAR SELECTOR HOOKS (ZERO RE-RENDER STORM)
+// ==========================================
+export function useAudioSelector<T>(selector: (snap: AudioStoreSnapshot) => T): T {
+  return useSyncExternalStore(
+    subscribeToStore,
+    () => selector(getStoreSnapshot()),
+    () => selector(getStoreSnapshot())
+  );
+}
+
+export const useAudioIsPlaying = (trackId?: string): boolean =>
+  useAudioSelector((s) =>
+    trackId ? s.currentTrackId === trackId && Boolean(s.status.playing) : Boolean(s.status.playing)
+  );
+
+export const useAudioIsBuffering = (trackId?: string): boolean =>
+  useAudioSelector((s) =>
+    trackId
+      ? s.currentTrackId === trackId && Boolean(s.status.isBuffering)
+      : Boolean(s.status.isBuffering)
+  );
+
+export const useAudioIsLoaded = (trackId?: string): boolean =>
+  useAudioSelector((s) =>
+    trackId ? s.currentTrackId === trackId && Boolean(s.status.isLoaded) : Boolean(s.status.isLoaded)
+  );
+
+export const useAudioPlaybackRate = (): number =>
+  useAudioSelector((s) => s.status.playbackRate || 1.0);
+
+export const useAudioDuration = (trackId?: string): number =>
+  useAudioSelector((s) =>
+    trackId ? (s.currentTrackId === trackId ? s.status.duration || 0 : 0) : s.status.duration || 0
+  );
+
+export const useAudioCurrentTrack = (): IChapter | null =>
+  useAudioSelector((s) => s.currentTrack);
+
+export const useAudioCurrentTrackId = (): string =>
+  useAudioSelector((s) => s.currentTrackId);
+
+export const useAudioError = (trackId?: string): string | null =>
+  useAudioSelector((s) =>
+    trackId
+      ? s.currentTrackId === trackId
+        ? s.status.error || null
+        : null
+      : s.status.error || null
+  );
 
 export const useGlobalAudioActions = () => {
   const playTrack = useCallback((t: IChapter, sec?: number) => playTrackInternal(t, sec), []);
@@ -847,22 +932,60 @@ export const useGlobalAudioActions = () => {
   const setPlaybackRate = useCallback((rate: number) => setPlaybackRateInternal(rate), []);
   const setVolume = useCallback((vol: number) => setVolumeDirect(vol), []);
   const removeAllTracks = useCallback(() => removeAllTracksInternal(), []);
-  const preloadTrack = useCallback((track: IChapter) => AudioCacheManager.warmTrackMetadata(getTrackId(track), resolveBestStreamUrl(track)), []);
-  const updateTrackMetadata = useCallback((track: Partial<IChapter>) => updateCurrentTrackMetadata(track), []);
-
-  return useMemo(() => ({ playTrack, togglePlay, pause, seekTo, setPlaybackRate, setVolume, removeAllTracks, preloadTrack, updateTrackMetadata }), [playTrack, togglePlay, pause, seekTo, setPlaybackRate, setVolume, removeAllTracks, preloadTrack, updateTrackMetadata]);
-};
-
-export const useGlobalAudio = () => {
-  const [, setTick] = useState(0);
-  useEffect(() => {
-    const listener = () => setTick((t) => t + 1);
-    stateListeners.add(listener);
-    return () => { stateListeners.delete(listener); };
+  const preloadTrack = useCallback(
+    (track: IChapter) =>
+      AudioCacheManager.warmTrackMetadata(getTrackId(track), resolveBestStreamUrl(track)),
+    []
+  );
+  const updateTrackMetadata = useCallback(
+    (track: Partial<IChapter>) => updateCurrentTrackMetadata(track),
+    []
+  );
+  const retryCurrentTrack = useCallback(() => {
+    if (!globalCurrentTrack) return;
+    const resumeAt = globalStatus.currentTime || 0;
+    destroyActivePlayer(false);
+    void playTrackInternal(globalCurrentTrack, resumeAt);
   }, []);
 
+  return useMemo(
+    () => ({
+      playTrack,
+      togglePlay,
+      pause,
+      seekTo,
+      setPlaybackRate,
+      setVolume,
+      removeAllTracks,
+      preloadTrack,
+      updateTrackMetadata,
+      retryCurrentTrack,
+    }),
+    [
+      playTrack,
+      togglePlay,
+      pause,
+      seekTo,
+      setPlaybackRate,
+      setVolume,
+      removeAllTracks,
+      preloadTrack,
+      updateTrackMetadata,
+      retryCurrentTrack,
+    ]
+  );
+};
+
+// Backward-compatible hook (for MiniPlayer or any unmigrated screen)
+export const useGlobalAudio = () => {
+  const snap = useSyncExternalStore(subscribeToStore, getStoreSnapshot, getStoreSnapshot);
   const actions = useGlobalAudioActions();
-  return { player: globalPlayer, status: globalStatus, currentTrack: globalCurrentTrack, ...actions };
+  return {
+    player: globalPlayer,
+    status: snap.status,
+    currentTrack: snap.currentTrack,
+    ...actions,
+  };
 };
 
 export default useGlobalAudio;

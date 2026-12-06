@@ -107,6 +107,15 @@ const YourFeedIcon = () => (
   </Svg>
 );
 
+const FeaturedIcon = () => (
+  <Svg width={18} height={18} viewBox="0 0 24 24" fill="none">
+    <Path
+      d="M12 2C12.4 7.2 16.8 11.6 22 12C16.8 12.4 12.4 16.8 12 22C11.6 16.8 7.2 12.4 2 12C7.2 11.6 11.6 7.2 12 2Z"
+      fill="#FBBF24"
+    />
+  </Svg>
+);
+
 function ContentSlider({ data }: { data: any[] }) {
   if (!data || data.length === 0) return null;
 
@@ -848,6 +857,7 @@ const HomeScreen = () => {
           </Text>
         </View>
 
+        <SectionHeader title="Something New" icon={<FeaturedIcon />} />
         <BannerSlider banners={bannerList} loading={loading} />
 
         {joinedSeriesId && seriesData && (

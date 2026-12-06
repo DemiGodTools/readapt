@@ -4,6 +4,7 @@ import { useStreak } from "./useStreak";
 
 const BATCH_FLUSH_INTERVAL_MS = 10000; // Flush to streak tracker every 10 seconds
 const MIN_VALID_FLUSH_SECONDS = 3; // Minimum 3 seconds before dispatching batch (1 when forced)
+const MIN_PAGE_FLUSH_INTERVAL_MS = 10000; // Prevent burst SQLite/HTTP writes on rapid page swiping
 
 interface ReadingTrackerOptions {
   isActive: boolean;
@@ -27,6 +28,7 @@ export const useReadingTracker = ({
 
   const pendingSecondsRef = useRef(0);
   const lastAudioWallTimeRef = useRef(Date.now());
+  const lastPageFlushAtRef = useRef(0);
   const appStateRef = useRef<AppStateStatus>(AppState.currentState);
   const isAudioPlayingRef = useRef(isPlayingAudio);
   isAudioPlayingRef.current = isPlayingAudio;
@@ -37,6 +39,7 @@ export const useReadingTracker = ({
       const toFlush = pendingSecondsRef.current;
       if (toFlush >= (force ? 1 : MIN_VALID_FLUSH_SECONDS)) {
         pendingSecondsRef.current = 0;
+        lastPageFlushAtRef.current = Date.now();
         await recordReadingSeconds(toFlush, { inReader: true });
       }
     },
@@ -46,10 +49,16 @@ export const useReadingTracker = ({
   // Backward-compatible user activity callbacks (no AFK check, so no-op)
   const onUserActivity = useCallback(() => {}, []);
 
-  // Handle page turn or scroll progression -> flush accumulated progress
+  // Throttled page-turn flush: avoids SQLite + network storms during rapid 100-page swipes
   const onPageChange = useCallback(
     (_newPage?: number) => {
-      flushSeconds(true);
+      const now = Date.now();
+      if (
+        pendingSecondsRef.current >= MIN_VALID_FLUSH_SECONDS &&
+        now - lastPageFlushAtRef.current >= MIN_PAGE_FLUSH_INTERVAL_MS
+      ) {
+        void flushSeconds(false);
+      }
     },
     [flushSeconds]
   );

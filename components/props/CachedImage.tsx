@@ -124,29 +124,33 @@ const CachedImage = ({
   children,
 }: CachedImageProps) => {
   const [failed, setFailed] = useState(false);
+  const [loaded, setLoaded] = useState(false);
   const [from, to] = gradientFor(label || "readapt");
   const initial = label.trim().charAt(0).toUpperCase();
 
   // A new source deserves a fresh attempt even if the previous one failed.
   useEffect(() => {
     setFailed(false);
+    setLoaded(false);
   }, [uri]);
 
   const showImage = isRenderableUrl(uri) && !failed;
+  const showPlaceholder = !showImage || !loaded;
 
   return (
     <View style={[styles.wrapper, style]}>
-      {placeholder ?? (
-        <LinearGradient
-          colors={[from, to]}
-          start={{ x: 0, y: 0 }}
-          end={{ x: 1, y: 1 }}
-          style={StyleSheet.absoluteFillObject}
-          pointerEvents="none"
-        />
-      )}
+      {showPlaceholder &&
+        (placeholder ?? (
+          <LinearGradient
+            colors={[from, to]}
+            start={{ x: 0, y: 0 }}
+            end={{ x: 1, y: 1 }}
+            style={StyleSheet.absoluteFillObject}
+            pointerEvents="none"
+          />
+        ))}
 
-      {showInitial && initial ? (
+      {showPlaceholder && showInitial && initial ? (
         <View style={styles.center} pointerEvents="none">
           <Text style={[styles.initial, { fontSize: letterSize }]}>{initial}</Text>
         </View>
@@ -163,7 +167,10 @@ const CachedImage = ({
           recyclingKey={uri as string}
           allowDownscaling
           blurRadius={blurRadius}
-          onLoad={onLoad}
+          onLoad={() => {
+            setLoaded(true);
+            onLoad?.();
+          }}
           onError={() => {
             setFailed(true);
             onError?.();

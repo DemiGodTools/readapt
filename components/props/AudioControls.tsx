@@ -1,8 +1,14 @@
 import React, { useRef, useEffect, useState, useCallback, useMemo, memo } from "react";
-import { View, Text, Pressable, TouchableOpacity, StyleSheet } from "react-native";
+import { View, Text, Pressable, StyleSheet, ActivityIndicator } from "react-native";
 import Svg, { Polygon, Rect, Polyline } from "react-native-svg";
 import {
-  useGlobalAudio,
+  useGlobalAudioActions,
+  useAudioCurrentTrack,
+  useAudioIsPlaying,
+  useAudioIsBuffering,
+  useAudioDuration,
+  useAudioIsLoaded,
+  useAudioError,
   parseAnyDurationToSec,
   subscribeToPlaybackTime,
 } from "../../hooks/useGlobalAudio";
@@ -32,7 +38,15 @@ const colors = {
 const TAB_ROUTES = ["Home", "Categories", "Search", "Downloads", "Profile"];
 
 const MiniPlayButton = memo(
-  ({ playing, onToggle }: { playing: boolean; onToggle: () => void }) => {
+  ({
+    playing,
+    buffering,
+    onToggle,
+  }: {
+    playing: boolean;
+    buffering?: boolean;
+    onToggle: () => void;
+  }) => {
     return (
       <Pressable
         onPress={() => {
@@ -42,10 +56,12 @@ const MiniPlayButton = memo(
         style={styles.playBtn}
         hitSlop={6}
       >
-        {playing ? (
+        {buffering ? (
+          <ActivityIndicator size="small" color={colors.pillDark} />
+        ) : playing ? (
           <Svg width={16} height={16} viewBox="0 0 24 24" fill="none">
-            <Rect x="6" y="5" width="4" height="14" rx="1" stroke={colors.pillDark} strokeWidth="2.2" />
-            <Rect x="14" y="5" width="4" height="14" rx="1" stroke={colors.pillDark} strokeWidth="2.2" />
+            <Rect x="6" y="5" width="4" height={14} rx="1" stroke={colors.pillDark} strokeWidth="2.2" />
+            <Rect x="14" y="5" width="4" height={14} rx="1" stroke={colors.pillDark} strokeWidth="2.2" />
           </Svg>
         ) : (
           <Svg width={16} height={16} viewBox="0 0 24 24" fill="none">
@@ -58,14 +74,20 @@ const MiniPlayButton = memo(
 );
 
 export default memo(function AudioControls() {
-  const { status, currentTrack, togglePlay, seekTo, removeAllTracks } = useGlobalAudio();
+  const currentTrack = useAudioCurrentTrack();
+  const isPlaying = useAudioIsPlaying();
+  const isBuffering = useAudioIsBuffering();
+  const liveDuration = useAudioDuration();
+  const isLoaded = useAudioIsLoaded();
+  const audioError = useAudioError();
+  const { togglePlay, seekTo, removeAllTracks, retryCurrentTrack } = useGlobalAudioActions();
   const insets = useSafeAreaInsets();
   const [currentScreen, setCurrentScreen] = useState("");
 
   const panY = useSharedValue(0);
   const hasTriggeredOpen = useSharedValue(false);
   const isDismissingRef = useRef(false);
-  const currentTimeRef = useRef(status?.currentTime || 0);
+  const currentTimeRef = useRef(0);
 
   useEffect(() => {
     const unsub = subscribeToPlaybackTime((liveTime: number) => {
@@ -91,9 +113,12 @@ export default memo(function AudioControls() {
   }, []);
 
   const isTabScreen = TAB_ROUTES.includes(currentScreen);
+  const isVisible = Boolean(
+    currentTrack && currentScreen !== "Splash" && currentScreen !== "AudioRdr"
+  );
   const effectiveDuration =
-    status?.duration && status.duration > 0
-      ? status.duration
+    liveDuration > 0
+      ? liveDuration
       : parseAnyDurationToSec((currentTrack as any)?.duration) ||
         parseAnyDurationToSec((currentTrack as any)?.total);
 
@@ -173,7 +198,15 @@ export default memo(function AudioControls() {
     transform: [{ translateY: panY.value }],
   }));
 
-  if (!currentTrack || currentScreen === "Splash" || currentScreen === "AudioRdr") {
+  const handleToggleOrRetry = useCallback(() => {
+    if (audioError) {
+      retryCurrentTrack();
+    } else {
+      togglePlay();
+    }
+  }, [audioError, retryCurrentTrack, togglePlay]);
+
+  if (!isVisible || !currentTrack) {
     return null;
   }
 
@@ -222,7 +255,11 @@ export default memo(function AudioControls() {
               </Svg>
             </Pressable>
 
-            <MiniPlayButton playing={Boolean(status?.playing)} onToggle={togglePlay} />
+            <MiniPlayButton
+              playing={isPlaying}
+              buffering={isBuffering}
+              onToggle={handleToggleOrRetry}
+            />
 
             <Pressable onPress={() => seekRelative(10)} style={styles.controlBtn} hitSlop={6}>
               <Svg width={16} height={16} viewBox="0 0 24 24" fill="none">
@@ -248,15 +285,16 @@ export default memo(function AudioControls() {
 
         <View style={styles.sliderWrapper}>
           <SmoothAudioSlider
-            currentTime={status?.currentTime || 0}
+            currentTime={currentTimeRef.current}
             duration={effectiveDuration}
             onSeek={seekTo}
             showTimeLabels={false}
             mini
+            active={isVisible}
             minimumTrackTintColor="#FFFFFF"
             maximumTrackTintColor="rgba(255, 255, 255, 0.2)"
             thumbTintColor="#FFFFFF"
-            disabled={effectiveDuration <= 0 && !status?.isLoaded}
+            disabled={effectiveDuration <= 0 && !isLoaded}
             toc={currentTrack?.toc}
           />
         </View>

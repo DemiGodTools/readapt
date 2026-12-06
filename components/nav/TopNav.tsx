@@ -85,6 +85,8 @@ const TopNav = () => {
     Animated.spring(scaleAnim, { toValue: 1, useNativeDriver: true }).start();
   };
 
+  const [showEarlyChip, setShowEarlyChip] = React.useState(false);
+
   return (
     <View style={[{ ...styles.navbar }, { paddingTop: insets.top, 
     height: 70 +insets.top, }]}>
@@ -98,9 +100,14 @@ const TopNav = () => {
         <Pressable
           onPressIn={handlePressIn}
           onPressOut={handlePressOut}
+          delayLongPress={250}
+          onLongPress={() => setShowEarlyChip(true)}
           onPress={() => navigation.navigate("Subscription")}>
           <Animated.View style={{ transform: [{ scale: scaleAnim }] }}>
-            <PlanPill />
+            <PlanPill
+              chipVisible={showEarlyChip}
+              onDismissChip={() => setShowEarlyChip(false)}
+            />
           </Animated.View>
         </Pressable>
       </View>

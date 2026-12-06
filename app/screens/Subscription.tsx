@@ -23,6 +23,8 @@ import Animated, {
   Extrapolation
 } from 'react-native-reanimated';
 import Svg, { Path, Rect, Circle, Line } from 'react-native-svg';
+import { useUser } from '../../hooks/useUser';
+import { getEntitlementState } from '../../lib/entitlements';
 
 const { width } = Dimensions.get('window');
 const BANNER_CARD_GAP = 24;
@@ -178,7 +180,10 @@ const InteractiveHeroImage = ({ onInteractionChange }: { onInteractionChange: (a
 
 export default function Subscription() {
   const insets = useSafeAreaInsets();
+  const { user } = useUser();
   const [isRotatingHero, setIsRotatingHero] = useState(false);
+  const { effectivePlanName } = getEntitlementState(user, Date.now());
+  const isEarlyAccess = effectivePlanName === 'Early Access';
 
   return (
     <View style={styles.container}>
@@ -206,6 +211,12 @@ export default function Subscription() {
         scrollEnabled={!isRotatingHero}
       >
         <InteractiveHeroImage onInteractionChange={setIsRotatingHero} />
+
+        <View style={styles.earlyAccessBadge}>
+          <Text style={styles.earlyAccessBadgeText} numberOfLines={1}>
+            {isEarlyAccess ? 'Early Access Active' : effectivePlanName}
+          </Text>
+        </View>
 
         <Text style={styles.overline}>SUBSCRIPTION PLANS</Text>
         <Text style={styles.title}>
@@ -289,6 +300,24 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     marginBottom: 20,
     position: 'relative',
+  },
+  earlyAccessBadge: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 999,
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    marginBottom: 14,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.14,
+    shadowRadius: 8,
+    elevation: 6,
+  },
+  earlyAccessBadgeText: {
+    color: '#0F172A',
+    fontSize: 12,
+    fontWeight: '600',
+    letterSpacing: 0.2,
   },
   baseImageContainer: {
     position: 'absolute',

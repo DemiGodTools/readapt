@@ -4,7 +4,8 @@ import { getSingleDownloaded } from "../lib/downloadManager";
 
 const CACHE_DIR = `${FileSystem.cacheDirectory || ""}audio_cache/`;
 const CACHE_METADATA_KEY = "@readapt_audio_cache_metadata_v1";
-const MAX_CACHE_SIZE_BYTES = 250 * 1024 * 1024; // 250MB Limit
+const MAX_CACHE_SIZE_BYTES = 120 * 1024 * 1024; // 120MB Limit (budget-device safe)
+const INDEX_SAVE_DEBOUNCE_MS = 5000;
 
 interface CachedItem {
   trackId: string;
@@ -21,11 +22,14 @@ const activeDownloads = new Map<
 >();
 const cacheIndex: Map<string, CachedItem> = new Map();
 let isInitialized = false;
+let saveIndexTimer: ReturnType<typeof setTimeout> | null = null;
 
 const ensureCacheDir = async () => {
   try {
     const dirInfo = await FileSystem.getInfoAsync(CACHE_DIR);
-    if (!dirInfo.exists) await FileSystem.makeDirectoryAsync(CACHE_DIR, { intermediates: true });
+    if (!dirInfo.exists) {
+      await FileSystem.makeDirectoryAsync(CACHE_DIR, { intermediates: true });
+    }
   } catch (_) {}
 };
 
@@ -63,17 +67,36 @@ const loadIndex = async () => {
   } catch (_) {}
 };
 
-const saveIndex = async () => {
-  try { await AsyncStorage.setItem(CACHE_METADATA_KEY, JSON.stringify(Array.from(cacheIndex.values()))); } catch (_) {}
+const flushSaveIndex = async () => {
+  if (saveIndexTimer) {
+    clearTimeout(saveIndexTimer);
+    saveIndexTimer = null;
+  }
+  try {
+    await AsyncStorage.setItem(
+      CACHE_METADATA_KEY,
+      JSON.stringify(Array.from(cacheIndex.values()))
+    );
+  } catch (_) {}
+};
+
+const scheduleSaveIndex = () => {
+  if (saveIndexTimer) return;
+  saveIndexTimer = setTimeout(() => {
+    saveIndexTimer = null;
+    void flushSaveIndex();
+  }, INDEX_SAVE_DEBOUNCE_MS);
 };
 
 export const AudioCacheManager = {
-  async getCachedTrackUri(trackId: string, remoteUrl: string): Promise<{ uri: string; isComplete: boolean } | null> {
+  async getCachedTrackUri(
+    trackId: string,
+    remoteUrl: string
+  ): Promise<{ uri: string; isComplete: boolean } | null> {
     if (!remoteUrl) return null;
     try {
       const dl = await getSingleDownloaded(trackId);
       if (dl?.localUri) {
-        // Strict guard: ensure downloaded file is an audio file, never a PDF
         const isAudio =
           dl.type === "audio" ||
           dl.localUri.endsWith(".mp3") ||
@@ -90,24 +113,21 @@ export const AudioCacheManager = {
       await loadIndex();
       const item = cacheIndex.get(trackId);
       if (item) {
-        // Strict guard: cached track MUST match the requested remoteUrl!
         if (item.url === remoteUrl) {
           const itemInfo = await FileSystem.getInfoAsync(item.localPath);
           if (itemInfo.exists && (itemInfo.size ?? 0) > 4096) {
             item.lastUsedAt = Date.now();
-            void saveIndex();
+            scheduleSaveIndex();
             return { uri: item.localPath, isComplete: item.isComplete };
           }
         }
         cacheIndex.delete(trackId);
-        void saveIndex();
+        scheduleSaveIndex();
       }
 
       const filePath = `${CACHE_DIR}${sanitizeFileName(trackId, remoteUrl)}`;
       const fileInfo = await FileSystem.getInfoAsync(filePath);
-      if (fileInfo.exists && (fileInfo.size ?? 0) > 4096) {
-        cacheIndex.set(trackId, { trackId, url: remoteUrl, localPath: filePath, sizeBytes: fileInfo.size || 0, lastUsedAt: Date.now(), isComplete: true });
-        void saveIndex();
+      if (fileInfo.exists && (fileInfo.size ?? 0) > 4096 && item?.isComplete) {
         return { uri: filePath, isComplete: true };
       }
     } catch (_) {}
@@ -122,21 +142,49 @@ export const AudioCacheManager = {
     const existing = cacheIndex.get(trackId);
     if (existing?.isComplete && existing.url === remoteUrl) return;
 
-    const localPath = `${CACHE_DIR}${sanitizeFileName(trackId, remoteUrl)}`;
+    const finalPath = `${CACHE_DIR}${sanitizeFileName(trackId, remoteUrl)}`;
+    const tmpPath = `${finalPath}.tmp`;
     try {
-      const downloadResumable = FileSystem.createDownloadResumable(remoteUrl, localPath, {}, () => {});
-      activeDownloads.set(downloadKey, { trackId, resumable: downloadResumable, localPath });
+      await FileSystem.deleteAsync(tmpPath, { idempotent: true }).catch(() => {});
+      const downloadResumable = FileSystem.createDownloadResumable(
+        remoteUrl,
+        tmpPath,
+        {},
+        () => {}
+      );
+      activeDownloads.set(downloadKey, { trackId, resumable: downloadResumable, localPath: tmpPath });
       const result = await downloadResumable.downloadAsync();
       activeDownloads.delete(downloadKey);
 
-      if (result?.uri) {
+      const status = (result as any)?.status;
+      const isHttpOk = status === undefined || (status >= 200 && status < 300);
+      if (result?.uri && isHttpOk) {
         const fileInfo = await FileSystem.getInfoAsync(result.uri);
-        cacheIndex.set(trackId, { trackId, url: remoteUrl, localPath: result.uri, sizeBytes: fileInfo.exists ? fileInfo.size || 0 : 0, lastUsedAt: Date.now(), isComplete: true });
-        await saveIndex();
-        void this.pruneCacheIfNeeded();
+        const sizeBytes = fileInfo.exists ? fileInfo.size || 0 : 0;
+        const expectedLenHeader = (result as any)?.headers?.["content-length"] || (result as any)?.headers?.["Content-Length"];
+        const expectedBytes = expectedLenHeader ? Number(expectedLenHeader) : 0;
+        const isSizeValid = sizeBytes > 4096 && (!expectedBytes || sizeBytes >= expectedBytes * 0.98);
+
+        if (isSizeValid) {
+          await FileSystem.deleteAsync(finalPath, { idempotent: true }).catch(() => {});
+          await FileSystem.moveAsync({ from: result.uri, to: finalPath });
+          cacheIndex.set(trackId, {
+            trackId,
+            url: remoteUrl,
+            localPath: finalPath,
+            sizeBytes,
+            lastUsedAt: Date.now(),
+            isComplete: true,
+          });
+          await flushSaveIndex();
+          void this.pruneCacheIfNeeded();
+          return;
+        }
       }
+      await FileSystem.deleteAsync(tmpPath, { idempotent: true }).catch(() => {});
     } catch (_) {
       activeDownloads.delete(downloadKey);
+      await FileSystem.deleteAsync(tmpPath, { idempotent: true }).catch(() => {});
     }
   },
 
@@ -174,7 +222,7 @@ export const AudioCacheManager = {
           totalBytes -= item.sizeBytes || 0;
         } catch (_) {}
       }
-      await saveIndex();
+      await flushSaveIndex();
     } catch (_) {}
   },
 };

@@ -27,6 +27,7 @@ export type IChapter = {
   }[];
   lyrics?: string;
   transcript?: string;
+  sources?: string;
   createdAt: Date;
   updatedAt: Date;
 };

@@ -12,28 +12,20 @@ import {
   StyleSheet,
   ScrollView,
   Pressable,
-  Animated,
   Dimensions,
   StatusBar,
-  Modal,
   Share,
   ActivityIndicator,
   DeviceEventEmitter,
   TouchableOpacity,
-  FlatList,
-  TextInput,
   BackHandler,
 } from "react-native";
-import Feather from "react-native-vector-icons/Feather";
 import Svg, {
   Path,
   Line,
   Circle,
   Polyline,
-  Polygon,
-  Rect,
 } from "react-native-svg";
-import * as FileSystem from "expo-file-system/legacy";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useNavigation } from "@react-navigation/native";
 import useAuth from "../../hooks/useAuth";
@@ -41,24 +33,22 @@ import { IS_EARLY_ACCESS_FREE, canUserAccessChapter } from "../../lib/entitlemen
 import ContentCard from "../../components/props/ContentCard";
 import CachedImage from "../../components/props/CachedImage";
 import { IChapter } from "../../types/Chapter";
-import PopButton from "../../components/props/PopButton";
 import { extractValidQuestions, getExpectedQnaCount } from "../../lib/questionUtils";
 import {
-  useGlobalAudio,
+  useGlobalAudioActions,
+  useAudioIsPlaying,
+  useAudioDuration,
+  useAudioCurrentTrack,
+  useAudioCurrentTrackId,
   getTrackId,
   parseAnyDurationToSec,
-  subscribeToPlaybackTime,
 } from "../../hooks/useGlobalAudio";
-import {
-  Gesture,
-  GestureDetector,
-  GestureHandlerRootView,
-} from "react-native-gesture-handler";
 import Reanimated, {
   useSharedValue,
   useAnimatedStyle,
   withSpring,
   withTiming,
+  withSequence,
   runOnJS,
   interpolate,
   Easing,
@@ -94,13 +84,15 @@ import {
   getSingleDownloaded,
   updateDownloadedChapterMetadata,
 } from "../../lib/downloadManager";
-import Carousel from "react-native-reanimated-carousel";
-import { ISeries, ISeriesContent } from "../../types/Series";
-import QuestionCard from "../../components/props/QuestionCard";
-import { IQuestion } from "../../types/Question";
+import { ISeries } from "../../types/Series";
 import SmoothAudioSlider, {
   triggerTactileHaptic,
 } from "../../components/props/SmoothAudioSlider";
+import PlaybackButtons from "../../components/audio/PlaybackButtons";
+import ChapterDetailsPanel from "../../components/audio/ChapterDetailsPanel";
+import FullscreenAudioOverlay from "../../components/audio/FullscreenAudioOverlay";
+import ChapterActionBar from "../../components/reader-shared/ChapterActionBar";
+import ChapterQnaModal from "../../components/reader-shared/ChapterQnaModal";
 
 const colors = {
   bgMain: "#090314",
@@ -115,1126 +107,12 @@ const colors = {
   surfaceVariant: "rgba(255, 255, 255, 0.08)",
 };
 
-const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get("window");
-const DETAILS_SHEET_HEIGHT = Math.min(SCREEN_HEIGHT * 0.58, 480);
-const TOC_WIDTH = Math.min(SCREEN_WIDTH * 0.84, 340);
-const SPEED_SHEET_HEIGHT = 400;
+const { height: SCREEN_HEIGHT } = Dimensions.get("window");
 
 type Props = {
   route: { params: { bookId: string } };
   navigation: any;
 };
-
-type LyricLine = { time: number; text: string };
-
-const parseLyricTimestamp = (ts: string): number => {
-  if (!ts) return -1;
-  const clean = ts.trim().replace(/^\[|\]$/g, "");
-  if (!clean.includes(":")) return -1;
-  const parts = clean.split(":").map((p) => parseFloat(p.replace(",", ".")) || 0);
-  if (parts.length === 3) {
-    return parts[0] * 3600 + parts[1] * 60 + parts[2];
-  }
-  if (parts.length === 2) {
-    return parts[0] * 60 + parts[1];
-  }
-  return -1;
-};
-
-const parseLyrics = (raw?: string | any): LyricLine[] => {
-  if (!raw) return [];
-
-  if (Array.isArray(raw)) {
-    return raw
-      .map((item) => {
-        if (!item || typeof item !== "object") return null;
-        let time = -1;
-        if (typeof item.time === "number") time = item.time;
-        else if (typeof item.start === "number") time = item.start;
-        else if (typeof item.cut === "string") time = parseLyricTimestamp(item.cut);
-        else if (typeof item.timestamp === "string") time = parseLyricTimestamp(item.timestamp);
-        const text = (item.text || item.title || item.line || "").trim();
-        if (!text) return null;
-        return { time, text };
-      })
-      .filter((x): x is LyricLine => x !== null)
-      .sort((a, b) => (a.time >= 0 && b.time >= 0 ? a.time - b.time : 0));
-  }
-
-  if (typeof raw !== "string") return [];
-
-  const trimmed = raw.trim();
-  if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
-    try {
-      const parsed = JSON.parse(trimmed);
-      if (Array.isArray(parsed)) {
-        return parseLyrics(parsed);
-      }
-    } catch (_) {}
-  }
-
-  const lines = trimmed
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
-
-  const timedLines: LyricLine[] = [];
-  const untimedLines: string[] = [];
-
-  // 1. WebVTT / SRT Detection & Parser
-  const isVttOrSrt = lines.slice(0, 10).some((l) => l.toUpperCase().includes("WEBVTT") || /-->/.test(l));
-  if (isVttOrSrt) {
-    let currentStart = -1;
-    for (const line of lines) {
-      if (/^WEBVTT/i.test(line) || /^\d+$/.test(line) || /^NOTE/i.test(line)) continue;
-      const arrowMatch = line.match(/((?:\d{1,2}:)?\d{2}:\d{2}(?:[.,]\d+)?)\s*-->/);
-      if (arrowMatch) {
-        currentStart = parseLyricTimestamp(arrowMatch[1]);
-        continue;
-      }
-      if (currentStart >= 0 && line.length > 0) {
-        timedLines.push({ time: currentStart, text: line });
-        currentStart = -1;
-      }
-    }
-    if (timedLines.length > 0) {
-      return timedLines.sort((a, b) => a.time - b.time);
-    }
-  }
-
-  // 2. Standard LRC: Supports [00:00.000], [00:04.00], [01:02:03.450], [00:00:08], multi-timestamp lines
-  const lrcHeaderRegex = /^(?:\[(?:\d{1,2}:)?\d{2}:\d{2}(?:[.,]\d+)?\])+/;
-  const tagRegex = /^\[([a-zA-Z]+):.*\]$/; // Skip [ar:Singer], [ti:Title] metadata
-
-  for (const line of lines) {
-    if (tagRegex.test(line)) continue;
-
-    const headerMatch = line.match(lrcHeaderRegex);
-    if (headerMatch) {
-      const fullHeader = headerMatch[0];
-      const restOfLine = line.slice(fullHeader.length).replace(/^[-–—:\s]+/, "").trim();
-      const text = restOfLine || "";
-      if (!text) continue;
-
-      const singleTagRegex = /\[((?:\d{1,2}:)?\d{2}:\d{2}(?:[.,]\d+)?)\]/g;
-      let m;
-      while ((m = singleTagRegex.exec(fullHeader)) !== null) {
-        const time = parseLyricTimestamp(m[1]);
-        if (time >= 0) {
-          timedLines.push({ time, text });
-        }
-      }
-      continue;
-    }
-
-    // Try unbracketed timestamp e.g. "00:15 - Intro" or "01:23 Intro"
-    const noBracketMatch = line.match(/^((?:\d{1,2}:)?\d{2}:\d{2}(?:[.,]\d+)?)\s*[-–—:]\s*(.*)$/);
-    if (noBracketMatch) {
-      const time = parseLyricTimestamp(noBracketMatch[1]);
-      const text = noBracketMatch[2].trim();
-      if (time >= 0 && text) {
-        timedLines.push({ time, text });
-        continue;
-      }
-    }
-
-    untimedLines.push(line);
-  }
-
-  if (timedLines.length > 0) {
-    return timedLines.sort((a, b) => a.time - b.time);
-  }
-
-  return untimedLines.map((text) => ({ time: -1, text }));
-};
-
-const SPEED_OPTIONS = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
-const formatSpeedLabel = (rate: number): string =>
-  rate % 1 === 0 ? `${rate.toFixed(1)}x` : `${rate}x`;
-
-const formatDurationStats = (totalSec: number): string => {
-  if (!totalSec || isNaN(totalSec) || totalSec <= 0) return "--:--";
-  const m = Math.floor(totalSec / 60);
-  const s = Math.floor(totalSec % 60);
-  if (m >= 60) {
-    const h = Math.floor(m / 60);
-    const remM = m % 60;
-    return `${h}h ${remM}m`;
-  }
-  return `${m}:${s < 10 ? "0" : ""}${s}`;
-};
-
-// ==========================================
-// 3D COVER CARD (UI THREAD 120 FPS REANIMATED)
-// ==========================================
-const Interactive3DCoverCard = memo(
-  ({
-    coverUri,
-    isLoading,
-    style,
-  }: {
-    coverUri?: string;
-    isLoading?: boolean;
-    style?: any;
-  }) => {
-    const tiltX = useSharedValue(0);
-    const tiltY = useSharedValue(0);
-    const cardScale = useSharedValue(1);
-    const glareOpacity = useSharedValue(0);
-
-    const panGesture = useMemo(
-      () =>
-        Gesture.Pan()
-          .onBegin(() => {
-            "worklet";
-            cardScale.value = withTiming(1.03, { duration: 120 });
-            runOnJS(triggerTactileHaptic)("light");
-          })
-          .onUpdate((e) => {
-            "worklet";
-            const normY = Math.max(-1, Math.min(1, e.translationX / 120));
-            const normX = Math.max(-1, Math.min(1, -e.translationY / 120));
-            tiltX.value = normX;
-            tiltY.value = normY;
-            glareOpacity.value = Math.min(1, Math.hypot(normX, normY) * 0.35);
-          })
-          .onFinalize(() => {
-            "worklet";
-            tiltX.value = withTiming(0, { duration: 180 });
-            tiltY.value = withTiming(0, { duration: 180 });
-            cardScale.value = withTiming(1, { duration: 180 });
-            glareOpacity.value = withTiming(0, { duration: 180 });
-            runOnJS(triggerTactileHaptic)("light");
-          }),
-      [tiltX, tiltY, cardScale, glareOpacity]
-    );
-
-    const animatedCardStyle = useAnimatedStyle(() => {
-      return {
-        transform: [
-          { perspective: 900 },
-          { rotateX: `${tiltX.value * 24}deg` },
-          { rotateY: `${tiltY.value * 24}deg` },
-          { scale: cardScale.value },
-        ],
-      };
-    });
-
-    const animatedGlareStyle = useAnimatedStyle(() => ({
-      opacity: glareOpacity.value,
-    }));
-
-    return (
-      <View style={styles.fs3DCardStage}>
-        <GestureDetector gesture={panGesture}>
-          <Reanimated.View
-            style={[style, styles.fs3DCardInner, animatedCardStyle]}
-          >
-            {coverUri ? (
-              <CachedImage
-                uri={coverUri}
-                style={styles.fsCoverImg}
-                transition={0}
-                showInitial={false}
-              />
-            ) : (
-              <View style={[styles.fsCoverImg, styles.coverPlaceholder]}>
-                {isLoading && <ActivityIndicator color={colors.accent} />}
-              </View>
-            )}
-            <Reanimated.View
-              pointerEvents="none"
-              style={[
-                StyleSheet.absoluteFillObject,
-                styles.card3DGlare,
-                animatedGlareStyle,
-              ]}
-            />
-          </Reanimated.View>
-        </GestureDetector>
-      </View>
-    );
-  }
-);
-
-// ==========================================
-// PLAYBACK BUTTONS (ISOLATED GESTURES)
-// ==========================================
-// ==========================================
-const PlaybackButtons = memo(
-  ({
-    skipBy,
-    canSeek,
-    currentTrack,
-    source,
-    playTrack,
-    togglePlay,
-    isPlaying,
-  }: {
-    skipBy: (amount: number) => void;
-    canSeek: boolean;
-    source: IChapter | null;
-    playTrack: (source: IChapter) => void;
-    currentTrack: any;
-    togglePlay: () => void;
-    isPlaying: boolean;
-  }) => {
-    const playPressAnim = useRef(new Animated.Value(0)).current;
-    const leftSkipAnim = useRef(new Animated.Value(0)).current;
-    const rightSkipAnim = useRef(new Animated.Value(0)).current;
-    const playRippleScale = useRef(new Animated.Value(0.2)).current;
-    const playRippleOpacity = useRef(new Animated.Value(0)).current;
-
-    const triggerRipple = useCallback(
-      (scaleVal: Animated.Value, opacityVal: Animated.Value) => {
-        scaleVal.setValue(0.2);
-        opacityVal.setValue(0.24);
-        Animated.parallel([
-          Animated.timing(scaleVal, {
-            toValue: 2.3,
-            duration: 320,
-            useNativeDriver: true,
-          }),
-          Animated.timing(opacityVal, {
-            toValue: 0,
-            duration: 320,
-            useNativeDriver: true,
-          }),
-        ]).start();
-      },
-      []
-    );
-
-    const handlePlayAction = useCallback(() => {
-      if (!source) return;
-      triggerTactileHaptic("medium");
-      triggerRipple(playRippleScale, playRippleOpacity);
-      const isSameTrack =
-        getTrackId(currentTrack) !== "" &&
-        getTrackId(currentTrack) === getTrackId(source);
-      if (isSameTrack) {
-        togglePlay();
-      } else {
-        playTrack(source);
-      }
-    }, [
-      source,
-      currentTrack,
-      togglePlay,
-      playTrack,
-      triggerRipple,
-      playRippleScale,
-      playRippleOpacity,
-    ]);
-
-    const onPlayPressIn = useCallback(
-      () =>
-        Animated.spring(playPressAnim, {
-          toValue: 1,
-          useNativeDriver: true,
-          friction: 7,
-          tension: 240,
-        }).start(),
-      [playPressAnim]
-    );
-    const onPlayPressOut = useCallback(
-      () =>
-        Animated.spring(playPressAnim, {
-          toValue: 0,
-          useNativeDriver: true,
-          friction: 7,
-          tension: 200,
-        }).start(),
-      [playPressAnim]
-    );
-    const onLeftPressIn = useCallback(() => {
-      triggerTactileHaptic("light");
-      Animated.spring(leftSkipAnim, {
-        toValue: 1,
-        useNativeDriver: true,
-        friction: 7,
-        tension: 220,
-      }).start();
-    }, [leftSkipAnim]);
-    const onLeftPressOut = useCallback(
-      () =>
-        Animated.spring(leftSkipAnim, {
-          toValue: 0,
-          useNativeDriver: true,
-          friction: 7,
-          tension: 190,
-        }).start(),
-      [leftSkipAnim]
-    );
-    const onRightPressIn = useCallback(() => {
-      triggerTactileHaptic("light");
-      Animated.spring(rightSkipAnim, {
-        toValue: 1,
-        useNativeDriver: true,
-        friction: 7,
-        tension: 220,
-      }).start();
-    }, [rightSkipAnim]);
-    const onRightPressOut = useCallback(
-      () =>
-        Animated.spring(rightSkipAnim, {
-          toValue: 0,
-          useNativeDriver: true,
-          friction: 7,
-          tension: 190,
-        }).start(),
-      [rightSkipAnim]
-    );
-
-    const playScaleX = useMemo(
-      () =>
-        playPressAnim.interpolate({
-          inputRange: [0, 1],
-          outputRange: [1, 1.08],
-        }),
-      [playPressAnim]
-    );
-    const playScaleY = useMemo(
-      () =>
-        playPressAnim.interpolate({
-          inputRange: [0, 1],
-          outputRange: [1, 0.95],
-        }),
-      [playPressAnim]
-    );
-    const playInnerScaleX = useMemo(
-      () =>
-        playPressAnim.interpolate({
-          inputRange: [0, 1],
-          outputRange: [1, 0.92],
-        }),
-      [playPressAnim]
-    );
-    const leftNeighborShift = useMemo(
-      () =>
-        playPressAnim.interpolate({
-          inputRange: [0, 1],
-          outputRange: [0, -6],
-        }),
-      [playPressAnim]
-    );
-    const rightNeighborShift = useMemo(
-      () =>
-        playPressAnim.interpolate({
-          inputRange: [0, 1],
-          outputRange: [0, 6],
-        }),
-      [playPressAnim]
-    );
-    const leftSkipScaleX = useMemo(
-      () =>
-        leftSkipAnim.interpolate({
-          inputRange: [0, 1],
-          outputRange: [1, 1.1],
-        }),
-      [leftSkipAnim]
-    );
-    const leftSkipScaleY = useMemo(
-      () =>
-        leftSkipAnim.interpolate({
-          inputRange: [0, 1],
-          outputRange: [1, 0.94],
-        }),
-      [leftSkipAnim]
-    );
-    const rightSkipScaleX = useMemo(
-      () =>
-        rightSkipAnim.interpolate({
-          inputRange: [0, 1],
-          outputRange: [1, 1.1],
-        }),
-      [rightSkipAnim]
-    );
-    const rightSkipScaleY = useMemo(
-      () =>
-        rightSkipAnim.interpolate({
-          inputRange: [0, 1],
-          outputRange: [1, 0.94],
-        }),
-      [rightSkipAnim]
-    );
-    const iconStroke = canSeek ? colors.ctlSkipIcon : "rgba(255,255,255,0.25)";
-
-    return (
-      <View style={styles.playbackButtonsRow}>
-        <Pressable
-          onPress={() => skipBy(-15)}
-          onPressIn={onLeftPressIn}
-          onPressOut={onLeftPressOut}
-          hitSlop={8}
-          disabled={!canSeek}
-        >
-          <Animated.View
-            style={[
-              styles.circleSkipBtn,
-              {
-                transform: [
-                  { translateX: leftNeighborShift },
-                  { scaleX: leftSkipScaleX },
-                  { scaleY: leftSkipScaleY },
-                ],
-              },
-            ]}
-          >
-            <Svg width={22} height={22} viewBox="0 0 24 24" fill="none">
-              <Polygon
-                points="11,19 2,12 11,5"
-                stroke={iconStroke}
-                strokeWidth="2"
-                strokeLinejoin="round"
-                fill="none"
-              />
-              <Polygon
-                points="22,19 13,12 22,5"
-                stroke={iconStroke}
-                strokeWidth="2"
-                strokeLinejoin="round"
-                fill="none"
-              />
-            </Svg>
-          </Animated.View>
-        </Pressable>
-
-        <Pressable
-          onPress={handlePlayAction}
-          onPressIn={onPlayPressIn}
-          onPressOut={onPlayPressOut}
-          hitSlop={8}
-          disabled={!source}
-        >
-          <Animated.View
-            style={[
-              styles.mainPlayBtn,
-              { transform: [{ scaleX: playScaleX }, { scaleY: playScaleY }] },
-            ]}
-          >
-            <Animated.View
-              pointerEvents="none"
-              style={[
-                styles.playRippleCircle,
-                {
-                  opacity: playRippleOpacity,
-                  transform: [{ scale: playRippleScale }],
-                },
-              ]}
-            />
-            <Animated.View
-              style={[
-                styles.mainPlayInner,
-                { transform: [{ scaleX: playInnerScaleX }] },
-              ]}
-            >
-              {isPlaying ? (
-                <Svg width={18} height={18} viewBox="0 0 24 24" fill="none">
-                  <Rect
-                    x="6"
-                    y="5"
-                    width="4.2"
-                    height="14"
-                    rx="1"
-                    stroke={colors.ctlPillIcon}
-                    strokeWidth="2.2"
-                  />
-                  <Rect
-                    x="13.8"
-                    y="5"
-                    width="4.2"
-                    height="14"
-                    rx="1"
-                    stroke={colors.ctlPillIcon}
-                    strokeWidth="2.2"
-                  />
-                </Svg>
-              ) : (
-                <Svg width={18} height={18} viewBox="0 0 24 24" fill="none">
-                  <Polygon
-                    points="7,5 19,12 7,19"
-                    stroke={colors.ctlPillIcon}
-                    strokeWidth="2.2"
-                    strokeLinejoin="round"
-                    fill="none"
-                  />
-                </Svg>
-              )}
-              <Text style={styles.playBtnText}>
-                {isPlaying ? "Pause" : "Play"}
-              </Text>
-            </Animated.View>
-          </Animated.View>
-        </Pressable>
-
-        <Pressable
-          onPress={() => skipBy(15)}
-          onPressIn={onRightPressIn}
-          onPressOut={onRightPressOut}
-          hitSlop={8}
-          disabled={!canSeek}
-        >
-          <Animated.View
-            style={[
-              styles.circleSkipBtn,
-              {
-                transform: [
-                  { translateX: rightNeighborShift },
-                  { scaleX: rightSkipScaleX },
-                  { scaleY: rightSkipScaleY },
-                ],
-              },
-            ]}
-          >
-            <Svg width={22} height={22} viewBox="0 0 24 24" fill="none">
-              <Polygon
-                points="2,19 11,12 2,5"
-                stroke={iconStroke}
-                strokeWidth="2"
-                strokeLinejoin="round"
-                fill="none"
-              />
-              <Polygon
-                points="13,19 22,12 13,5"
-                stroke={iconStroke}
-                strokeWidth="2"
-                strokeLinejoin="round"
-                fill="none"
-              />
-            </Svg>
-          </Animated.View>
-        </Pressable>
-      </View>
-    );
-  }
-);
-
-// ==========================================
-// CHAPTER DETAILS PANEL (DRAGGABLE SHEET)
-// ==========================================
-interface ChapterDetailsPanelProps {
-  isOpen: boolean;
-  onClose: () => void;
-  book: IChapter | null;
-  durationSec: number;
-}
-
-const ChapterDetailsPanel = ({
-  isOpen,
-  onClose,
-  book,
-  durationSec,
-}: ChapterDetailsPanelProps) => {
-  const insets = useSafeAreaInsets();
-  const translateY = useSharedValue(DETAILS_SHEET_HEIGHT);
-
-  useEffect(() => {
-    if (isOpen) {
-      translateY.value = withTiming(0, { duration: 200 });
-    } else {
-      translateY.value = withTiming(DETAILS_SHEET_HEIGHT, { duration: 160 });
-    }
-  }, [isOpen, translateY]);
-
-  const handleClose = useCallback(() => {
-    translateY.value = withTiming(
-      DETAILS_SHEET_HEIGHT,
-      { duration: 160 },
-      () => {
-        runOnJS(onClose)();
-      }
-    );
-  }, [onClose, translateY]);
-
-  const dragGesture = useMemo(
-    () =>
-      Gesture.Pan()
-        .onChange((event) => {
-          if (event.translationY > 0) {
-            translateY.value = event.translationY;
-          }
-        })
-        .onEnd((event) => {
-          if (event.translationY > 60 || event.velocityY > 400) {
-            runOnJS(handleClose)();
-          } else {
-            translateY.value = withTiming(0, { duration: 140 });
-          }
-        }),
-    [handleClose, translateY]
-  );
-
-  const animatedStyles = useAnimatedStyle(() => ({
-    transform: [{ translateY: translateY.value }],
-  }));
-
-  if (!isOpen) return null;
-
-  const publishedDate = (book as any)?.createdAt
-    ? new Date((book as any).createdAt).toLocaleDateString("en-US", {
-        month: "short",
-        day: "numeric",
-        year: "numeric",
-      })
-    : "Recent";
-
-  const authorName =
-    book?.author && book.author.trim() !== "" ? book.author : "Readapt Creator";
-
-  const likesCount =
-    typeof book?.likes === "number"
-      ? book.likes
-      : Array.isArray(book?.likes)
-      ? (book?.likes as any).length
-      : 0;
-
-  const commentsCount =
-    typeof book?.comments === "number"
-      ? book.comments
-      : Array.isArray(book?.comments)
-      ? (book?.comments as any).length
-      : 0;
-
-  return (
-    <View style={StyleSheet.absoluteFillObject} pointerEvents="box-none">
-      <TouchableOpacity
-        style={styles.detailsBackdrop}
-        activeOpacity={1}
-        onPress={handleClose}
-      />
-      <GestureDetector gesture={dragGesture}>
-        <Reanimated.View
-          style={[
-            styles.detailsPanel,
-            { paddingBottom: insets.bottom + 24 },
-            animatedStyles,
-          ]}
-        >
-          <View style={styles.dragHandle} />
-          <Text style={styles.panelHeading} numberOfLines={1}>
-            {book?.title || "Chapter Overview"}
-          </Text>
-          <View style={styles.authorRow}>
-            <Text style={styles.authorLabel}>By</Text>
-            <Text style={styles.authorNameVal}>{authorName}</Text>
-          </View>
-          <View style={styles.panelSRow}>
-            <View style={styles.pItem}>
-              <Text style={styles.pVal}>{formatDurationStats(durationSec)}</Text>
-              <Text style={styles.pLabel}>Duration</Text>
-            </View>
-            <View style={styles.pDivider} />
-            <View style={styles.pItem}>
-              <Text style={styles.pVal}>{likesCount}</Text>
-              <Text style={styles.pLabel}>Likes</Text>
-            </View>
-            <View style={styles.pDivider} />
-            <View style={styles.pItem}>
-              <Text style={styles.pVal}>{commentsCount}</Text>
-              <Text style={styles.pLabel}>Comments</Text>
-            </View>
-            <View style={styles.pDivider} />
-            <View style={styles.pItem}>
-              <Text style={styles.pVal}>{publishedDate}</Text>
-              <Text style={styles.pLabel}>Published</Text>
-            </View>
-          </View>
-          <ScrollView
-            style={styles.descScroll}
-            showsVerticalScrollIndicator={false}
-          >
-            <Text style={styles.descTitle}>About this Chapter</Text>
-            <Text style={styles.panelDescription}>
-              {(book as any)?.details ||
-                "No detailed description has been added for this chapter yet."}
-            </Text>
-          </ScrollView>
-        </Reanimated.View>
-      </GestureDetector>
-    </View>
-  );
-};
-
-// ==========================================
-// DRAGGABLE SPEED SHEET WITH NATIVE MD3 SLIDER
-// ==========================================
-interface SpeedSheetProps {
-  visible: boolean;
-  onClose: () => void;
-  currentRate: number;
-  onSelectRate: (rate: number) => void;
-}
-
-const SpeedSheet = memo(
-  ({ visible, onClose, currentRate, onSelectRate }: SpeedSheetProps) => {
-    const insets = useSafeAreaInsets();
-    const translateY = useSharedValue(SPEED_SHEET_HEIGHT);
-    const trackWidth = Math.min(SCREEN_WIDTH - 80, 310);
-
-    const activeIndex = useMemo(() => {
-      let closest = 2; // Default 1.0x
-      let minD = 999;
-      SPEED_OPTIONS.forEach((r, i) => {
-        const d = Math.abs(r - currentRate);
-        if (d < minD) {
-          minD = d;
-          closest = i;
-        }
-      });
-      return closest;
-    }, [currentRate]);
-
-    const thumbX = useSharedValue(
-      (activeIndex / (SPEED_OPTIONS.length - 1)) * trackWidth
-    );
-    const isSliderDragging = useSharedValue(false);
-
-    useEffect(() => {
-      if (visible) {
-        translateY.value = withTiming(0, { duration: 200 });
-      } else {
-        translateY.value = withTiming(SPEED_SHEET_HEIGHT, { duration: 160 });
-      }
-    }, [visible, translateY]);
-
-    useEffect(() => {
-      if (!isSliderDragging.value) {
-        thumbX.value = withTiming(
-          (activeIndex / (SPEED_OPTIONS.length - 1)) * trackWidth,
-          { duration: 150 }
-        );
-      }
-    }, [activeIndex, trackWidth, thumbX, isSliderDragging]);
-
-    const handleClose = useCallback(() => {
-      translateY.value = withTiming(SPEED_SHEET_HEIGHT, { duration: 160 }, () => {
-        runOnJS(onClose)();
-      });
-    }, [onClose, translateY]);
-
-    const sheetPanGesture = useMemo(
-      () =>
-        Gesture.Pan()
-          .onChange((e) => {
-            if (e.translationY > 0) {
-              translateY.value = e.translationY;
-            }
-          })
-          .onEnd((e) => {
-            if (e.translationY > 60 || e.velocityY > 350) {
-              runOnJS(handleClose)();
-            } else {
-              translateY.value = withTiming(0, { duration: 140 });
-            }
-          }),
-      [handleClose, translateY]
-    );
-
-    const updateRateFromX = useCallback(
-      (posX: number) => {
-        const clampedX = Math.max(0, Math.min(trackWidth, posX));
-        const ratio = clampedX / trackWidth;
-        const nearestIdx = Math.round(ratio * (SPEED_OPTIONS.length - 1));
-        const chosenRate = SPEED_OPTIONS[nearestIdx];
-        if (Math.abs(chosenRate - currentRate) > 0.02) {
-          triggerTactileHaptic("selection");
-          onSelectRate(chosenRate);
-        }
-      },
-      [trackWidth, currentRate, onSelectRate]
-    );
-
-    const sliderPanGesture = useMemo(
-      () =>
-        Gesture.Pan()
-          .onBegin((e) => {
-            "worklet";
-            isSliderDragging.value = true;
-            const clamped = Math.max(0, Math.min(trackWidth, e.x));
-            thumbX.value = clamped;
-            runOnJS(updateRateFromX)(e.x);
-          })
-          .onUpdate((e) => {
-            "worklet";
-            const clamped = Math.max(0, Math.min(trackWidth, e.x));
-            thumbX.value = clamped;
-            runOnJS(updateRateFromX)(e.x);
-          })
-          .onFinalize(() => {
-            "worklet";
-            isSliderDragging.value = false;
-          }),
-      [trackWidth, thumbX, isSliderDragging, updateRateFromX]
-    );
-
-    const animatedCardStyle = useAnimatedStyle(() => ({
-      transform: [{ translateY: translateY.value }],
-    }));
-
-    const animatedThumb = useAnimatedStyle(() => ({
-      transform: [{ translateX: thumbX.value - 14 }],
-    }));
-
-    const animatedActiveTrack = useAnimatedStyle(() => ({
-      width: thumbX.value,
-    }));
-
-    if (!visible) return null;
-
-    return (
-      <View
-        style={[
-          StyleSheet.absoluteFillObject,
-          { zIndex: 9999, elevation: 9999 },
-        ]}
-        pointerEvents="box-none"
-      >
-        <TouchableOpacity
-          style={styles.speedBackdrop}
-          activeOpacity={1}
-          onPress={handleClose}
-        />
-        <GestureDetector gesture={sheetPanGesture}>
-          <Reanimated.View
-            style={[
-              styles.speedSheetCard,
-              { paddingBottom: insets.bottom + 24 },
-              animatedCardStyle,
-            ]}
-          >
-            <View style={styles.dragHandle} />
-            <View style={styles.speedHeaderRow}>
-              <Text style={styles.speedSheetTitle}>Playback Speed</Text>
-              <View style={styles.speedBadge}>
-                <Text style={styles.speedBadgeText}>
-                  {formatSpeedLabel(currentRate)}
-                  {currentRate === 1.0 ? " • Normal" : ""}
-                </Text>
-              </View>
-            </View>
-
-            {/* PERFECT MD3 SLIDER TRACK */}
-            <View style={[styles.md3Container, { width: trackWidth }]}>
-              <GestureDetector gesture={sliderPanGesture}>
-                <View style={[styles.md3TrackWrap, { width: trackWidth }]}>
-                  <View style={[styles.md3InactiveTrack, { width: trackWidth }]} />
-                  <Reanimated.View
-                    style={[styles.md3ActiveTrack, animatedActiveTrack]}
-                  />
-
-                  {/* Stopper Notches */}
-                  {SPEED_OPTIONS.map((rate, i) => {
-                    const leftPos =
-                      (i / (SPEED_OPTIONS.length - 1)) * trackWidth;
-                    const isPassed = i <= activeIndex;
-                    return (
-                      <View
-                        key={i}
-                        style={[
-                          styles.md3StopperDot,
-                          { left: leftPos - 2 },
-                          isPassed && styles.md3StopperDotPassed,
-                        ]}
-                      />
-                    );
-                  })}
-
-                  {/* MD3 Active Thumb */}
-                  <Reanimated.View
-                    pointerEvents="none"
-                    style={[styles.md3Thumb, animatedThumb]}
-                  />
-                </View>
-              </GestureDetector>
-
-              {/* Number Indications */}
-              <View style={[styles.md3LabelsRow, { width: trackWidth }]}>
-                {SPEED_OPTIONS.map((rate, i) => (
-                  <Pressable
-                    key={i}
-                    onPress={() => {
-                      triggerTactileHaptic("selection");
-                      onSelectRate(rate);
-                    }}
-                  >
-                    <Text
-                      style={[
-                        styles.md3LabelText,
-                        i === activeIndex && styles.md3LabelTextActive,
-                      ]}
-                    >
-                      {formatSpeedLabel(rate)}
-                    </Text>
-                  </Pressable>
-                ))}
-              </View>
-            </View>
-
-            {/* Quick Speed Preset Pills */}
-            <View style={styles.speedOptionsGrid}>
-              {[0.75, 1.0, 1.25, 1.5, 2.0].map((rate) => {
-                const isSelected = Math.abs(rate - currentRate) < 0.05;
-                return (
-                  <Pressable
-                    key={rate}
-                    style={[
-                      styles.speedOptionPill,
-                      isSelected && styles.speedOptionPillActive,
-                    ]}
-                    onPress={() => {
-                      triggerTactileHaptic("selection");
-                      onSelectRate(rate);
-                    }}
-                  >
-                    <Text
-                      style={[
-                        styles.speedOptionText,
-                        isSelected && styles.speedOptionTextActive,
-                      ]}
-                    >
-                      {rate === 1.0 ? "Normal" : `${rate}x`}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-
-            <Pressable
-              style={styles.speedDoneBtn}
-              onPress={() => {
-                triggerTactileHaptic("light");
-                handleClose();
-              }}
-            >
-              <Text style={styles.speedDoneBtnText}>Done</Text>
-            </Pressable>
-          </Reanimated.View>
-        </GestureDetector>
-      </View>
-    );
-  }
-);
-
-// ==========================================
-// DRAGGABLE TOC DRAWER (EXACT PDF VIEWER TRANSITION)
-// ==========================================
-interface TocDrawerProps {
-  isOpen: boolean;
-  onClose: () => void;
-  toc?: { title: string; cut: string }[];
-  onSelectDuration: (durationSec: number) => void;
-}
-
-const TocDrawer = memo(
-  ({ isOpen, onClose, toc, onSelectDuration }: TocDrawerProps) => {
-    const insets = useSafeAreaInsets();
-    const translateX = useSharedValue(TOC_WIDTH);
-
-    useEffect(() => {
-      if (isOpen) {
-        translateX.value = withTiming(0, { duration: 200 });
-      } else {
-        translateX.value = withTiming(TOC_WIDTH, { duration: 180 });
-      }
-    }, [isOpen, translateX]);
-
-    const handleClose = useCallback(() => {
-      translateX.value = withTiming(TOC_WIDTH, { duration: 180 }, () => {
-        runOnJS(onClose)();
-      });
-    }, [onClose, translateX]);
-
-    const panGesture = useMemo(
-      () =>
-        Gesture.Pan()
-          .onChange((event) => {
-            if (event.translationX > 0) {
-              translateX.value = event.translationX;
-            }
-          })
-          .onEnd((event) => {
-            if (event.translationX > 60 || event.velocityX > 350) {
-              runOnJS(handleClose)();
-            } else {
-              translateX.value = withTiming(0, { duration: 140 });
-            }
-          }),
-      [handleClose, translateX]
-    );
-
-    const animatedDrawerStyle = useAnimatedStyle(() => ({
-      transform: [{ translateX: translateX.value }],
-    }));
-
-    if (!isOpen) return null;
-
-    const items =
-      toc && toc.length > 0
-        ? toc.map((t) => ({ name: t.title, duration: t.cut }))
-        : [
-            { name: "Introduction", duration: "00:00" },
-            { name: "The Ego Illusion", duration: "00:48" },
-            { name: "Social Conditioning", duration: "01:36" },
-            { name: "Emotional Discipline", duration: "02:32" },
-          ];
-
-    return (
-      <View
-        style={[
-          StyleSheet.absoluteFillObject,
-          { zIndex: 9999, elevation: 9999 },
-        ]}
-        pointerEvents="box-none"
-      >
-        <TouchableOpacity
-          style={styles.tocBackdrop}
-          activeOpacity={1}
-          onPress={handleClose}
-        />
-        <GestureDetector gesture={panGesture}>
-          <Reanimated.View
-            style={[
-              styles.tocSideSheet,
-              {
-                paddingTop: insets.top + 20,
-                paddingBottom: insets.bottom + 20,
-                width: TOC_WIDTH,
-              },
-              animatedDrawerStyle,
-            ]}
-          >
-            <View style={styles.tocDragIndicator} />
-            <Text style={styles.tocHeader}>TABLE OF CONTENTS</Text>
-            <ScrollView
-              style={styles.tocScrollView}
-              contentContainerStyle={styles.tocChipsList}
-              showsVerticalScrollIndicator={false}
-            >
-              {items.map((ch, i) => (
-                <Pressable
-                  key={i}
-                  style={styles.tocChipCard}
-                  onPress={() => {
-                    triggerTactileHaptic("selection");
-                    onSelectDuration(parseAnyDurationToSec(ch.duration));
-                    handleClose();
-                  }}
-                >
-                  <Text style={styles.chipChapterName} numberOfLines={2}>
-                    {ch.name}
-                  </Text>
-                  <Text style={styles.chipDurationIndex}>{ch.duration}</Text>
-                </Pressable>
-              ))}
-            </ScrollView>
-          </Reanimated.View>
-        </GestureDetector>
-      </View>
-    );
-  }
-);
-
 
 // ==========================================
 // MAIN COMPONENT: AudioPlayerScreen
@@ -1245,23 +123,17 @@ const AudioPlayerScreen = ({ route }: Props) => {
   const { accessToken } = useAuth();
   const chapterId = route?.params?.bookId;
 
-  const {
-    status,
-    currentTrack,
-    togglePlay,
+const {
     playTrack,
     seekTo,
-    setPlaybackRate,
     preloadTrack,
     updateTrackMetadata,
-  } = useGlobalAudio();
+  } = useGlobalAudioActions();
+  const currentTrack = useAudioCurrentTrack();
+  const currentTrackId = useAudioCurrentTrackId();
 
   // Instant Hydration on frame 0
-  const isAlreadyActiveTrack = Boolean(
-    chapterId &&
-      currentTrack &&
-      getTrackId(currentTrack) === chapterId
-  );
+  const isAlreadyActiveTrack = Boolean(chapterId && currentTrackId === chapterId);
 
   const initialData = (route?.params as any)?.initialBookData;
   const [showQnaNoticeToast, setShowQnaNoticeToast] = useState(
@@ -1301,7 +173,9 @@ const AudioPlayerScreen = ({ route }: Props) => {
 
   const [isLoading, setIsLoading] = useState(() => !isAlreadyActiveTrack);
   const [showFullscreen, setShowFullscreen] = useState(false);
+  const [isFullscreenMounted, setIsFullscreenMounted] = useState(false);
   const [showLyrics, setShowLyrics] = useState(false);
+  const [hasOpenedLyrics, setHasOpenedLyrics] = useState(false);
   const [showToc, setShowToc] = useState(false);
   const [showDetailsPanel, setShowDetailsPanel] = useState(false);
   const [showSpeedSheet, setShowSpeedSheet] = useState(false);
@@ -1374,14 +248,9 @@ const AudioPlayerScreen = ({ route }: Props) => {
     }
   }, [chapterId, initialData]);
 
-  const viewabilityConfig = useRef({ itemVisiblePercentThreshold: 50 }).current;
-  const onViewableItemsChanged = useRef(({ viewableItems }: any) => {
-    if (viewableItems && viewableItems.length > 0) {
-      setCurrentQnaIndex(viewableItems[0].index);
-    }
-  }).current;
-
-  const { user, reload, updateUser } = useUser();
+  const [questions, setQuestions] = useState<any[] | null>(null);
+  const [solvedIds, setSolvedIds] = useState<Set<string>>(new Set());
+  const { user, updateUser } = useUser();
   const markChapterQnaCompleted = useCallback(async (cId?: string) => {
     if (!cId) return;
     try {
@@ -1396,16 +265,11 @@ const AudioPlayerScreen = ({ route }: Props) => {
     } catch {}
   }, [user]);
   const { isConnected } = useNetworkStatus();
-  const [commentedQueId, setCommentedQueId] = useState("");
-  const [questions, setQuestions] = useState<any[] | null>(null);
-  const [currentQnaIndex, setCurrentQnaIndex] = useState(0);
-  const [solvedIds, setSolvedIds] = useState<Set<string>>(new Set());
   const [showCompletionModal, setShowCompletionModal] = useState(false);
   const [userAnswersMap, setUserAnswersMap] = useState<Record<string, { selectedIndex: number; isCorrect: boolean }>>({});
 
   useEffect(() => {
     setQuestions(null);
-    setCurrentQnaIndex(0);
     setSolvedIds(new Set());
     setUserAnswersMap({});
     if (!chapterId) return;
@@ -1441,13 +305,44 @@ const AudioPlayerScreen = ({ route }: Props) => {
       void prefetchComments(targetId, false, accessToken, user?.email);
     }
   }, [(book as any)?._id, chapterId, accessToken, user?.email]);
-  const [activeTranscriptionIndex, setActiveTranscriptionIndex] = useState(-1);
-  const [isDetached, setIsDetached] = useState(false);
-  const isUserScrollingRef = useRef(false);
-  const lineLayoutsRef = useRef<{ [idx: number]: { y: number; height: number } }>({});
-  const [lyricsContainerHeight, setLyricsContainerHeight] = useState(360);
-  const lyricsContainerHeightRef = useRef(360);
-  lyricsContainerHeightRef.current = lyricsContainerHeight;
+  const mainScrollRef = useRef<ScrollView>(null);
+  const lastAutoStartedBookIdRef = useRef<string | null>(
+    isAlreadyActiveTrack ? chapterId : null
+  );
+
+  const lockMainScroll = useCallback((locked: boolean) => {
+    mainScrollRef.current?.setNativeProps({ scrollEnabled: !locked });
+  }, []);
+
+  const activeBookId = getTrackId(book);
+  const isCurrentBookTrack = Boolean(activeBookId && currentTrackId === activeBookId);
+  const isPlaying = useAudioIsPlaying(activeBookId);
+  const liveTrackDuration = useAudioDuration(activeBookId);
+
+  // Listening time tracking (streak is calculated in background & celebrated on exit/home)
+  useReadingTracker({
+    isActive: Boolean(book),
+    isAudio: true,
+    isPlayingAudio: isPlaying,
+  });
+  const fallbackDuration =
+    parseAnyDurationToSec((book as any)?.duration) ||
+    parseAnyDurationToSec((book as any)?.total);
+  const durationSec = liveTrackDuration > 0 ? liveTrackDuration : fallbackDuration;
+  const canSeek = Boolean(book);
+  const currentTimeRef = useRef(0);
+
+  const downloadToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const completionModalTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const nextLevelTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (downloadToastTimerRef.current) clearTimeout(downloadToastTimerRef.current);
+      if (completionModalTimerRef.current) clearTimeout(completionModalTimerRef.current);
+      if (nextLevelTimerRef.current) clearTimeout(nextLevelTimerRef.current);
+    };
+  }, []);
 
   const fullscreenAnim = useSharedValue(0);
 
@@ -1460,174 +355,47 @@ const AudioPlayerScreen = ({ route }: Props) => {
 
   useEffect(() => {
     if (showFullscreen) {
+      setIsFullscreenMounted(true);
       fullscreenAnim.value = withTiming(1, {
         duration: 250,
         easing: Easing.bezier(0.2, 0.9, 0.3, 1),
       });
-    } else {
-      fullscreenAnim.value = withTiming(0, {
-        duration: 200,
-        easing: Easing.bezier(0.25, 0.1, 0.25, 1),
-      });
-    }
-  }, [showFullscreen, fullscreenAnim]);
-
-  const fullscreenAnimStyle = useAnimatedStyle(() => {
-    return {
-      transform: [
+    } else if (isFullscreenMounted) {
+      fullscreenAnim.value = withTiming(
+        0,
         {
-          translateY: interpolate(
-            fullscreenAnim.value,
-            [0, 1],
-            [SCREEN_HEIGHT + 60, 0]
-          ),
+          duration: 200,
+          easing: Easing.bezier(0.25, 0.1, 0.25, 1),
         },
-      ],
-      opacity: interpolate(fullscreenAnim.value, [0, 0.05, 1], [0, 1, 1]),
-    };
-  });
+        (finished) => {
+          if (finished) {
+            runOnJS(setIsFullscreenMounted)(false);
+          }
+        }
+      );
+    }
+  }, [showFullscreen, isFullscreenMounted, fullscreenAnim]);
 
-  
+  const fullscreenAnimStyle = useAnimatedStyle(() => ({
+    transform: [
+      {
+        translateY: interpolate(fullscreenAnim.value, [0, 1], [SCREEN_HEIGHT + 60, 0]),
+      },
+    ],
+    opacity: interpolate(fullscreenAnim.value, [0, 0.05, 1], [0, 1, 1]),
+  }));
 
   // Download Progress states
   const [isDownloading, setIsDownloading] = useState(false);
   const [downloadProgress, setDownloadProgress] = useState(0);
   const [isDownloadedRecently, setIsDownloadedRecently] = useState(false);
 
-  const mainScrollRef = useRef<ScrollView>(null);
-  const lyricsScrollRef = useRef<ScrollView>(null);
-  const activeLineRef = useRef(-1);
-  const lastAutoStartedBookIdRef = useRef<string | null>(
-    isAlreadyActiveTrack ? chapterId : null
-  );
-
-  const lockMainScroll = useCallback((locked: boolean) => {
-    mainScrollRef.current?.setNativeProps({ scrollEnabled: !locked });
-  }, []);
-
-
-  const isCurrentBookTrack =
-    Boolean(book) && getTrackId(currentTrack) === getTrackId(book);
-  const isPlaying = isCurrentBookTrack ? Boolean(status?.playing) : false;
-
-  // Listening time tracking (streak is calculated in background & celebrated on exit/home)
-  useReadingTracker({
-    isActive: Boolean(book),
-    isAudio: true,
-    isPlayingAudio: isPlaying,
-  });
-  const isLoaded = isCurrentBookTrack ? Boolean(status?.isLoaded) : false;
-  const fallbackDuration =
-    parseAnyDurationToSec((book as any)?.duration) ||
-    parseAnyDurationToSec((book as any)?.total);
-  const durationSec =
-    isCurrentBookTrack && (status?.duration || 0) > 0
-      ? status.duration
-      : fallbackDuration;
-  const canSeek = Boolean(book);
-  const currentRate = status?.playbackRate || 1.0;
-  const speedLabel = formatSpeedLabel(currentRate);
-
-  const currentTimeRef = useRef(0);
-
-  // Robust Lyrics state: loads from DB string, JSON array, or remote URL
-  const [rawLyricsText, setRawLyricsText] = useState<string>("");
-
-  useEffect(() => {
-    let isCancelled = false;
-    const loadLyricsAsync = async () => {
-      if (!book) {
-        setRawLyricsText("");
-        return;
-      }
-      const raw =
-        book.lyrics ||
-        book.transcript ||
-        (book as any).lyrics ||
-        (book as any).transcript ||
-        (book as any).transcription ||
-        (book as any).transcriptions ||
-        (book as any).subtitles ||
-        (book as any).lrc;
-
-      if (!raw) {
-        setRawLyricsText("");
-        return;
-      }
-
-      if (typeof raw === "string") {
-        const trimmed = raw.trim();
-        if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
-          try {
-            const res = await fetch(trimmed);
-            const text = await res.text();
-            if (!isCancelled) setRawLyricsText(text);
-            return;
-          } catch (e) {
-            console.warn("Failed to fetch remote lyrics URL:", e);
-          }
-        }
-        if (!isCancelled) setRawLyricsText(trimmed);
-      } else if (Array.isArray(raw)) {
-        if (!isCancelled) setRawLyricsText(JSON.stringify(raw));
-      } else if (typeof raw === "object") {
-        if (!isCancelled) setRawLyricsText(JSON.stringify(raw));
-      }
-    };
-
-    loadLyricsAsync();
-    return () => {
-      isCancelled = true;
-    };
-  }, [book]);
-
-  const transcriptions = useMemo(
-    () => parseLyrics(rawLyricsText),
-    [rawLyricsText]
-  );
-
-  const scrollToLineCenter = useCallback((idx: number, animated = true) => {
-    if (idx < 0 || !lyricsScrollRef.current) return;
-    const layout = lineLayoutsRef.current[idx];
-    const containerH = lyricsContainerHeightRef.current > 0 ? lyricsContainerHeightRef.current : 260;
-    let targetY = 0;
-    if (layout && layout.height > 0) {
-      const lineCenter = layout.y + layout.height / 2;
-      targetY = Math.max(0, lineCenter - containerH / 2);
-    } else {
-      const topPad = lyricsContainerHeightRef.current > 0 ? Math.floor(lyricsContainerHeightRef.current / 2 - 20) : 120;
-      const estLineH = 48;
-      const lineCenter = topPad + idx * estLineH + estLineH / 2;
-      targetY = Math.max(0, lineCenter - containerH / 2);
-    }
-    lyricsScrollRef.current?.scrollTo({ y: targetY, animated });
-  }, []);
-
-  const reSyncLyrics = useCallback(() => {
-    triggerTactileHaptic("light");
-    setIsDetached(false);
-    isUserScrollingRef.current = false;
-    const current = currentTimeRef.current || status?.currentTime || 0;
-    let idx = -1;
-    for (let i = 0; i < transcriptions.length; i++) {
-      if (transcriptions[i].time !== -1 && transcriptions[i].time <= current + 0.15) {
-        idx = i;
-      } else if (transcriptions[i].time !== -1) {
-        break;
-      }
-    }
-    if (idx !== -1) {
-      activeLineRef.current = idx;
-      setActiveTranscriptionIndex(idx);
-      scrollToLineCenter(idx, true);
-    }
-  }, [status?.currentTime, transcriptions, scrollToLineCenter]);
-
   // 3D Card Flip Animation (0 = Cover, 180 = Lyrics)
   const flipAnim = useSharedValue(0);
 
   const flipToLyrics = useCallback(() => {
     triggerTactileHaptic("light");
+    setHasOpenedLyrics(true);
     setShowLyrics(true);
     flipAnim.value = withTiming(180, { duration: 380 });
   }, [flipAnim]);
@@ -1657,12 +425,10 @@ const AudioPlayerScreen = ({ route }: Props) => {
     }
     if (showQnaComments) {
       setShowQnaComments(false);
-      setCommentedQueId("");
       return true;
     }
     if (showComments) {
       setShowComments(false);
-      setCommentedQueId("");
       return true;
     }
     if (showQnaModal) {
@@ -1704,77 +470,13 @@ const AudioPlayerScreen = ({ route }: Props) => {
     return () => sub.remove();
   }, [handleBackAction]);
 
-  const frontCardStyle = useAnimatedStyle(() => {
-    const rotateY = flipAnim.value;
-    return {
-      transform: [{ perspective: 1200 }, { rotateY: `${rotateY}deg` }],
-      opacity: rotateY >= 90 ? 0 : 1,
-      zIndex: rotateY < 90 ? 2 : 1,
-    };
-  });
-
-  const backCardStyle = useAnimatedStyle(() => {
-    const rotateY = flipAnim.value - 180;
-    return {
-      transform: [{ perspective: 1200 }, { rotateY: `${rotateY}deg` }],
-      opacity: flipAnim.value < 90 ? 0 : 1,
-      zIndex: flipAnim.value >= 90 ? 2 : 1,
-    };
-  });
-
-  useEffect(() => {
-    const unsub = subscribeToPlaybackTime((liveTime) => {
-      if (isCurrentBookTrack) {
-        currentTimeRef.current = liveTime;
-      }
-      if (!showLyrics || !transcriptions.length) return;
-      let idx = -1;
-      for (let i = 0; i < transcriptions.length; i++) {
-        if (transcriptions[i].time !== -1 && transcriptions[i].time <= liveTime + 0.15) {
-          idx = i;
-        } else if (transcriptions[i].time !== -1) {
-          break;
-        }
-      }
-      if (idx !== -1 && idx !== activeLineRef.current) {
-        activeLineRef.current = idx;
-        setActiveTranscriptionIndex(idx);
-        if (!isUserScrollingRef.current && !isDetached) {
-          scrollToLineCenter(idx, true);
-        }
-      }
-    });
-    return unsub;
-  }, [isCurrentBookTrack, showLyrics, transcriptions, isDetached, scrollToLineCenter]);
-
-  useEffect(() => {
-    if (showLyrics && transcriptions.length > 0) {
-      setIsDetached(false);
-      isUserScrollingRef.current = false;
-      const current = currentTimeRef.current || status?.currentTime || 0;
-      let idx = -1;
-      for (let i = 0; i < transcriptions.length; i++) {
-        if (transcriptions[i].time !== -1 && transcriptions[i].time <= current + 0.15) {
-          idx = i;
-        } else if (transcriptions[i].time !== -1) {
-          break;
-        }
-      }
-      if (idx !== -1) {
-        activeLineRef.current = idx;
-        setActiveTranscriptionIndex(idx);
-        const timer = setTimeout(() => {
-          scrollToLineCenter(idx, true);
-        }, 180);
-        return () => clearTimeout(timer);
-      }
-    }
-  }, [showLyrics, transcriptions, scrollToLineCenter]);
-
   const [isLiked, setIsLiked] = useState(() =>
     LikeManager.isLiked(chapterId, Boolean(initialData?.isLiked))
   );
-  const heartScale = useRef(new Animated.Value(1)).current;
+  const heartScale = useSharedValue(1);
+  const heartAnimStyle = useAnimatedStyle(() => ({
+    transform: [{ scale: heartScale.value }],
+  }));
 
   useEffect(() => {
     if (!chapterId) return;
@@ -2060,28 +762,30 @@ const AudioPlayerScreen = ({ route }: Props) => {
         }
 
         if (resolvedBook.series) {
-          const rawSId =
-            typeof (resolvedBook.series as any) === "object"
-              ? (resolvedBook.series as any)?._id
-              : resolvedBook.series;
-          const cleanSId = String(rawSId || "").trim();
-          if (
-            cleanSId &&
-            cleanSId !== "undefined" &&
-            cleanSId !== "null" &&
-            cleanSId !== "[object Object]" &&
-            cleanSId.length >= 10
-          ) {
-            api
-              .get(`/series/${cleanSId}`, { timeout: 8000, signal })
-              .then((sRes) => {
-                if (signal?.aborted) return;
-                if (sRes?.data?.data) {
-                  setSeriesData(sRes.data.data);
-                  (updateTrackMetadata as any)?.({ series: sRes.data.data });
-                }
-              })
-              .catch(() => {});
+          const seriesObj = typeof resolvedBook.series === "object" ? (resolvedBook.series as any) : null;
+          if (seriesObj && Array.isArray(seriesObj.chapters) && seriesObj.chapters.length > 0) {
+            setSeriesData(seriesObj);
+          } else {
+            const rawSId = seriesObj ? seriesObj._id : resolvedBook.series;
+            const cleanSId = String(rawSId || "").trim();
+            if (
+              cleanSId &&
+              cleanSId !== "undefined" &&
+              cleanSId !== "null" &&
+              cleanSId !== "[object Object]" &&
+              cleanSId.length >= 10
+            ) {
+              api
+                .get(`/series/${cleanSId}`, { timeout: 8000, signal })
+                .then((sRes) => {
+                  if (signal?.aborted) return;
+                  if (sRes?.data?.data) {
+                    setSeriesData(sRes.data.data);
+                    (updateTrackMetadata as any)?.({ series: sRes.data.data });
+                  }
+                })
+                .catch(() => {});
+            }
           }
         }
       }
@@ -2122,10 +826,17 @@ const AudioPlayerScreen = ({ route }: Props) => {
         const newRecentReads = (recentReads || []).filter(
           (item) => String(item.content?._id || (item.content as any)?.id || item.content) !== targetBookId
         );
+       // Lean metadata only — strip heavy lyrics/transcript/questions to avoid 15s disk micro-freezes
         newRecentReads.unshift({
           content: {
-            ...book,
             _id: targetBookId,
+            title: book.title || "",
+            author: book.author || "",
+            cover: book.cover || "",
+            type: (book as any).type || "audio",
+            duration: (book as any).duration || realTotalDuration,
+            media: book.media || "",
+            likes: typeof book.likes === "number" ? book.likes : 0,
             comments:
               typeof book.comments === "number"
                 ? book.comments
@@ -2137,7 +848,15 @@ const AudioPlayerScreen = ({ route }: Props) => {
               (book.category as any)?._id ||
               book.category ||
               "",
-          },
+            series:
+              typeof (book as any).series === "object"
+                ? {
+                    _id: (book as any).series?._id,
+                    title: (book as any).series?.title,
+                    type: (book as any).series?.type,
+                  }
+                : (book as any).series,
+          } as any,
           readtill: String(currentPageValue),
           total: String(realTotalDuration),
           readAt: new Date().toISOString(),
@@ -2372,8 +1091,8 @@ const AudioPlayerScreen = ({ route }: Props) => {
       if (isCurrent && questions && questions.length > 0) {
         qCount = questions.length;
         correct = questions.reduce((acc: number, q: any) => {
-          const userAns = userAnswersMap[q?._id || ""];
-          return userAns !== undefined && userAns === q?.correctOption ? acc + 1 : acc;
+          const userAns = userAnswersMap[String(q?._id || "")];
+          return userAns?.isCorrect === true ? acc + 1 : acc;
         }, 0);
       } else {
         const prevQCount = Array.isArray(c?.questions) ? c.questions.length : 5;
@@ -2488,25 +1207,26 @@ const AudioPlayerScreen = ({ route }: Props) => {
       updateUser({ likes: nextLikes as any });
     }
 
-    Animated.sequence([
-      Animated.spring(heartScale, {
-        toValue: 1.28,
-        useNativeDriver: true,
-        friction: 4,
-      }),
-      Animated.spring(heartScale, {
-        toValue: 1,
-        useNativeDriver: true,
-        friction: 5,
-      }),
-    ]).start();
+    heartScale.value = withSequence(
+      withSpring(1.28, { damping: 10, stiffness: 260 }),
+      withSpring(1, { damping: 12, stiffness: 220 })
+    );
   };
 
-  const share = async () => {
+ const share = useCallback(async () => {
     triggerTactileHaptic("light");
-    await Share.share({ message: "https://play.google.com/store/apps" });
-  };
+    const title = book?.title ? `"${book.title}"` : "this audiobook";
+    const author = book?.author ? ` by ${book.author}` : "";
+    try {
+      await Share.share({
+        message: `Listen to ${title}${author} on Readapt: https://play.google.com/store/apps`,
+      });
+    } catch (_) {}
+  }, [book?.title, book?.author]);
 
+  const handleCloseSpeedSheet = useCallback(() => setShowSpeedSheet(false), []);
+  const handleCloseToc = useCallback(() => setShowToc(false), []);
+  const handleCloseDetails = useCallback(() => setShowDetailsPanel(false), []);
   // Real download progress tracking (matching PDF viewer)
   const download = async () => {
     if (isDownloading) return;
@@ -2546,7 +1266,8 @@ const AudioPlayerScreen = ({ route }: Props) => {
         setIsDownloading(false);
         setIsDownloadedRecently(true);
         showToast({ title: "Audio downloaded" });
-        setTimeout(() => {
+        if (downloadToastTimerRef.current) clearTimeout(downloadToastTimerRef.current);
+        downloadToastTimerRef.current = setTimeout(() => {
           setIsDownloadedRecently(false);
           setDownloadProgress(0);
         }, 1500);
@@ -2588,7 +1309,7 @@ const AudioPlayerScreen = ({ route }: Props) => {
   }
 
   return (
-    <GestureHandlerRootView style={styles.container}>
+    <View style={styles.container}>
       <StatusBar barStyle="light-content" />
 
       {/* Q&A COMPLETION REQUIREMENT STICKY TOAST (Dismissible Only Via ✕ Button) */}
@@ -2678,16 +1399,14 @@ const AudioPlayerScreen = ({ route }: Props) => {
               </Pressable>
             </View>
 
-            {/* CONTROLS OVERLAY: INDEPENDENT SIBLING */}
+          {/* CONTROLS OVERLAY: INDEPENDENT SIBLING */}
             <View
               style={styles.mediaControlsOverlay}
               pointerEvents="box-none"
             >
               <View style={styles.timelineContainer}>
                 <SmoothAudioSlider
-                  currentTime={
-                    isCurrentBookTrack ? status?.currentTime || 0 : 0
-                  }
+                  currentTime={isCurrentBookTrack ? currentTimeRef.current : 0}
                   duration={durationSec}
                   onSeek={seekToSec}
                   disabled={!canSeek}
@@ -2696,7 +1415,7 @@ const AudioPlayerScreen = ({ route }: Props) => {
                   thumbTintColor="#FFFFFF"
                   active={!showFullscreen}
                   toc={book?.toc}
-                  onScrubbingChange={(isScrubbing) => lockMainScroll(isScrubbing)}
+                  onScrubbingChange={lockMainScroll}
                 />
               </View>
 
@@ -2704,10 +1423,6 @@ const AudioPlayerScreen = ({ route }: Props) => {
                 skipBy={skipBy}
                 source={book}
                 canSeek={canSeek}
-                currentTrack={currentTrack}
-                playTrack={playTrack}
-                togglePlay={togglePlay}
-                isPlaying={isPlaying}
               />
             </View>
           </View>
@@ -2725,157 +1440,36 @@ const AudioPlayerScreen = ({ route }: Props) => {
             </View>
 
             {/* ACTION ROW: LIKE, COMMENT, SHARE, DOWNLOAD, QNA, DETAIL ICON */}
-            <View style={styles.controlStatsBar}>
-              <View style={styles.leftControlsGroup}>
-                <Pressable style={styles.controlItem} onPress={like}>
-                  <Animated.View style={{ transform: [{ scale: heartScale }] }}>
-                    <Svg
-                      width={20}
-                      height={20}
-                      viewBox="0 0 24 24"
-                      fill={isLiked ? "#eb4040" : "none"}
-                      stroke={isLiked ? "#eb4040" : colors.textGray}
-                      strokeWidth="2"
-                    >
-                      <Path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z" />
-                    </Svg>
-                  </Animated.View>
-                </Pressable>
-
-                <Pressable
-                  style={styles.controlItem}
-                  onPress={() => {
-                    triggerTactileHaptic("light");
-                    setShowComments(true);
-                  }}
-                >
-                  <Svg
-                    width={20}
-                    height={20}
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke={colors.textGray}
-                    strokeWidth="2"
-                  >
-                    <Path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z" />
-                  </Svg>
-                </Pressable>
-
-                <Pressable style={styles.controlItem} onPress={share}>
-                  <Svg
-                    width={20}
-                    height={20}
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke={colors.textGray}
-                    strokeWidth="2"
-                  >
-                    <Circle cx="18" cy="5" r="3" />
-                    <Circle cx="6" cy="12" r="3" />
-                    <Circle cx="18" cy="19" r="3" />
-                    <Line x1="8.59" y1="13.51" x2="15.42" y2="17.49" />
-                    <Line x1="15.41" y1="6.51" x2="8.59" y2="10.49" />
-                  </Svg>
-                </Pressable>
-
-                {/* DOWNLOAD WITH CIRCULAR PROGRESS */}
-                <Pressable style={styles.controlItem} onPress={download}>
-                  {isDownloading ? (
-                    <View style={styles.circularProgressWrapper}>
-                      <Svg width={24} height={24} viewBox="0 0 24 24">
-                        <Circle
-                          cx="12"
-                          cy="12"
-                          r="9"
-                          stroke="rgba(255,255,255,0.15)"
-                          strokeWidth="2.5"
-                          fill="none"
-                        />
-                        <Circle
-                          cx="12"
-                          cy="12"
-                          r="9"
-                          stroke={colors.accent}
-                          strokeWidth="2.5"
-                          fill="none"
-                          strokeDasharray={56.54}
-                          strokeDashoffset={56.54 * (1 - downloadProgress)}
-                          strokeLinecap="round"
-                        />
-                      </Svg>
-                    </View>
-                  ) : isDownloadedRecently ? (
-                    <View style={styles.circularProgressWrapper}>
-                      <Svg
-                        width={22}
-                        height={22}
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="#00D2B4"
-                        strokeWidth="2.5"
-                      >
-                        <Polyline points="20 6 9 17 4 12" />
-                      </Svg>
-                    </View>
-                  ) : (
-                    <Svg
-                      width={20}
-                      height={20}
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke={colors.textGray}
-                      strokeWidth="2"
-                    >
-                      <Path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-                      <Polyline points="7 10 12 15 17 10" />
-                      <Line x1="12" y1="15" x2="12" y2="3" />
-                    </Svg>
-                  )}
-                </Pressable>
-              </View>
-
-              <View style={styles.rightActionsGroup}>
-                {/* DETAIL ICON */}
-                <PopButton
-                  onPress={() => {
-                    triggerTactileHaptic("light");
-                    setShowDetailsPanel(true);
-                  }}
-                >
-                  <View style={styles.controlItem}>
-                    <Feather name="info" size={22} color="#9ca3af" />
-                  </View>
-                </PopButton>
-
-                {/* QNA TAB BUTTON (PDF VIEWER STYLE) */}
-                <PopButton
-                  onPress={() => {
-                    triggerTactileHaptic("light");
-                    setShowQnaModal(true);
-                    if ((!questions || questions.length === 0) && !isQnaLoading) {
-                      void fetchQuestions();
-                    }
-                  }}
-                >
-                  <View style={styles.controlItem}>
-                    <Feather name="help-circle" size={22} color="#e5e7eb" />
-                    {(() => {
-                      const badgeCount =
-                        questions && questions.length > 0
-                          ? questions.length
-                          : getExpectedQnaCount(book || initialData);
-                      return badgeCount > 0 ? (
-                        <View style={styles.qnaCountBadge}>
-                          <Text style={styles.qnaCountBadgeText}>
-                            {badgeCount}
-                          </Text>
-                        </View>
-                      ) : null;
-                    })()}
-                  </View>
-                </PopButton>
-              </View>
-            </View>
+            <ChapterActionBar
+              isLiked={isLiked}
+              heartAnimStyle={heartAnimStyle}
+              onLike={like}
+              onOpenComments={() => {
+                triggerTactileHaptic("light");
+                setShowComments(true);
+              }}
+              onShare={share}
+              onDownload={download}
+              isDownloading={isDownloading}
+              downloadProgress={downloadProgress}
+              isDownloadedRecently={isDownloadedRecently}
+              onOpenDetails={() => {
+                triggerTactileHaptic("light");
+                setShowDetailsPanel(true);
+              }}
+              onOpenQna={() => {
+                triggerTactileHaptic("light");
+                setShowQnaModal(true);
+                if ((!questions || questions.length === 0) && !isQnaLoading) {
+                  void fetchQuestions();
+                }
+              }}
+              qnaBadgeCount={
+                questions && questions.length > 0
+                  ? questions.length
+                  : getExpectedQnaCount(book || initialData)
+              }
+            />
           </View>
         </View>
 
@@ -2999,551 +1593,92 @@ const AudioPlayerScreen = ({ route }: Props) => {
         ) : null}
       </ScrollView>
 
-      {/* FULLSCREEN AUDIO PLAYER (120 FPS ZERO-LAG OVERLAY) */}
-      <Reanimated.View
-        pointerEvents={showFullscreen ? "auto" : "none"}
-        style={[styles.fullscreenOverlayWrapper, fullscreenAnimStyle]}
-      >
-        <View style={styles.fullscreenOverlay}>
-            {/* TOP BAR: BACK ARROW IF IN LYRICS FLIP, CLOSE CROSS IF IN COVER */}
-            <Pressable
-              style={[styles.fsCloseTrigger, { top: Math.max(insets.top + 10, 24) }]}
-              hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
-              onPress={() => {
-                triggerTactileHaptic("light");
-                if (showLyrics) {
-                  flipToCover();
-                } else {
-                  setShowFullscreen(false);
-                }
-              }}
-            >
-              {showLyrics ? (
-                <Svg
-                  width={22}
-                  height={22}
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="#fff"
-                  strokeWidth="2.5"
-                >
-                  <Line x1="19" y1="12" x2="5" y2="12" />
-                  <Polyline points="12 19 5 12 12 5" />
-                </Svg>
-              ) : (
-                <Svg
-                  width={22}
-                  height={22}
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="#fff"
-                  strokeWidth="2.5"
-                >
-                  <Line x1="18" y1="6" x2="6" y2="18" />
-                  <Line x1="6" y1="6" x2="18" y2="18" />
-                </Svg>
-              )}
-            </Pressable>
+      <FullscreenAudioOverlay
+        isFullscreenMounted={isFullscreenMounted}
+        showFullscreen={showFullscreen}
+        fullscreenAnimStyle={fullscreenAnimStyle}
+        flipAnim={flipAnim}
+        showLyrics={showLyrics}
+        hasOpenedLyrics={hasOpenedLyrics}
+        onFlipToCover={flipToCover}
+        onCloseFullscreen={() => setShowFullscreen(false)}
+        onToggleLyricsFlip={toggleLyricsFlip}
+        showToc={showToc}
+        onOpenToc={() => setShowToc(true)}
+        onCloseToc={handleCloseToc}
+        showSpeedSheet={showSpeedSheet}
+        onOpenSpeedSheet={() => setShowSpeedSheet(true)}
+        onCloseSpeedSheet={handleCloseSpeedSheet}
+        book={book}
+        isLoading={isLoading}
+        isCurrentBookTrack={isCurrentBookTrack}
+        currentTimeRef={currentTimeRef}
+        durationSec={durationSec}
+        canSeek={canSeek}
+        seekToSec={seekToSec}
+        skipBy={skipBy}
+      />
 
-            {/* FULLSCREEN TOC TRIGGER */}
-            <Pressable
-              style={[styles.fsTocTrigger, { top: Math.max(insets.top + 10, 24) }]}
-              hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
-              onPress={() => {
-                triggerTactileHaptic("light");
-                setShowToc(true);
-              }}
-            >
-              <Svg
-                width={24}
-                height={24}
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="#fff"
-                strokeWidth="2"
-              >
-                <Line x1="8" y1="6" x2="21" y2="6" />
-                <Line x1="8" y1="12" x2="21" y2="12" />
-                <Line x1="8" y1="18" x2="21" y2="18" />
-                <Circle cx="3" cy="6" r="1" fill="#fff" />
-                <Path d="M3 10 v4" stroke="#fff" />
-                <Circle cx="3" cy="18" r="1" fill="#fff" />
-              </Svg>
-            </Pressable>
-
-            {/* FLIPPABLE 3D COVER & LYRICS STAGE */}
-            <View style={styles.fullscreenCardStage}>
-              {/* FRONT: 3D COVER CARD */}
-              <Reanimated.View
-                pointerEvents={showLyrics ? "none" : "auto"}
-                style={[styles.flipCardFace, frontCardStyle]}
-              >
-                <Interactive3DCoverCard
-                  coverUri={book?.cover}
-                  isLoading={isLoading}
-                  style={styles.fullscreenImage}
-                />
-              </Reanimated.View>
-
-              {/* BACK: LYRICS CONTAINER (SAME STAGE, FLIPPED HORIZONTALLY) */}
-              <Reanimated.View
-                pointerEvents={showLyrics ? "auto" : "none"}
-                style={[
-                  styles.flipCardFace,
-                  styles.lyricsCardBack,
-                  backCardStyle,
-                ]}
-                onLayout={(e) => {
-                  const h = e.nativeEvent.layout.height;
-                  if (h > 0) setLyricsContainerHeight(h);
-                }}
-              >
-                <View style={styles.lyricsCardHeader}>
-                  <Text style={styles.lyricsCardTitle}>LYRICS</Text>
-                </View>
-                <ScrollView
-                  ref={lyricsScrollRef}
-                  style={styles.lyricsScroll}
-                  onLayout={(e) => {
-                    const h = e.nativeEvent.layout.height;
-                    if (h > 0) {
-                      setLyricsContainerHeight(h);
-                      lyricsContainerHeightRef.current = h;
-                    }
-                  }}
-                  contentContainerStyle={[
-                    styles.lyricsScrollContent,
-                    {
-                      paddingTop: lyricsContainerHeight > 0 ? Math.floor(lyricsContainerHeight / 2 - 20) : 120,
-                      paddingBottom: lyricsContainerHeight > 0 ? Math.floor(lyricsContainerHeight / 2 - 20) : 120,
-                    },
-                  ]}
-                  showsVerticalScrollIndicator={false}
-                  onScrollBeginDrag={() => {
-                    isUserScrollingRef.current = true;
-                    setIsDetached(true);
-                  }}
-                  onMomentumScrollBegin={() => {
-                    isUserScrollingRef.current = true;
-                    setIsDetached(true);
-                  }}
-                  onScrollEndDrag={() => {
-                    isUserScrollingRef.current = false;
-                  }}
-                  onMomentumScrollEnd={() => {
-                    isUserScrollingRef.current = false;
-                  }}
-                >
-                  {transcriptions.length === 0 ? (
-                    <View style={styles.emptyLyricsContainer}>
-                      <Svg
-                        width={36}
-                        height={36}
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="rgba(255,255,255,0.22)"
-                        strokeWidth="1.6"
-                      >
-                        <Path d="M9 18V5l12-2v13" />
-                        <Circle cx="6" cy="18" r="3" />
-                        <Circle cx="18" cy="16" r="3" />
-                      </Svg>
-                      <Text style={styles.emptyLyricsTitle}>
-                        No Lyrics Available
-                      </Text>
-                      <Text style={styles.emptyLyricsSub}>
-                        No synchronized lyrics or transcriptions have been added for this chapter yet.
-                      </Text>
-                    </View>
-                  ) : (
-                    transcriptions.map((line, i) => (
-                      <View
-                        key={`${line.time}-${i}`}
-                        onLayout={(e) => {
-                          lineLayoutsRef.current[i] = e.nativeEvent.layout;
-                        }}
-                      >
-                        <PopButton
-                          onPress={() => {
-                            if (line.time >= 0) {
-                              triggerTactileHaptic("selection");
-                              seekToSec(line.time);
-                              setIsDetached(false);
-                              isUserScrollingRef.current = false;
-                              scrollToLineCenter(i, true);
-                            }
-                          }}
-                        >
-                          <Text
-                            style={[
-                              styles.lyricsLine,
-                              line.time !== -1 &&
-                                i === activeTranscriptionIndex &&
-                                styles.lyricsLineActive,
-                            ]}
-                          >
-                            {line.text}
-                          </Text>
-                        </PopButton>
-                      </View>
-                    ))
-                  )}
-                </ScrollView>
-
-                {/* FLOATING SYNC BUTTON: RE-CENTERS ACTIVE LYRIC */}
-                {isDetached && transcriptions.length > 0 && (
-                  <View style={styles.floatingSyncContainer} pointerEvents="box-none">
-                    <Pressable
-                      style={styles.floatingSyncBtn}
-                      onPress={reSyncLyrics}
-                    >
-                      <Svg
-                        width={14}
-                        height={14}
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="#0D1313"
-                        strokeWidth="2.8"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                      >
-                        <Path d="M21.5 2v6h-6M2.5 22v-6h6M2 11.5a10 10 0 0 1 18.8-4.3M22 12.5a10 10 0 0 1-18.8 4.2" />
-                      </Svg>
-                      <Text style={styles.floatingSyncText}>Sync to Audio</Text>
-                    </Pressable>
-                  </View>
-                )}
-              </Reanimated.View>
-            </View>
-
-            {/* FULLSCREEN CONTROLS: ALWAYS ACCESSIBLE AT BOTTOM */}
-            <View style={styles.fullscreenControls} pointerEvents="box-none">
-              <View style={styles.timelineContainer}>
-                <SmoothAudioSlider
-                  currentTime={
-                    isCurrentBookTrack ? status?.currentTime || 0 : 0
-                  }
-                  duration={durationSec}
-                  onSeek={seekToSec}
-                  disabled={!canSeek}
-                  minimumTrackTintColor="#FFFFFF"
-                  maximumTrackTintColor="rgba(255, 255, 255, 0.24)"
-                  thumbTintColor="#FFFFFF"
-                  active={showFullscreen}
-                  toc={book?.toc}
-                />
-              </View>
-
-              <PlaybackButtons
-                skipBy={skipBy}
-                source={book}
-                canSeek={canSeek}
-                currentTrack={currentTrack}
-                playTrack={playTrack}
-                togglePlay={togglePlay}
-                isPlaying={isPlaying}
-              />
-
-              <View style={styles.fsUtilitiesRow}>
-                {/* SPEED BUTTON: OPENS MD3 SPEED SLIDER SHEET */}
-                <Pressable
-                  style={styles.speedBtn}
-                  onPress={() => {
-                    triggerTactileHaptic("light");
-                    setShowSpeedSheet(true);
-                  }}
-                >
-                  <Text style={styles.speedBtnText}>{speedLabel}</Text>
-                </Pressable>
-
-                {/* UNIFIED LYRICS TOGGLE BUTTON: FLIPS COVER <-> LYRICS */}
-                <Pressable
-                  style={[
-                    styles.lyricsBtn,
-                    showLyrics && styles.lyricsBtnActive,
-                  ]}
-                  onPress={toggleLyricsFlip}
-                >
-                  <Svg
-                    width={22}
-                    height={22}
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke={showLyrics ? "#ffffff" : colors.textGray}
-                    strokeWidth="2"
-                  >
-                    <Line x1="4" y1="6" x2="20" y2="6" />
-                    <Line x1="4" y1="12" x2="14" y2="12" />
-                    <Line x1="4" y1="18" x2="18" y2="18" />
-                  </Svg>
-                </Pressable>
-              </View>
-            </View>
-
-            {/* DRAGGABLE SPEED BOTTOM SHEET WITH MD3 SLIDER */}
-            <SpeedSheet
-              visible={showSpeedSheet}
-              onClose={() => setShowSpeedSheet(false)}
-              currentRate={currentRate}
-              onSelectRate={(rate) => setPlaybackRate(rate)}
-            />
-
-            {/* DRAGGABLE TOC DRAWER (PDF VIEWER STYLE) */}
-            <TocDrawer
-              isOpen={showToc}
-              onClose={() => setShowToc(false)}
-              toc={book?.toc}
-              onSelectDuration={seekToSec}
-            />
-          </View>
-      </Reanimated.View>
-
-      {/* FULLSCREEN QNA MODAL (PDF VIEWER STYLE) */}
-      <Modal
+      <ChapterQnaModal
         visible={showQnaModal}
-        animationType="slide"
-        transparent={false}
+        onClose={() => setShowQnaModal(false)}
         onRequestClose={handleBackAction}
-      >
-        <View
-          style={{
-            flex: 1,
-            backgroundColor: "#08090a",
-            paddingTop: insets.top + 8,
-            paddingBottom: insets.bottom,
-          }}
-        >
-          <View style={styles.qnaHeader}>
-            <TouchableOpacity
-              onPress={() => setShowQnaModal(false)}
-              hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
-            >
-              <Svg
-                width={28}
-                height={28}
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="#ffffff"
-                strokeWidth="2.5"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              >
-                <Polyline points="6 9 12 15 18 9" />
-              </Svg>
-            </TouchableOpacity>
-          </View>
-
-          {questions && questions.length > 0 && (
-            <View style={styles.segmentedProgressContainer}>
-              <View style={styles.progressTextRow}>
-                <Text style={styles.progressTitle}>Question progress</Text>
-                <Text style={styles.progressCount}>
-                  {currentQnaIndex + 1} of {questions.length}
-                </Text>
-              </View>
-
-              <View style={styles.segmentsRow}>
-                {questions.map((q, i) => {
-                  const isSolved = solvedIds.has(String(q?._id));
-                  const isCurrent = i === currentQnaIndex;
-
-                  let bgColor = "#374151";
-                  if (isSolved) bgColor = "#34d399";
-                  else if (isCurrent) bgColor = "#60a5fa";
-
-                  return (
-                    <View
-                      key={`seg_${i}`}
-                      style={[
-                        styles.segmentPill,
-                        { backgroundColor: bgColor },
-                      ]}
-                    />
-                  );
-                })}
-              </View>
-
-              <View style={styles.progressLegendsRow}>
-                <View style={styles.legendItem}>
-                  <View
-                    style={[
-                      styles.legendDot,
-                      { backgroundColor: "#34d399" },
-                    ]}
-                  />
-                  <Text style={styles.legendText}>
-                    Submitted {solvedIds.size}
-                  </Text>
-                </View>
-                <View style={styles.legendItem}>
-                  <View
-                    style={[
-                      styles.legendDot,
-                      { backgroundColor: "#60a5fa" },
-                    ]}
-                  />
-                  <Text style={styles.legendText}>
-                    Current {currentQnaIndex + 1}
-                  </Text>
-                </View>
-                <View style={styles.legendItem}>
-                  <View
-                    style={[
-                      styles.legendDot,
-                      { backgroundColor: "#374151" },
-                    ]}
-                  />
-                  <Text style={styles.legendText}>
-                    Unanswered{" "}
-                    {Math.max(0, questions.length - solvedIds.size)}
-                  </Text>
-                </View>
-              </View>
-            </View>
-          )}
-
-          <View style={{ flex: 1, justifyContent: "center" }}>
-            {questions && questions.length > 0 ? (
-              <FlatList
-                data={questions}
-                keyExtractor={(item: any, index: number) =>
-                  item?._id ? String(item._id) : `q_${index}`
-                }
-                horizontal
-                pagingEnabled
-                showsHorizontalScrollIndicator={false}
-                viewabilityConfig={viewabilityConfig}
-                onViewableItemsChanged={onViewableItemsChanged}
-                renderItem={({
-                  item,
-                  index,
-                }: {
-                  item: any;
-                  index: number;
-                }) => {
-                  if (
-                    !item ||
-                    typeof item !== "object" ||
-                    !item._id ||
-                    !item.question ||
-                    !Array.isArray(item.options) ||
-                    item.options.length === 0
-                  ) {
-                    return null;
-                  }
-
-                  return (
-                    <View
-                      style={{
-                        width: SCREEN_WIDTH,
-                        paddingHorizontal: 20,
-                        justifyContent: "center",
-                        alignItems: "center",
-                      }}
-                    >
-                      <ScrollView
-                        showsVerticalScrollIndicator={false}
-                        contentContainerStyle={{
-                          paddingVertical: 10,
-                          width: "100%",
-                        }}
-                        style={{ width: "100%" }}
-                      >
-                        <QuestionCard
-                          question={item}
-                          index={index}
-                          total={questions.length}
-                          qnaCommentCount={resolveQnaCommentsCount(book)}
-                          initialAnswer={userAnswersMap[String(item._id)]}
-                          onCommentClick={() => {
-                            setCommentedQueId(item._id);
-                            setShowQnaComments(true);
-                          }}
-                          onAttempted={(isCorrect: boolean, selectedIndex?: number) => {
-                            const qId = String(item._id);
-                            setUserAnswersMap((prev) => {
-                              const updatedMap = {
-                                ...prev,
-                                [qId]: {
-                                  selectedIndex: selectedIndex !== undefined ? selectedIndex : 0,
-                                  isCorrect,
-                                },
-                              };
-                              AsyncStorage.setItem(
-                                `@chapter_qna_answers_${chapterId}`,
-                                JSON.stringify(updatedMap)
-                              ).catch(() => {});
-                              return updatedMap;
-                            });
-                            setSolvedIds((prev) => {
-                              const next = new Set(prev);
-                              next.add(qId);
-                              AsyncStorage.setItem(
-                                `@chapter_solved_qna_${chapterId}`,
-                                JSON.stringify(Array.from(next))
-                              ).catch(() => {});
-                              // Industrial grade: strict validation that ALL chapter questions are attempted
-                              const allCompleted =
-                                Array.isArray(questions) &&
-                                questions.length > 0 &&
-                                questions.every((q) => q?._id && next.has(String(q._id)));
-                              if (allCompleted) {
-                                markChapterQnaCompleted(chapterId);
-                                setTimeout(() => {
-                                  setShowCompletionModal(true);
-                                }, 350);
-                              }
-                              return next;
-                            });
-                          }}
-                        />
-                      </ScrollView>
-                    </View>
-                  );
-                }}
-              />
-            ) : isQnaLoading ? (
-              <View style={styles.emptyQnaState}>
-                <ActivityIndicator size="large" color={colors.accent} />
-                <Text style={[styles.emptyQnaSub, { marginTop: 12 }]}>
-                  Loading questions...
-                </Text>
-              </View>
-            ) : (
-              <View style={styles.emptyQnaState}>
-                <Text style={styles.emptyQnaSub}>
-                  No Q&A available for this chapter.
-                </Text>
-              </View>
-            )}
-          </View>
-        </View>
-
-      <CommentsDrawer
-        visible={showQnaComments}
-        reload={fetchChapter}
-        onClose={() => {
-          setShowQnaComments(false);
-          setCommentedQueId("");
+        questions={questions}
+        isQnaLoading={isQnaLoading}
+        solvedIds={solvedIds}
+        userAnswersMap={userAnswersMap}
+        onAttempted={(qId, isCorrect, selectedIndex) => {
+          setUserAnswersMap((prev) => {
+            const updatedMap = {
+              ...prev,
+              [qId]: {
+                selectedIndex: selectedIndex !== undefined ? selectedIndex : 0,
+                isCorrect,
+              },
+            };
+            AsyncStorage.setItem(
+              `@chapter_qna_answers_${chapterId}`,
+              JSON.stringify(updatedMap)
+            ).catch(() => {});
+            return updatedMap;
+          });
+          setSolvedIds((prev) => {
+            const next = new Set(prev);
+            next.add(qId);
+            AsyncStorage.setItem(
+              `@chapter_solved_qna_${chapterId}`,
+              JSON.stringify(Array.from(next))
+            ).catch(() => {});
+            const allCompleted =
+              Array.isArray(questions) &&
+              questions.length > 0 &&
+              questions.every((q) => q?._id && next.has(String(q._id)));
+            if (allCompleted) {
+              markChapterQnaCompleted(chapterId);
+              if (completionModalTimerRef.current) clearTimeout(completionModalTimerRef.current);
+              completionModalTimerRef.current = setTimeout(() => {
+                setShowCompletionModal(true);
+              }, 350);
+            }
+            return next;
+          });
         }}
-        chapterId={String((book as any)?._id || chapterId || (currentTrack ? getTrackId(currentTrack) : "") || "").trim()}
-        initialComments={
-          Array.isArray((book as any)?.qnaComments)
-            ? ((book as any).qnaComments as any)
-            : []
-        }
-        initialTotalCount={resolveQnaCommentsCount(book)}
-        bottomInset={insets.bottom}
-        onCommentCountChange={(nextTotal) => {
+        resolvedChapterId={String(
+          (book as any)?._id || chapterId || (currentTrack ? getTrackId(currentTrack) : "") || ""
+        ).trim()}
+        book={book}
+        reloadChapter={fetchChapter}
+        showQnaComments={showQnaComments}
+        onOpenQnaComments={() => setShowQnaComments(true)}
+        onCloseQnaComments={() => setShowQnaComments(false)}
+        onQnaCommentCountChange={(nextTotal) => {
           const targetId = String((book as any)?._id || chapterId || "").trim();
           updateChapterStats(targetId, { qnaCommentsCount: nextTotal });
           setBook((prev: any) =>
             prev ? { ...prev, qnaCommentsCount: nextTotal, qnaComments: nextTotal } : prev
           );
         }}
-        isQuestion={true}
       />
-      </Modal>
 
       <LevelCompletionModal
         visible={showCompletionModal}
@@ -3554,7 +1689,8 @@ const AudioPlayerScreen = ({ route }: Props) => {
         onNextLevel={() => {
           setShowCompletionModal(false);
           setShowQnaModal(false);
-          setTimeout(() => {
+          if (nextLevelTimerRef.current) clearTimeout(nextLevelTimerRef.current);
+          nextLevelTimerRef.current = setTimeout(() => {
             handleOpenNextLevel();
           }, 160);
         }}
@@ -3580,7 +1716,7 @@ const AudioPlayerScreen = ({ route }: Props) => {
       {/* CHAPTER DETAILS PANEL (DRAGGABLE SHEET) */}
       <ChapterDetailsPanel
         isOpen={showDetailsPanel}
-        onClose={() => setShowDetailsPanel(false)}
+        onClose={handleCloseDetails}
         book={book}
         durationSec={durationSec}
       />
@@ -3603,7 +1739,7 @@ const AudioPlayerScreen = ({ route }: Props) => {
         }}
         isQuestion={false}
       />
-    </GestureHandlerRootView>
+    </View>
   );
 };
 
@@ -4058,28 +2194,7 @@ const styles = StyleSheet.create({
     borderRadius: 6,
   },
 
-  // DETAILS PANEL STYLES
-  detailsBackdrop: {
-    ...StyleSheet.absoluteFillObject,
-    backgroundColor: "rgba(0, 0, 0, 0.65)",
-    zIndex: 50,
-  },
-  detailsPanel: {
-    position: "absolute",
-    bottom: 0,
-    left: 0,
-    right: 0,
-    maxHeight: DETAILS_SHEET_HEIGHT,
-    backgroundColor: "rgba(18, 18, 24, 0.98)",
-    borderTopLeftRadius: 24,
-    borderTopRightRadius: 24,
-    paddingHorizontal: 20,
-    paddingTop: 24,
-    borderTopWidth: 1,
-    borderTopColor: "rgba(255, 255, 255, 0.12)",
-    elevation: 35,
-    zIndex: 51,
-  },
+  // DETAILS PANEL STYLES (extracted to ChapterDetailsPanel.tsx)
   dragHandle: {
     width: 40,
     height: 5,

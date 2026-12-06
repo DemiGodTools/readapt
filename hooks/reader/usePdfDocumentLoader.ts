@@ -1,0 +1,594 @@
+import { useState, useRef, useCallback, useEffect } from "react";
+import { InteractionManager } from "react-native";
+import AsyncStorage from "@react-native-async-storage/async-storage";
+import * as FileSystem from "expo-file-system/legacy";
+import { api } from "../../lib/api";
+import { getSingleDownloaded } from "../../lib/downloadManager";
+import { LikeManager } from "../../lib/likeManager";
+import {
+  resolveCommentsCount,
+  resolveQnaCommentsCount,
+  updateChapterStats,
+} from "../../lib/chapterStats";
+import { getRecentReads, saveRecentReads } from "../../lib/userStorage";
+import {
+  normalizeMediaUrl,
+  PdfCacheManager,
+  purgeLegacyDocumentPdfCaches,
+  verifyPdfFileIntegrity,
+} from "../../lib/pdfCacheManager";
+import { IQuestion } from "../../types/Question";
+import { ISeries } from "../../types/Series";
+import { BookPopulated } from "../../types/Reader";
+
+const ramBookMetaMap = new Map<string, any>();
+
+export const getCachedBookMeta = (chapterId: string) =>
+  ramBookMetaMap.get(chapterId);
+
+export const extractValidQuestions = (rawList: any): IQuestion[] => {
+  if (!Array.isArray(rawList)) return [];
+  const valid: IQuestion[] = [];
+  for (const rawItem of rawList) {
+    const q =
+      rawItem?.content && typeof rawItem.content === "object"
+        ? rawItem.content
+        : rawItem;
+    if (!q || typeof q !== "object") continue;
+    const rawId = q._id?.$oid || q._id || q.id;
+    const idStr = rawId ? String(rawId).trim() : "";
+    const questionText =
+      typeof q.question === "string" ? q.question.trim() : "";
+    const opts = Array.isArray(q.options)
+      ? q.options.map((o: any) => String(o))
+      : [];
+    const correctNum = Number(q.correct ?? 0);
+    if (idStr.length > 0 && questionText.length > 0 && opts.length >= 2) {
+      valid.push({
+        ...q,
+        _id: idStr,
+        question: questionText,
+        options: opts,
+        correct: Number.isFinite(correctNum) ? correctNum : 0,
+        explanation: q.explanation ? String(q.explanation) : "",
+      });
+    }
+  }
+  return valid;
+};
+
+interface UsePdfDocumentLoaderParams {
+  activeChapterId: string;
+  initialBookParam: any;
+  isConnected: boolean;
+  userId?: string;
+  userLikes?: any[];
+  accessToken?: string | null;
+  onSyncLiked?: (liked: boolean) => void;
+  onSyncTotalPages?: (total: number) => void;
+}
+
+export const usePdfDocumentLoader = ({
+  activeChapterId,
+  initialBookParam,
+  isConnected,
+  userId,
+  accessToken,
+  onSyncLiked,
+  onSyncTotalPages,
+}: UsePdfDocumentLoaderParams) => {
+  const [book, setBook] = useState<BookPopulated | null>(() => {
+    let base: BookPopulated | null = null;
+    if (activeChapterId && ramBookMetaMap.has(activeChapterId)) {
+      base = ramBookMetaMap.get(activeChapterId) || null;
+    } else {
+      base = initialBookParam;
+    }
+    if (base && activeChapterId) {
+      const entry = LikeManager.get(activeChapterId);
+      if (entry) {
+        return { ...base, likes: entry.count, isLiked: entry.liked };
+      }
+    }
+    return base;
+  });
+
+  const [pdfPath, setPdfPath] = useState<string | null>(null);
+  const pdfPathRef = useRef<string | null>(null);
+  const setPdfPathSynced = useCallback((nextPath: string | null) => {
+    pdfPathRef.current = nextPath;
+    setPdfPath(nextPath);
+  }, []);
+
+  const [seriesData, setSeriesData] = useState<ISeries | null>(null);
+  const [questions, setQuestions] = useState<IQuestion[] | null>(() => {
+    const init = extractValidQuestions(initialBookParam?.questions);
+    return init.length > 0 ? init : null;
+  });
+  const [isQnaLoading, setIsQnaLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [downloadPercent, setDownloadPercent] = useState<number>(0);
+
+  const retryCountRef = useRef<Map<string, number>>(new Map());
+  const sessionAbortRef = useRef<AbortController | null>(null);
+  const sessionCancelledRef = useRef<{ current: boolean }>({ current: false });
+
+  // One-time cleanup of legacy unbounded fastpdf_* files in documentDirectory
+  useEffect(() => {
+    void purgeLegacyDocumentPdfCaches();
+  }, []);
+
+  const resolveQuestionsFallback = useCallback(
+    async (targetChapterId: string): Promise<IQuestion[]> => {
+      if (!targetChapterId) return [];
+      try {
+        const directRes = await api.get(
+          `/question/by-chapter/${targetChapterId}`
+        );
+        const directQs = extractValidQuestions(
+          directRes?.data?.data || directRes?.data?.questions
+        );
+        if (directQs.length > 0) return directQs;
+      } catch {}
+
+      try {
+        const cachedRaw = await AsyncStorage.getItem(
+          `@chapter_questions_${targetChapterId}`
+        );
+        if (cachedRaw) {
+          const parsed = extractValidQuestions(JSON.parse(cachedRaw));
+          if (parsed.length > 0) return parsed;
+        }
+      } catch {}
+
+      return [];
+    },
+    []
+  );
+
+  const downloadAndMountPdf = useCallback(
+    async (
+      targetId: string,
+      remoteUrl: string,
+      isCancelledRef: { current: boolean },
+      signal?: AbortSignal
+    ): Promise<string | null> => {
+      const headers: Record<string, string> = {};
+      if (accessToken) {
+        headers.Authorization = `Bearer ${accessToken}`;
+      }
+
+      const uri = await PdfCacheManager.cacheRemotePdf(targetId, remoteUrl, {
+        signal,
+        headers: Object.keys(headers).length > 0 ? headers : undefined,
+        onProgress: (ratio) => {
+          if (!isCancelledRef.current && !signal?.aborted) {
+            setDownloadPercent(Math.round(ratio * 100));
+          }
+        },
+      });
+
+      if (isCancelledRef.current || signal?.aborted) {
+        return null;
+      }
+
+      if (uri) {
+        setLoadError(null);
+        setPdfPathSynced(uri);
+        return uri;
+      }
+
+      return null;
+    },
+    [accessToken, setPdfPathSynced]
+  );
+
+  const loadChapterAndPdfFast = useCallback(
+    async (
+      targetId: string,
+      isCancelledRef?: { current: boolean },
+      signal?: AbortSignal
+    ) => {
+      if (!targetId || targetId === "undefined") return;
+      const cancelToken = isCancelledRef || { current: false };
+      const cachedChKey = `cached_ch_${targetId}`;
+      const realPagesKey = `pdf_real_pages_${targetId}`;
+
+      let mountedLocalUri: string | null = null;
+      let storedMediaUrl: string | null = null;
+      setLoadError(null);
+
+      try {
+        if (initialBookParam?.questions) {
+          const initQs = extractValidQuestions(initialBookParam.questions);
+          if (initQs.length > 0 && !cancelToken.current) {
+            setQuestions((prev) => (prev && prev.length > 0 ? prev : initQs));
+          }
+        }
+
+        const [[, cachedChRaw], [, savedRealPages]] = await AsyncStorage.multiGet([
+          cachedChKey,
+          realPagesKey,
+        ]);
+
+        if (savedRealPages && Number(savedRealPages) > 0) {
+          const trueCount = Number(savedRealPages);
+          PdfCacheManager.setRealPageCount(targetId, trueCount);
+          if (!cancelToken.current) onSyncTotalPages?.(trueCount);
+        }
+
+        if (cachedChRaw) {
+          const parsedCh = JSON.parse(cachedChRaw);
+          const cachedQuestions = extractValidQuestions(parsedCh.questions);
+          const cleanParsedCh = { ...parsedCh, questions: cachedQuestions };
+          ramBookMetaMap.set(targetId, cleanParsedCh);
+          if (!cancelToken.current) {
+            setBook((prev) => ({ ...(prev || {}), ...cleanParsedCh }));
+            if (cachedQuestions.length > 0) setQuestions(cachedQuestions);
+          }
+          if (parsedCh.media) {
+            storedMediaUrl = normalizeMediaUrl(parsedCh.media);
+          }
+        }
+
+        // 1. Check user-explicitly downloaded copy first
+        const downloaded = await getSingleDownloaded(targetId, userId);
+        if (downloaded) {
+          if (!cancelToken.current) {
+            setBook((prev) => prev || (downloaded as unknown as BookPopulated));
+            const dlQs = extractValidQuestions((downloaded as any).questions);
+            if (dlQs.length > 0) {
+              setQuestions((prev) => (prev && prev.length > 0 ? prev : dlQs));
+            }
+          }
+          const dlUri = (downloaded as any).localUri || downloaded.media;
+          if (dlUri && dlUri.startsWith("file://")) {
+            const dlCheck = await verifyPdfFileIntegrity(dlUri);
+            if (dlCheck.valid && !cancelToken.current) {
+              mountedLocalUri = dlCheck.uri;
+              setPdfPathSynced(dlCheck.uri);
+            }
+          }
+        }
+
+        // 2. Check bounded LRU PDF cache (user-scoped + %%EOF verified)
+        if (!mountedLocalUri) {
+          const cachedHit = await PdfCacheManager.getCachedPdf(targetId);
+          if (cachedHit?.uri && !cancelToken.current) {
+            mountedLocalUri = cachedHit.uri;
+            storedMediaUrl = storedMediaUrl || cachedHit.url;
+            setPdfPathSynced(cachedHit.uri);
+          }
+        }
+
+        // 3. Stream/download into bounded cache if not yet mounted
+        const initialMedia = normalizeMediaUrl(
+          initialBookParam?.media || initialBookParam?.content?.media
+        );
+        const targetUrlToFetch = storedMediaUrl || initialMedia;
+
+        if (!mountedLocalUri && targetUrlToFetch) {
+          if (targetUrlToFetch.startsWith("file://")) {
+            const localCheck = await verifyPdfFileIntegrity(targetUrlToFetch);
+            if (localCheck.valid && !cancelToken.current) {
+              mountedLocalUri = localCheck.uri;
+              setPdfPathSynced(localCheck.uri);
+            }
+          } else if (isConnected) {
+            void downloadAndMountPdf(
+              targetId,
+              targetUrlToFetch,
+              cancelToken,
+              signal
+            ).then((uri) => {
+              if (!uri && !cancelToken.current && !signal?.aborted && !pdfPathRef.current) {
+                setLoadError("Could not download PDF. Please check your connection and retry.");
+              }
+            });
+          } else {
+            setLoadError("You are offline and this chapter is not downloaded.");
+          }
+        }
+
+        if (!isConnected) {
+          const cachedQsRaw = await AsyncStorage.getItem(
+            `@chapter_questions_${targetId}`
+          ).catch(() => null);
+          if (cachedQsRaw && !cancelToken.current) {
+            try {
+              const parsedQs = extractValidQuestions(JSON.parse(cachedQsRaw));
+              if (parsedQs.length > 0) {
+                setQuestions((prev) => (prev && prev.length > 0 ? prev : parsedQs));
+              }
+            } catch {}
+          }
+          return;
+        }
+      } catch {}
+
+      if (!isConnected) return;
+
+      // Phase 2: Refresh metadata after navigation transitions settle
+      InteractionManager.runAfterInteractions(async () => {
+        if (cancelToken.current || signal?.aborted) return;
+        try {
+          setIsQnaLoading(true);
+          const chapter = await api
+            .get(`/chapter/${targetId}`, { signal })
+            .catch(() => null);
+          if (cancelToken.current || signal?.aborted) return;
+
+          if (chapter?.data?.data) {
+            const freshData: BookPopulated = chapter.data.data;
+            const freshMediaUrl = normalizeMediaUrl(freshData.media);
+            const urlChangedInDb = Boolean(
+              storedMediaUrl && freshMediaUrl && storedMediaUrl !== freshMediaUrl
+            );
+
+            if (urlChangedInDb) {
+              PdfCacheManager.clearRealPageCount(targetId);
+              if (!cancelToken.current) onSyncTotalPages?.(0);
+            }
+
+            let freshQuestions = extractValidQuestions(freshData.questions);
+            if (freshQuestions.length === 0) {
+              freshQuestions = await resolveQuestionsFallback(targetId);
+            }
+
+            const verifiedCount = PdfCacheManager.getRealPageCount(targetId);
+            const serverCommentsCount = resolveCommentsCount(freshData, 0);
+            const serverQnaCount = resolveQnaCommentsCount(freshData, 0);
+            const mergedBook = {
+              ...freshData,
+              questions: freshQuestions,
+              total: verifiedCount > 0 ? verifiedCount : freshData.total,
+              commentsCount: serverCommentsCount,
+              qnaCommentsCount: serverQnaCount,
+            };
+
+            const hasPendingLike = LikeManager.hasPendingMutation(targetId);
+            const cachedLikeEntry = LikeManager.get(targetId);
+            const serverLikesCount = Math.max(0, Number(freshData.likes) || 0);
+            const serverIsLiked = Boolean((freshData as any).isLiked);
+
+            const resolvedLikes =
+              hasPendingLike && cachedLikeEntry !== undefined
+                ? cachedLikeEntry.count
+                : serverLikesCount;
+            const resolvedIsLiked =
+              hasPendingLike && cachedLikeEntry !== undefined
+                ? cachedLikeEntry.liked
+                : serverIsLiked;
+
+            if (!hasPendingLike) {
+              LikeManager.seedFromServer(
+                targetId,
+                resolvedIsLiked,
+                resolvedLikes,
+                false
+              );
+            }
+
+            updateChapterStats(targetId, {
+              likes: resolvedLikes,
+              liked: resolvedIsLiked,
+              commentsCount: serverCommentsCount,
+              qnaCommentsCount: serverQnaCount,
+            });
+
+            ramBookMetaMap.set(targetId, {
+              ...mergedBook,
+              likes: resolvedLikes,
+              isLiked: resolvedIsLiked,
+            });
+            AsyncStorage.setItem(cachedChKey, JSON.stringify(mergedBook)).catch(
+              () => {}
+            );
+
+            if (!cancelToken.current) {
+              setBook({
+                ...mergedBook,
+                likes: resolvedLikes,
+                isLiked: resolvedIsLiked,
+                comments: serverCommentsCount as any,
+              });
+              onSyncLiked?.(resolvedIsLiked);
+              setQuestions(freshQuestions);
+              setIsQnaLoading(false);
+            }
+
+            // Use pdfPathRef.current (never stale closure!) to decide if download is needed
+            if (
+              freshMediaUrl &&
+              (!pdfPathRef.current || urlChangedInDb)
+            ) {
+              const dlUri = await downloadAndMountPdf(
+                targetId,
+                freshMediaUrl,
+                cancelToken,
+                signal
+              );
+              if (
+                !dlUri &&
+                !cancelToken.current &&
+                !signal?.aborted &&
+                !pdfPathRef.current
+              ) {
+                setLoadError("Unable to load this PDF. Tap Retry to try again.");
+              }
+            }
+
+            try {
+              const list = await getRecentReads(userId);
+              const idx = list.findIndex((r) => r?.content?._id === targetId);
+              if (idx !== -1) {
+                list[idx].content = {
+                  ...list[idx].content,
+                  ...freshData,
+                  questions: freshQuestions,
+                  comments: serverCommentsCount,
+                  commentsCount: serverCommentsCount,
+                  qnaCommentsCount: serverQnaCount,
+                  category:
+                    freshData.category?.name || freshData.category?._id || "",
+                } as any;
+                if (freshData.total) list[idx].total = String(freshData.total);
+                await saveRecentReads(userId, list);
+              }
+            } catch {}
+
+            if (freshData.series) {
+              const seriesObj =
+                typeof freshData.series === "object"
+                  ? (freshData.series as any)
+                  : null;
+              if (
+                seriesObj &&
+                Array.isArray(seriesObj.chapters) &&
+                seriesObj.chapters.length > 0
+              ) {
+                if (!cancelToken.current && !signal?.aborted) {
+                  setSeriesData(seriesObj);
+                }
+              } else {
+                const rawSId = seriesObj ? seriesObj._id : freshData.series;
+                const cleanSId = String(rawSId || "").trim();
+                if (
+                  cleanSId &&
+                  cleanSId !== "undefined" &&
+                  cleanSId !== "null" &&
+                  cleanSId !== "[object Object]" &&
+                  cleanSId.length >= 10
+                ) {
+                  try {
+                    const sRes = await api
+                      .get(`/series/${cleanSId}`, { signal })
+                      .catch(() => null);
+                    if (
+                      sRes?.data?.data &&
+                      !cancelToken.current &&
+                      !signal?.aborted
+                    ) {
+                      setSeriesData(sRes.data.data);
+                    }
+                  } catch {}
+                }
+              }
+            }
+          } else {
+            const fallbackQs = await resolveQuestionsFallback(targetId);
+            if (fallbackQs.length > 0 && !cancelToken.current) {
+              setQuestions(fallbackQs);
+            }
+            if (!pdfPathRef.current && !cancelToken.current) {
+              setLoadError("Chapter could not be loaded. Please try again.");
+            }
+          }
+        } catch {
+        } finally {
+          if (!cancelToken.current) setIsQnaLoading(false);
+        }
+      });
+    },
+    [
+      isConnected,
+      initialBookParam,
+      userId,
+      downloadAndMountPdf,
+      resolveQuestionsFallback,
+      setPdfPathSynced,
+      onSyncLiked,
+      onSyncTotalPages,
+    ]
+  );
+
+  const startSessionLoad = useCallback(() => {
+    if (!activeChapterId) return;
+    sessionCancelledRef.current.current = true;
+    sessionAbortRef.current?.abort();
+
+    const cancelToken = { current: false };
+    const controller = new AbortController();
+    sessionCancelledRef.current = cancelToken;
+    sessionAbortRef.current = controller;
+
+    setPdfPathSynced(null);
+    setDownloadPercent(0);
+    setLoadError(null);
+    setSeriesData(null);
+    const initialValidQs = extractValidQuestions(initialBookParam?.questions);
+    setQuestions(initialValidQs.length > 0 ? initialValidQs : null);
+
+    void loadChapterAndPdfFast(activeChapterId, cancelToken, controller.signal);
+
+    return () => {
+      cancelToken.current = true;
+      controller.abort();
+    };
+  }, [activeChapterId, initialBookParam, loadChapterAndPdfFast, setPdfPathSynced]);
+
+  const retryLoad = useCallback(() => {
+    if (!activeChapterId) return;
+    retryCountRef.current.set(activeChapterId, 0);
+    void PdfCacheManager.invalidateChapterCache(activeChapterId, pdfPathRef.current).then(
+      () => {
+        startSessionLoad();
+      }
+    );
+  }, [activeChapterId, startSessionLoad]);
+
+  const handlePdfError = useCallback(
+    (err: any) => {
+      console.warn("PDF render error:", err);
+      const errStr = String(err || "").toLowerCase();
+      if (errStr.includes("password")) {
+        setLoadError("This PDF is password-protected and cannot be opened.");
+        return;
+      }
+
+      const retries = retryCountRef.current.get(activeChapterId) || 0;
+      if (retries < 2) {
+        retryCountRef.current.set(activeChapterId, retries + 1);
+        const currentUri = pdfPathRef.current;
+        setPdfPathSynced(null);
+        void PdfCacheManager.invalidateChapterCache(
+          activeChapterId,
+          currentUri
+        ).then(() => {
+          if (currentUri && !currentUri.includes("pdf_cache") && currentUri.startsWith("file://")) {
+            FileSystem.deleteAsync(currentUri, { idempotent: true }).catch(() => {});
+          }
+          startSessionLoad();
+        });
+        return;
+      }
+
+      setPdfPathSynced(null);
+      setLoadError("Unable to open PDF. The file may be unavailable or corrupted.");
+    },
+    [activeChapterId, setPdfPathSynced, startSessionLoad]
+  );
+
+  return {
+    book,
+    setBook,
+    pdfPath,
+    setPdfPath: setPdfPathSynced,
+    seriesData,
+    questions,
+    setQuestions,
+    isQnaLoading,
+    loadError,
+    downloadPercent,
+    startSessionLoad,
+    retryLoad,
+    handlePdfError,
+    resolveQuestionsFallback,
+    reloadChapter: () =>
+      loadChapterAndPdfFast(
+        activeChapterId,
+        sessionCancelledRef.current,
+        sessionAbortRef.current?.signal
+      ),
+  };
+};
