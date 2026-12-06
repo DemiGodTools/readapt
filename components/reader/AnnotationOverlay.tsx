@@ -1,10 +1,10 @@
 import React, { memo, useMemo } from "react";
-import { View, StyleSheet } from "react-native";
+import { View } from "react-native";
 import Svg, { Path } from "react-native-svg";
 import {
   AnnotationStroke,
   buildSmoothSvgPath,
-  SCREEN_WIDTH,
+  PageViewMatrix,
 } from "../../types/Reader";
 
 const MemoizedStrokePath = memo(
@@ -12,10 +12,12 @@ const MemoizedStrokePath = memo(
     stroke,
     width,
     height,
+    zoom,
   }: {
     stroke: AnnotationStroke;
     width: number;
     height: number;
+    zoom: number;
   }) => {
     const d = useMemo(
       () => buildSmoothSvgPath(stroke.points, width, height),
@@ -27,7 +29,7 @@ const MemoizedStrokePath = memo(
         d={d}
         fill="none"
         stroke={stroke.color}
-        strokeWidth={stroke.strokeWidth}
+        strokeWidth={stroke.strokeWidth * zoom}
         strokeOpacity={stroke.opacity}
         strokeLinecap="round"
         strokeLinejoin="round"
@@ -39,46 +41,57 @@ const MemoizedStrokePath = memo(
 interface AnnotationOverlayProps {
   visible: boolean;
   isAnnotating: boolean;
+  annotInteractionMode: "draw" | "pan";
   panHandlers: any;
   strokes: AnnotationStroke[];
   activeSvgPathRef: React.MutableRefObject<any>;
   selectedColor: string;
   currentToolSize: number;
   currentToolOpacity: number;
-  fullHeight: number;
+  pageRect: PageViewMatrix;
 }
 
 export const AnnotationOverlay = memo(
   ({
     visible,
     isAnnotating,
+    annotInteractionMode,
     panHandlers,
     strokes,
     activeSvgPathRef,
     selectedColor,
     currentToolSize,
     currentToolOpacity,
-    fullHeight,
+    pageRect,
   }: AnnotationOverlayProps) => {
     if (!visible) return null;
+    const canDraw = isAnnotating && annotInteractionMode === "draw";
+    const zoom = pageRect.zoom > 0 ? pageRect.zoom : 1;
 
     return (
       <View
-        style={StyleSheet.absoluteFillObject}
-        pointerEvents={isAnnotating ? "auto" : "none"}
-        {...(isAnnotating ? panHandlers : {})}
+        style={{
+          position: "absolute",
+          left: pageRect.x,
+          top: pageRect.y,
+          width: pageRect.width,
+          height: pageRect.height,
+        }}
+        pointerEvents={canDraw ? "auto" : "none"}
+        {...(canDraw ? panHandlers : {})}
       >
         <Svg
-          width={SCREEN_WIDTH}
-          height={fullHeight}
-          style={StyleSheet.absoluteFillObject}
+          width={pageRect.width}
+          height={pageRect.height}
+          style={{ position: "absolute", left: 0, top: 0 }}
         >
           {strokes.map((stroke, index) => (
             <MemoizedStrokePath
               key={stroke.id || `stroke-${index}`}
               stroke={stroke}
-              width={SCREEN_WIDTH}
-              height={fullHeight}
+              width={pageRect.width}
+              height={pageRect.height}
+              zoom={zoom}
             />
           ))}
           <Path
@@ -86,7 +99,7 @@ export const AnnotationOverlay = memo(
             d=""
             fill="none"
             stroke={selectedColor}
-            strokeWidth={currentToolSize}
+            strokeWidth={currentToolSize * zoom}
             strokeOpacity={currentToolOpacity}
             strokeLinecap="round"
             strokeLinejoin="round"

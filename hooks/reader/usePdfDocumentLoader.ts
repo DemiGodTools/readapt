@@ -1,8 +1,9 @@
 import { useState, useRef, useCallback, useEffect } from "react";
-import { InteractionManager } from "react-native";
+import { InteractionManager, Platform } from "react-native";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as FileSystem from "expo-file-system/legacy";
 import { api } from "../../lib/api";
+import { logAnalyticsBreadcrumb, trackEvent } from "../../lib/analytics";
 import { getSingleDownloaded } from "../../lib/downloadManager";
 import { LikeManager } from "../../lib/likeManager";
 import {
@@ -93,8 +94,11 @@ export const usePdfDocumentLoader = ({
     return base;
   });
 
-  const [pdfPath, setPdfPath] = useState<string | null>(null);
-  const pdfPathRef = useRef<string | null>(null);
+  const initialRamUri = activeChapterId
+    ? PdfCacheManager.getRamUriByChapterSync(activeChapterId)
+    : null;
+  const [pdfPath, setPdfPath] = useState<string | null>(initialRamUri);
+  const pdfPathRef = useRef<string | null>(initialRamUri);
   const setPdfPathSynced = useCallback((nextPath: string | null) => {
     pdfPathRef.current = nextPath;
     setPdfPath(nextPath);
@@ -108,6 +112,12 @@ export const usePdfDocumentLoader = ({
   const [isQnaLoading, setIsQnaLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [downloadPercent, setDownloadPercent] = useState<number>(0);
+  const [deviceRamMb, setDeviceRamMb] = useState<number | null>(null);
+  const loadStartAtRef = useRef<number>(Date.now());
+  const ttfpLoggedRef = useRef<boolean>(false);
+
+  const canUseNativeHttpStreaming =
+    Platform.OS === "android" && Number(Platform.Version) >= 26;
 
   const retryCountRef = useRef<Map<string, number>>(new Map());
   const sessionAbortRef = useRef<AbortController | null>(null);
@@ -275,16 +285,22 @@ export const usePdfDocumentLoader = ({
               setPdfPathSynced(localCheck.uri);
             }
           } else if (isConnected) {
-            void downloadAndMountPdf(
-              targetId,
-              targetUrlToFetch,
-              cancelToken,
-              signal
-            ).then((uri) => {
-              if (!uri && !cancelToken.current && !signal?.aborted && !pdfPathRef.current) {
-                setLoadError("Could not download PDF. Please check your connection and retry.");
-              }
-            });
+            if (canUseNativeHttpStreaming) {
+              // Stage 2: Instant mount with native Android API 26+ HTTP 206 byte-range proxy
+              mountedLocalUri = targetUrlToFetch;
+              setPdfPathSynced(targetUrlToFetch);
+            } else {
+              void downloadAndMountPdf(
+                targetId,
+                targetUrlToFetch,
+                cancelToken,
+                signal
+              ).then((uri) => {
+                if (!uri && !cancelToken.current && !signal?.aborted && !pdfPathRef.current) {
+                  setLoadError("Could not download PDF. Please check your connection and retry.");
+                }
+              });
+            }
           } else {
             setLoadError("You are offline and this chapter is not downloaded.");
           }
@@ -397,24 +413,29 @@ export const usePdfDocumentLoader = ({
               setIsQnaLoading(false);
             }
 
-            // Use pdfPathRef.current (never stale closure!) to decide if download is needed
+            // Use pdfPathRef.current (never stale closure!) to decide if download/stream is needed
             if (
               freshMediaUrl &&
               (!pdfPathRef.current || urlChangedInDb)
             ) {
-              const dlUri = await downloadAndMountPdf(
-                targetId,
-                freshMediaUrl,
-                cancelToken,
-                signal
-              );
-              if (
-                !dlUri &&
-                !cancelToken.current &&
-                !signal?.aborted &&
-                !pdfPathRef.current
-              ) {
-                setLoadError("Unable to load this PDF. Tap Retry to try again.");
+              if (canUseNativeHttpStreaming) {
+                setLoadError(null);
+                setPdfPathSynced(freshMediaUrl);
+              } else {
+                const dlUri = await downloadAndMountPdf(
+                  targetId,
+                  freshMediaUrl,
+                  cancelToken,
+                  signal
+                );
+                if (
+                  !dlUri &&
+                  !cancelToken.current &&
+                  !signal?.aborted &&
+                  !pdfPathRef.current
+                ) {
+                  setLoadError("Unable to load this PDF. Tap Retry to try again.");
+                }
               }
             }
 
@@ -512,7 +533,10 @@ export const usePdfDocumentLoader = ({
     sessionCancelledRef.current = cancelToken;
     sessionAbortRef.current = controller;
 
-    setPdfPathSynced(null);
+    const ramHit = PdfCacheManager.getRamUriByChapterSync(activeChapterId);
+    loadStartAtRef.current = Date.now();
+    ttfpLoggedRef.current = false;
+    setPdfPathSynced(ramHit);
     setDownloadPercent(0);
     setLoadError(null);
     setSeriesData(null);
@@ -547,10 +571,30 @@ export const usePdfDocumentLoader = ({
       }
 
       const retries = retryCountRef.current.get(activeChapterId) || 0;
+      const currentUri = pdfPathRef.current;
+      const wasRemoteStream = Boolean(
+        currentUri && (currentUri.startsWith("http://") || currentUri.startsWith("https://"))
+      );
+
       if (retries < 2) {
         retryCountRef.current.set(activeChapterId, retries + 1);
-        const currentUri = pdfPathRef.current;
         setPdfPathSynced(null);
+
+        if (wasRemoteStream && currentUri && isConnected) {
+          // Streaming failed -> fall back cleanly to full verified cache download
+          void downloadAndMountPdf(
+            activeChapterId,
+            currentUri,
+            sessionCancelledRef.current,
+            sessionAbortRef.current?.signal
+          ).then((uri) => {
+            if (!uri && !sessionCancelledRef.current.current) {
+              setLoadError("Unable to load this PDF. Tap Retry to try again.");
+            }
+          });
+          return;
+        }
+
         void PdfCacheManager.invalidateChapterCache(
           activeChapterId,
           currentUri
@@ -569,6 +613,33 @@ export const usePdfDocumentLoader = ({
     [activeChapterId, setPdfPathSynced, startSessionLoad]
   );
 
+  const reportFirstPageRendered = useCallback(
+    (pageCount: number) => {
+      if (ttfpLoggedRef.current || !activeChapterId) return;
+      ttfpLoggedRef.current = true;
+      const ttfpMs = Math.max(0, Date.now() - loadStartAtRef.current);
+      const isStreaming = Boolean(
+        pdfPathRef.current &&
+          (pdfPathRef.current.startsWith("http://") ||
+            pdfPathRef.current.startsWith("https://"))
+      );
+      void trackEvent("pdf_first_page_load", {
+        chapterId: activeChapterId,
+        ttfpMs,
+        pageCount,
+        streaming: isStreaming,
+        ramMb: deviceRamMb || 0,
+      });
+    },
+    [activeChapterId, deviceRamMb]
+  );
+
+  const handleLowMemoryWarning = useCallback(() => {
+    logAnalyticsBreadcrumb(
+      `[PDF] Low memory warning chapter=${activeChapterId} ramMb=${deviceRamMb || "unknown"}`
+    );
+  }, [activeChapterId, deviceRamMb]);
+
   return {
     book,
     setBook,
@@ -580,6 +651,10 @@ export const usePdfDocumentLoader = ({
     isQnaLoading,
     loadError,
     downloadPercent,
+    deviceRamMb,
+    setDeviceRamMb,
+    reportFirstPageRendered,
+    handleLowMemoryWarning,
     startSessionLoad,
     retryLoad,
     handlePdfError,

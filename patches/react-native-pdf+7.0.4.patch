@@ -1,8 +1,289 @@
 diff --git a/node_modules/react-native-pdf/android/src/main/java/org/wonday/pdf/PdfView.java b/node_modules/react-native-pdf/android/src/main/java/org/wonday/pdf/PdfView.java
-index e9a1d16..afe3334 100644
+index e9a1d16..328c6d5 100644
 --- a/node_modules/react-native-pdf/android/src/main/java/org/wonday/pdf/PdfView.java
 +++ b/node_modules/react-native-pdf/android/src/main/java/org/wonday/pdf/PdfView.java
-@@ -338,6 +338,7 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
+@@ -10,12 +10,26 @@ package org.wonday.pdf;
+ 
+ import java.io.File;
+ import java.io.IOException;
+-
++import java.io.RandomAccessFile;
++import java.net.HttpURLConnection;
++import java.net.URL;
++import java.security.MessageDigest;
++import java.util.Arrays;
++import java.util.Comparator;
++import java.util.Locale;
++
++import android.app.ActivityManager;
+ import android.content.ContentResolver;
+ import android.content.Context;
++import android.os.Build;
+ import android.os.Handler;
++import android.os.HandlerThread;
+ import android.os.Looper;
+ import android.os.ParcelFileDescriptor;
++import android.os.ProxyFileDescriptorCallback;
++import android.os.storage.StorageManager;
++import android.system.ErrnoException;
++import android.system.OsConstants;
+ import android.util.SizeF;
+ import android.view.View;
+ import android.view.ViewGroup;
+@@ -26,6 +40,10 @@ import android.view.MotionEvent;
+ import android.graphics.Canvas;
+ import android.graphics.pdf.PdfRenderer;
+ 
++import androidx.annotation.RequiresApi;
++
++import io.legere.pdfiumandroid.PdfDocument;
++import io.legere.pdfiumandroid.PdfiumCore;
+ import io.legere.pdfiumandroid.util.Config;
+ import io.legere.pdfiumandroid.util.ConfigKt;
+ import io.legere.pdfiumandroid.util.AlreadyClosedBehavior;
+@@ -40,6 +58,7 @@ import com.github.barteksc.pdfviewer.listener.OnErrorListener;
+ import com.github.barteksc.pdfviewer.listener.OnTapListener;
+ import com.github.barteksc.pdfviewer.listener.OnDrawListener;
+ import com.github.barteksc.pdfviewer.listener.OnPageScrollListener;
++import com.github.barteksc.pdfviewer.source.DocumentSource;
+ import com.github.barteksc.pdfviewer.util.FitPolicy;
+ import com.github.barteksc.pdfviewer.util.Constants;
+ import com.github.barteksc.pdfviewer.link.LinkHandler;
+@@ -94,9 +113,44 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
+     private int oldW = 0;
+     private int oldH = 0;
+ 
++    private int deviceTotalRamMb = 0;
++    private boolean isLowRamDevice = false;
++    private float[] cumulativePageX = null;
++    private float[] cumulativePageY = null;
++    private int lastEmittedMatrixPage = -1;
++    private float lastEmittedX = -9999f;
++    private float lastEmittedY = -9999f;
++    private float lastEmittedW = -1f;
++    private float lastEmittedH = -1f;
++    private RangeHttpDocumentSource activeStreamSource = null;
++    private String lastStreamPath = null;
++
+     public PdfView(Context context, AttributeSet set){
+         super(context, set);
+         ConfigKt.setPdfiumConfig(new Config(new DefaultLogger(), AlreadyClosedBehavior.IGNORE));
++        try {
++            ActivityManager am = (ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE);
++            ActivityManager.MemoryInfo memInfo = new ActivityManager.MemoryInfo();
++            if (am != null) {
++                am.getMemoryInfo(memInfo);
++                this.deviceTotalRamMb = (int) (memInfo.totalMem / (1024L * 1024L));
++                this.isLowRamDevice = memInfo.lowMemory || (memInfo.totalMem > 0 && memInfo.totalMem < 3600L * 1024L * 1024L);
++            }
++        } catch (Throwable ignored) {}
++    }
++
++    private void emitJsMessage(String msg) {
++        try {
++            WritableMap event = Arguments.createMap();
++            event.putString("message", msg);
++            ThemedReactContext context = (ThemedReactContext) getContext();
++            EventDispatcher dispatcher = UIManagerHelper.getEventDispatcherForReactTag(context, getId());
++            int surfaceId = UIManagerHelper.getSurfaceId(this);
++            TopChangeEvent tce = new TopChangeEvent(surfaceId, getId(), event);
++            if (dispatcher != null) {
++                dispatcher.dispatchEvent(tce);
++            }
++        } catch (Throwable ignored) {}
+     }
+ 
+     @Override
+@@ -154,6 +208,25 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
+         float width = pageSize.getWidth();
+         float height = pageSize.getHeight();
+ 
++        // Cache cumulative page origins at zoom=1.0 for O(1) viewMatrix reporting
++        if (numberOfPages > 0) {
++            cumulativePageX = new float[numberOfPages];
++            cumulativePageY = new float[numberOfPages];
++            float accX = 0f;
++            float accY = 0f;
++            for (int i = 0; i < numberOfPages; i++) {
++                cumulativePageX[i] = accX;
++                cumulativePageY[i] = accY;
++                SizeF ps = getPageSize(i);
++                accX += ps.getWidth();
++                accY += ps.getHeight();
++            }
++        }
++
++        if (this.deviceTotalRamMb > 0) {
++            emitJsMessage("deviceRam|" + this.deviceTotalRamMb);
++        }
++
+         this.zoomTo(this.scale);
+         WritableMap event = Arguments.createMap();
+ 
+@@ -170,24 +243,16 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
+         if (dispatcher != null) {
+             dispatcher.dispatchEvent(tce);
+         }
+-        //        ReactContext reactContext = (ReactContext)this.getContext();
+-//        reactContext.getJSModule(RCTEventEmitter.class).receiveEvent(
+-//            this.getId(),
+-//            "topChange",
+-//            event
+-//         );
+-
+-        //Log.e("ReactNative", gson.toJson(this.getTableOfContents()));
+-
+     }
+ 
+     @Override
+     public void onError(Throwable t){
+         WritableMap event = Arguments.createMap();
+-        if (t.getMessage().contains("Password required or incorrect password")) {
++        String msg = (t != null && t.getMessage() != null) ? t.getMessage() : "Unknown PDF error";
++        if (msg.contains("Password required or incorrect password")) {
+             event.putString("message", "error|Password required or incorrect password.");
+         } else {
+-            event.putString("message", "error|"+t.getMessage());
++            event.putString("message", "error|" + msg);
+         }
+ 
+         ThemedReactContext context = (ThemedReactContext) getContext();
+@@ -270,18 +335,55 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
+             if (dispatcher != null) {
+                 dispatcher.dispatchEvent(tce);
+             }
+-//            ReactContext reactContext = (ReactContext)this.getContext();
+-//            reactContext.getJSModule(RCTEventEmitter.class).receiveEvent(
+-//                this.getId(),
+-//                "topChange",
+-//                event
+-//             );
++        }
++
++        if (displayedPage == getCurrentPage() && cumulativePageX != null && displayedPage >= 0 && displayedPage < cumulativePageX.length) {
++            float density = getResources().getDisplayMetrics().density;
++            if (density <= 0f) density = 1f;
++            float zoom = getZoom();
++            float xPx = this.horizontal
++                ? (getCurrentXOffset() + cumulativePageX[displayedPage] * zoom)
++                : ((pageWidth < getWidth()) ? (getWidth() - pageWidth) / 2f : getCurrentXOffset());
++            float yPx = this.horizontal
++                ? ((pageHeight < getHeight()) ? (getHeight() - pageHeight) / 2f : getCurrentYOffset())
++                : (getCurrentYOffset() + cumulativePageY[displayedPage] * zoom);
++            float xDp = xPx / density;
++            float yDp = yPx / density;
++            float wDp = pageWidth / density;
++            float hDp = pageHeight / density;
++
++            if (lastEmittedMatrixPage != displayedPage
++                || Math.abs(xDp - lastEmittedX) >= 0.5f
++                || Math.abs(yDp - lastEmittedY) >= 0.5f
++                || Math.abs(wDp - lastEmittedW) >= 0.5f
++                || Math.abs(hDp - lastEmittedH) >= 0.5f) {
++                lastEmittedMatrixPage = displayedPage;
++                lastEmittedX = xDp;
++                lastEmittedY = yDp;
++                lastEmittedW = wDp;
++                lastEmittedH = hDp;
++                emitJsMessage(String.format(
++                    Locale.US,
++                    "viewMatrix|%d|%.3f|%.2f|%.2f|%.2f|%.2f",
++                    displayedPage + 1, zoom, xDp, yDp, wDp, hDp
++                ));
++            }
+         }
+ 
+         lastPageWidth = pageWidth;
+         lastPageHeight = pageHeight;
+     }
+ 
++    private void closeActiveStreamSource() {
++        this.lastStreamPath = null;
++        if (this.activeStreamSource != null) {
++            try {
++                this.activeStreamSource.close();
++            } catch (Throwable ignored) {}
++            this.activeStreamSource = null;
++        }
++    }
++
+     @Override
+     protected void onAttachedToWindow() {
+         super.onAttachedToWindow();
+@@ -289,6 +391,12 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
+             this.drawPdf();
+     }
+ 
++    @Override
++    protected void onDetachedFromWindow() {
++        super.onDetachedFromWindow();
++        closeActiveStreamSource();
++    }
++
+     private int getPdfPageCount(File pdfFile) throws IOException {
+         ParcelFileDescriptor fileDescriptor =
+                 ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY);
+@@ -303,17 +411,47 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
+         showLog(format("drawPdf path:%s %s", this.path, this.page));
+ 
+         if (this.path != null){
++            if ((this.path.startsWith("http://") || this.path.startsWith("https://"))
++                && this.path.equals(this.lastStreamPath)
++                && this.activeStreamSource != null
++                && !this.isRecycled()) {
++                return;
++            }
++
++            // Tune memory & tile cache bounds based on actual device RAM
++            if (this.isLowRamDevice) {
++                Constants.Cache.CACHE_SIZE = 24;
++                Constants.Cache.THUMBNAILS_CACHE_SIZE = 4;
++                Constants.PRELOAD_OFFSET = 10;
++                Constants.THUMBNAIL_RATIO = 0.22f;
++                this.useBestQuality(false);
++            } else {
++                Constants.Cache.CACHE_SIZE = 48;
++                Constants.Cache.THUMBNAILS_CACHE_SIZE = 8;
++                Constants.PRELOAD_OFFSET = 20;
++                Constants.THUMBNAIL_RATIO = 0.3f;
++                this.useBestQuality(true);
++            }
++
++            float effectiveMaxScale = this.isLowRamDevice ? Math.min(this.maxScale, 2.2f) : this.maxScale;
+ 
+             // set scale
+             this.setMinZoom(this.minScale);
+-            this.setMaxZoom(this.maxScale);
+-            this.setMidZoom((this.maxScale+this.minScale)/2);
++            this.setMaxZoom(effectiveMaxScale);
++            this.setMidZoom((effectiveMaxScale + this.minScale) / 2f);
+             Constants.Pinch.MINIMUM_ZOOM = this.minScale;
+-            Constants.Pinch.MAXIMUM_ZOOM = this.maxScale;
++            Constants.Pinch.MAXIMUM_ZOOM = effectiveMaxScale;
+ 
++            closeActiveStreamSource();
+             Configurator configurator;
+ 
+-            if (this.path.startsWith("content://")) {
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
++                && (this.path.startsWith("http://") || this.path.startsWith("https://"))) {
++                this.lastStreamPath = this.path;
++                this.activeStreamSource = new RangeHttpDocumentSource(getContext(), this.path);
++                configurator = this.fromSource(this.activeStreamSource);
++            } else if (this.path.startsWith("content://")) {
++                this.lastStreamPath = null;
+                 ContentResolver contentResolver = getContext().getContentResolver();
+                 InputStream inputStream = null;
+                 Uri uri = Uri.parse(this.path);
+@@ -324,6 +462,7 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
+                 }
+                 configurator = this.fromStream(inputStream);
+             } else {
++                this.lastStreamPath = null;
+                 configurator = this.fromUri(getURI(this.path));
+             }
+ 
+@@ -338,6 +477,7 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
                  .password(this.password)
                  .enableAntialiasing(this.enableAntialiasing)
                  .pageFitPolicy(this.fitPolicy)
@@ -10,3 +291,578 @@ index e9a1d16..afe3334 100644
                  .pageSnap(this.pageSnap)
                  .autoSpacing(this.autoSpacing)
                  .pageFling(this.pageFling)
+@@ -545,4 +685,361 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
+             }
+         }
+     }
++
++    @RequiresApi(api = Build.VERSION_CODES.O)
++    private static class RangeHttpDocumentSource implements DocumentSource {
++        private static final int CHUNK_SIZE = 128 * 1024; // 128 KB random-access blocks
++        private static final long MAX_STREAM_CACHE_BYTES = 150L * 1024L * 1024L;
++
++        private final Context appContext;
++        private final String originalUrl;
++        private volatile String resolvedUrl;
++        private volatile long totalSize = -1L;
++        private volatile boolean closed = false;
++        private boolean[] chunkReady;
++        private RandomAccessFile sparseFile;
++        private File metaFile;
++        private ParcelFileDescriptor proxyPfd;
++        private HandlerThread handlerThread;
++        private Thread prefetchThread;
++        private final Object ioLock = new Object();
++
++        RangeHttpDocumentSource(Context context, String url) {
++            this.appContext = context.getApplicationContext();
++            this.originalUrl = url;
++            this.resolvedUrl = url;
++        }
++
++        private static String sha256Short(String input) {
++            try {
++                MessageDigest md = MessageDigest.getInstance("SHA-256");
++                byte[] digest = md.digest(input.getBytes("UTF-8"));
++                StringBuilder sb = new StringBuilder();
++                for (int i = 0; i < 12 && i < digest.length; i++) {
++                    sb.append(String.format(Locale.US, "%02x", digest[i] & 0xff));
++                }
++                return sb.toString();
++            } catch (Exception e) {
++                return Integer.toHexString(input.hashCode());
++            }
++        }
++
++        private static void pruneStreamCacheDir(File dir) {
++            try {
++                File[] files = dir.listFiles();
++                if (files == null || files.length == 0) return;
++                long total = 0L;
++                for (File f : files) total += f.length();
++                if (total <= MAX_STREAM_CACHE_BYTES) return;
++                Arrays.sort(files, new Comparator<File>() {
++                    @Override
++                    public int compare(File a, File b) {
++                        return Long.compare(a.lastModified(), b.lastModified());
++                    }
++                });
++                for (File f : files) {
++                    if (total <= (long) (MAX_STREAM_CACHE_BYTES * 0.75)) break;
++                    long len = f.length();
++                    if (f.delete()) total -= len;
++                }
++            } catch (Throwable ignored) {}
++        }
++
++        private HttpURLConnection openFollowingRedirects(String targetUrl, String rangeHeader) throws IOException {
++            String current = targetUrl;
++            for (int redirects = 0; redirects < 6; redirects++) {
++                HttpURLConnection conn = (HttpURLConnection) new URL(current).openConnection();
++                conn.setInstanceFollowRedirects(false);
++                conn.setConnectTimeout(12000);
++                conn.setReadTimeout(15000);
++                conn.setRequestMethod("GET");
++                if (rangeHeader != null) {
++                    conn.setRequestProperty("Range", rangeHeader);
++                }
++                int code = conn.getResponseCode();
++                if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
++                    String loc = conn.getHeaderField("Location");
++                    conn.disconnect();
++                    if (loc == null || loc.isEmpty()) {
++                        throw new IOException("Redirect without Location header");
++                    }
++                    URL base = new URL(current);
++                    current = new URL(base, loc).toString();
++                    this.resolvedUrl = current;
++                    continue;
++                }
++                return conn;
++            }
++            throw new IOException("Too many redirects for PDF stream");
++        }
++
++        private byte[] initialFirstChunkBuf = null;
++        private int initialFirstChunkLen = 0;
++
++        private void probeRemoteLength() throws IOException {
++            // Fetch Chunk 0 (0..CHUNK_SIZE-1) in the initial probe to avoid an extra RTT
++            HttpURLConnection conn = openFollowingRedirects(this.originalUrl, "bytes=0-" + (CHUNK_SIZE - 1));
++            try {
++                int code = conn.getResponseCode();
++                if (code == 206) {
++                    String cr = conn.getHeaderField("Content-Range");
++                    if (cr != null && cr.contains("/")) {
++                        String totalStr = cr.substring(cr.lastIndexOf('/') + 1).trim();
++                        if (!"*".equals(totalStr)) {
++                            this.totalSize = Long.parseLong(totalStr);
++                        }
++                    }
++                } else if (code == 200) {
++                    long len = conn.getContentLengthLong();
++                    if (len > 0) this.totalSize = len;
++                } else {
++                    throw new IOException("HTTP " + code + " probing PDF size");
++                }
++                if (this.totalSize <= 0) {
++                    throw new IOException("Could not determine remote PDF Content-Length");
++                }
++                int expectedFirst = (int) Math.min((long) CHUNK_SIZE, this.totalSize);
++                byte[] buf = new byte[expectedFirst];
++                InputStream is = conn.getInputStream();
++                int filled = 0;
++                while (filled < expectedFirst) {
++                    int r = is.read(buf, filled, expectedFirst - filled);
++                    if (r < 0) break;
++                    filled += r;
++                }
++                if (filled > 0) {
++                    this.initialFirstChunkBuf = buf;
++                    this.initialFirstChunkLen = filled;
++                }
++            } finally {
++                conn.disconnect();
++            }
++        }
++
++        private void ensureChunkLoaded(int chunkIdx) throws IOException {
++            if (closed || chunkIdx < 0 || chunkIdx >= chunkReady.length) return;
++            synchronized (ioLock) {
++                if (closed || chunkReady[chunkIdx]) return;
++            }
++
++            long start = (long) chunkIdx * CHUNK_SIZE;
++            long end = Math.min(totalSize - 1L, start + CHUNK_SIZE - 1L);
++            int expected = (int) (end - start + 1L);
++            String rangeVal = "bytes=" + start + "-" + end;
++
++            byte[] buf = new byte[expected];
++            int filled = 0;
++            HttpURLConnection conn = openFollowingRedirects(this.resolvedUrl, rangeVal);
++            try {
++                int code = conn.getResponseCode();
++                if ((code == 403 || code == 410) && !this.resolvedUrl.equals(this.originalUrl)) {
++                    conn.disconnect();
++                    this.resolvedUrl = this.originalUrl;
++                    conn = openFollowingRedirects(this.originalUrl, rangeVal);
++                    code = conn.getResponseCode();
++                }
++                if (code != 206 && code != 200) {
++                    throw new IOException("HTTP " + code + " reading chunk " + chunkIdx);
++                }
++                InputStream is = conn.getInputStream();
++                if (code == 200 && start > 0) {
++                    long toSkip = start;
++                    while (toSkip > 0) {
++                        long skipped = is.skip(toSkip);
++                        if (skipped <= 0) break;
++                        toSkip -= skipped;
++                    }
++                }
++                while (filled < expected) {
++                    int r = is.read(buf, filled, expected - filled);
++                    if (r < 0) break;
++                    filled += r;
++                }
++            } finally {
++                conn.disconnect();
++            }
++
++            if (filled <= 0) {
++                throw new IOException("Empty read on chunk " + chunkIdx);
++            }
++
++            synchronized (ioLock) {
++                if (closed || sparseFile == null) return;
++                sparseFile.seek(start);
++                sparseFile.write(buf, 0, filled);
++                if (filled == expected) {
++                    chunkReady[chunkIdx] = true;
++                    saveChunkBit(chunkIdx);
++                }
++            }
++        }
++
++        private void saveChunkBit(int chunkIdx) {
++            if (metaFile == null) return;
++            try (RandomAccessFile mf = new RandomAccessFile(metaFile, "rw")) {
++                mf.seek(8L + chunkIdx);
++                mf.writeByte(1);
++            } catch (Throwable ignored) {}
++        }
++
++        @Override
++        public PdfDocument createDocument(Context context, PdfiumCore core, String password) throws IOException {
++            probeRemoteLength();
++
++            File cacheDir = new File(appContext.getCacheDir(), "pdf_stream");
++            if (!cacheDir.exists()) cacheDir.mkdirs();
++            pruneStreamCacheDir(cacheDir);
++
++            String key = sha256Short(originalUrl);
++            File dataFile = new File(cacheDir, key + ".bin");
++            this.metaFile = new File(cacheDir, key + ".meta");
++
++            int numChunks = (int) ((totalSize + CHUNK_SIZE - 1L) / CHUNK_SIZE);
++            this.chunkReady = new boolean[numChunks];
++
++            boolean resetMeta = true;
++            if (dataFile.exists() && metaFile.exists() && metaFile.length() == 8L + numChunks) {
++                try (RandomAccessFile mf = new RandomAccessFile(metaFile, "r")) {
++                    long savedSize = mf.readLong();
++                    if (savedSize == totalSize) {
++                        byte[] bits = new byte[numChunks];
++                        mf.readFully(bits);
++                        for (int i = 0; i < numChunks; i++) {
++                            chunkReady[i] = (bits[i] == 1);
++                        }
++                        resetMeta = false;
++                    }
++                } catch (Throwable ignored) {}
++            }
++
++            if (resetMeta) {
++                if (dataFile.exists()) dataFile.delete();
++                if (metaFile.exists()) metaFile.delete();
++                try (RandomAccessFile mf = new RandomAccessFile(metaFile, "rw")) {
++                    mf.writeLong(totalSize);
++                    mf.setLength(8L + numChunks);
++                }
++            }
++
++            this.sparseFile = new RandomAccessFile(dataFile, "rw");
++            this.sparseFile.setLength(totalSize);
++
++            // Persist initial Chunk 0 from probe if not already cached, then warm last chunk (%%EOF/xref)
++            if (numChunks > 0 && !chunkReady[0] && initialFirstChunkBuf != null && initialFirstChunkLen > 0) {
++                synchronized (ioLock) {
++                    sparseFile.seek(0L);
++                    sparseFile.write(initialFirstChunkBuf, 0, initialFirstChunkLen);
++                    int expected0 = (int) Math.min((long) CHUNK_SIZE, totalSize);
++                    if (initialFirstChunkLen == expected0) {
++                        chunkReady[0] = true;
++                        saveChunkBit(0);
++                    }
++                }
++            }
++            initialFirstChunkBuf = null;
++            if (numChunks > 0 && !chunkReady[0]) ensureChunkLoaded(0);
++            if (numChunks > 1) ensureChunkLoaded(numChunks - 1);
++
++            StorageManager sm = (StorageManager) appContext.getSystemService(Context.STORAGE_SERVICE);
++            if (sm == null) {
++                throw new IOException("StorageManager unavailable");
++            }
++
++            this.handlerThread = new HandlerThread("PdfRangeProxy");
++            this.handlerThread.start();
++            Handler handler = new Handler(this.handlerThread.getLooper());
++
++            this.proxyPfd = sm.openProxyFileDescriptor(
++                ParcelFileDescriptor.MODE_READ_ONLY,
++                new ProxyFileDescriptorCallback() {
++                    @Override
++                    public long onGetSize() throws ErrnoException {
++                        if (closed || totalSize <= 0) {
++                            throw new ErrnoException("onGetSize", OsConstants.EIO);
++                        }
++                        return totalSize;
++                    }
++
++                    @Override
++                    public int onRead(long offset, int size, byte[] data) throws ErrnoException {
++                        if (closed) throw new ErrnoException("onRead", OsConstants.EIO);
++                        if (offset < 0 || offset >= totalSize || size <= 0) return 0;
++                        int toRead = (int) Math.min((long) size, totalSize - offset);
++                        int startChunk = (int) (offset / CHUNK_SIZE);
++                        int endChunk = (int) ((offset + toRead - 1L) / CHUNK_SIZE);
++                        try {
++                            for (int c = startChunk; c <= endChunk; c++) {
++                                ensureChunkLoaded(c);
++                            }
++                            synchronized (ioLock) {
++                                if (closed || sparseFile == null) {
++                                    throw new ErrnoException("onRead", OsConstants.EIO);
++                                }
++                                sparseFile.seek(offset);
++                                int totalRead = 0;
++                                while (totalRead < toRead) {
++                                    int r = sparseFile.read(data, totalRead, toRead - totalRead);
++                                    if (r < 0) break;
++                                    totalRead += r;
++                                }
++                                return totalRead;
++                            }
++                        } catch (IOException e) {
++                            throw new ErrnoException("onRead", OsConstants.EIO);
++                        }
++                    }
++
++                    @Override
++                    public void onRelease() {
++                        close();
++                    }
++                },
++                handler
++            );
++
++            // Low-priority background prefetch for remaining chunks
++            this.prefetchThread = new Thread(new Runnable() {
++                @Override
++                public void run() {
++                    for (int i = 1; i < chunkReady.length - 1; i++) {
++                        if (closed || Thread.currentThread().isInterrupted()) break;
++                        if (!chunkReady[i]) {
++                            try {
++                                ensureChunkLoaded(i);
++                                Thread.sleep(15);
++                            } catch (InterruptedException ie) {
++                                break;
++                            } catch (Throwable ignored) {}
++                        }
++                    }
++                }
++            }, "PdfBgPrefetch");
++            this.prefetchThread.setPriority(Thread.MIN_PRIORITY);
++            this.prefetchThread.start();
++
++            return core.newDocument(this.proxyPfd, password);
++        }
++
++        void close() {
++            this.closed = true;
++            if (this.prefetchThread != null) {
++                this.prefetchThread.interrupt();
++                this.prefetchThread = null;
++            }
++            synchronized (ioLock) {
++                if (this.sparseFile != null) {
++                    try { this.sparseFile.close(); } catch (Throwable ignored) {}
++                    this.sparseFile = null;
++                }
++            }
++            if (this.proxyPfd != null) {
++                try { this.proxyPfd.close(); } catch (Throwable ignored) {}
++                this.proxyPfd = null;
++            }
++            if (this.handlerThread != null) {
++                this.handlerThread.quitSafely();
++                this.handlerThread = null;
++            }
++        }
++    }
+ }
+diff --git a/node_modules/react-native-pdf/index.d.ts b/node_modules/react-native-pdf/index.d.ts
+index cfcea72..b9e5495 100644
+--- a/node_modules/react-native-pdf/index.d.ts
++++ b/node_modules/react-native-pdf/index.d.ts
+@@ -25,6 +25,16 @@ export type Source = {
+     cacheFileName?: string;
+     expiration?: number;
+     method?: string;
++    stream?: boolean;
++};
++
++export type PdfViewMatrix = {
++    page: number;
++    zoom: number;
++    x: number;
++    y: number;
++    width: number;
++    height: number;
+ };
+ 
+ export interface PdfProps {
+@@ -63,6 +73,10 @@ export interface PdfProps {
+     onPageSingleTap?: (page: number, x: number, y: number) => void,
+     onScaleChanged?: (scale: number) => void,
+     onPressLink?: (url: string) => void,
++    onViewMatrixChange?: (matrix: PdfViewMatrix) => void,
++    onDeviceRam?: (ramMb: number) => void,
++    onScreenCaptureChange?: (isCaptured: boolean) => void,
++    onLowMemory?: () => void,
+ }
+ 
+ export interface PdfRef {
+diff --git a/node_modules/react-native-pdf/index.js b/node_modules/react-native-pdf/index.js
+index f807178..7d63242 100644
+--- a/node_modules/react-native-pdf/index.js
++++ b/node_modules/react-native-pdf/index.js
+@@ -63,6 +63,10 @@ export default class Pdf extends Component {
+         onPageSingleTap: PropTypes.func,
+         onScaleChanged: PropTypes.func,
+         onPressLink: PropTypes.func,
++        onViewMatrixChange: PropTypes.func,
++        onDeviceRam: PropTypes.func,
++        onScreenCaptureChange: PropTypes.func,
++        onLowMemory: PropTypes.func,
+         enableTextSelection: PropTypes.bool,
+         onTextSelectionChange: PropTypes.func,
+ 
+@@ -211,7 +215,17 @@ export default class Pdf extends Component {
+                 this._unlinkFile(cacheFile);
+ 
+                 if (isNetwork) {
+-                    this._downloadFile(source, cacheFile);
++                    if (
++                        Platform.OS === 'android' &&
++                        Number(Platform.Version) >= 26 &&
++                        source.stream === true
++                    ) {
++                        if (this._mounted) {
++                            this.setState({path: uri, isDownloaded: true, progress: 1});
++                        }
++                    } else {
++                        this._downloadFile(source, cacheFile);
++                    }
+                 } else if (isAsset) {
+                     ReactNativeBlobUtil.fs
+                         .cp(uri, cacheFile)
+@@ -390,6 +404,25 @@ export default class Pdf extends Component {
+                     nativeEvent: { type: 'selectionCleared' }
+                 });
+                 return;
++            } else if (message[0] === 'viewMatrix') {
++                this.props.onViewMatrixChange && this.props.onViewMatrixChange({
++                    page: Number(message[1]),
++                    zoom: Number(message[2]),
++                    x: Number(message[3]),
++                    y: Number(message[4]),
++                    width: Number(message[5]),
++                    height: Number(message[6]),
++                });
++                return;
++            } else if (message[0] === 'deviceRam') {
++                this.props.onDeviceRam && this.props.onDeviceRam(Number(message[1]));
++                return;
++            } else if (message[0] === 'screenCaptured') {
++                this.props.onScreenCaptureChange && this.props.onScreenCaptureChange(message[1] === '1');
++                return;
++            } else if (message[0] === 'lowMemory') {
++                this.props.onLowMemory && this.props.onLowMemory();
++                return;
+             }
+ 
+             if (message.length > 5) {
+diff --git a/node_modules/react-native-pdf/ios/RNPDFPdf/RNPDFPdfView.mm b/node_modules/react-native-pdf/ios/RNPDFPdf/RNPDFPdfView.mm
+index de46c98..028a871 100644
+--- a/node_modules/react-native-pdf/ios/RNPDFPdf/RNPDFPdfView.mm
++++ b/node_modules/react-native-pdf/ios/RNPDFPdf/RNPDFPdfView.mm
+@@ -288,6 +288,10 @@ using namespace facebook::react;
+     [center addObserver:self selector:@selector(onDocumentChanged:) name:PDFViewDocumentChangedNotification object:_pdfView];
+     [center addObserver:self selector:@selector(onPageChanged:) name:PDFViewPageChangedNotification object:_pdfView];
+     [center addObserver:self selector:@selector(onScaleChanged:) name:PDFViewScaleChangedNotification object:_pdfView];
++    [center addObserver:self selector:@selector(onMemoryWarning:) name:UIApplicationDidReceiveMemoryWarningNotification object:nil];
++    if (@available(iOS 11.0, *)) {
++        [center addObserver:self selector:@selector(onScreenCaptureChanged:) name:UIScreenCapturedDidChangeNotification object:nil];
++    }
+ 
+     [[_pdfView document] setDelegate: self];
+     [_pdfView setDelegate: self];
+@@ -431,12 +435,10 @@ using namespace facebook::react;
+         }
+ 
+         if (_pdfDocument && ([changedProps containsObject:@"path"] || [changedProps containsObject:@"enableAnnotationRendering"])) {
+-            if (!_enableAnnotationRendering) {
+-                for (unsigned long i=0; i<_pdfView.document.pageCount; i++) {
+-                    PDFPage *pdfPage = [_pdfView.document pageAtIndex:i];
+-                    for (unsigned long j=0; j<pdfPage.annotations.count; j++) {
+-                        pdfPage.annotations[j].shouldDisplay = _enableAnnotationRendering;
+-                    }
++            // Apply lazily on current page only; avoids synchronous O(N) main-thread freeze on 2,000-page PDFs
++            if (!_enableAnnotationRendering && _pdfView.currentPage) {
++                for (unsigned long j=0; j<_pdfView.currentPage.annotations.count; j++) {
++                    _pdfView.currentPage.annotations[j].shouldDisplay = NO;
+                 }
+             }
+         }
+@@ -608,6 +610,10 @@ using namespace facebook::react;
+     [[NSNotificationCenter defaultCenter] removeObserver:self name:@"PDFViewPageChangedNotification" object:nil];
+     [[NSNotificationCenter defaultCenter] removeObserver:self name:@"PDFViewScaleChangedNotification" object:nil];
+     [[NSNotificationCenter defaultCenter] removeObserver:self name:PDFViewSelectionChangedNotification object:nil];
++    [[NSNotificationCenter defaultCenter] removeObserver:self name:UIApplicationDidReceiveMemoryWarningNotification object:nil];
++    if (@available(iOS 11.0, *)) {
++        [[NSNotificationCenter defaultCenter] removeObserver:self name:UIScreenCapturedDidChangeNotification object:nil];
++    }
+     
+     _doubleTapRecognizer = nil;
+     _singleTapRecognizer = nil;
+@@ -617,6 +623,32 @@ using namespace facebook::react;
+ }
+ 
+ #pragma mark notification process
++- (void)emitCurrentViewMatrix
++{
++    if (!_pdfDocument || !_pdfView) return;
++    PDFPage *cur = _pdfView.currentPage;
++    if (!cur) return;
++    unsigned long pageIdx = [_pdfDocument indexForPage:cur];
++    CGRect box = [cur boundsForBox:_pdfView.displayBox];
++    CGRect pageFrame = [_pdfView convertRect:box fromPage:cur];
++    float zoom = (_fixScaleFactor > 0) ? (float)(_pdfView.scaleFactor / _fixScaleFactor) : 1.0f;
++    [self notifyOnChangeWithMessage:[NSString stringWithFormat:@"viewMatrix|%lu|%.3f|%.2f|%.2f|%.2f|%.2f",
++        pageIdx + 1, zoom, pageFrame.origin.x, pageFrame.origin.y, pageFrame.size.width, pageFrame.size.height]];
++}
++
++- (void)onMemoryWarning:(NSNotification *)noti
++{
++    [self notifyOnChangeWithMessage:@"lowMemory"];
++}
++
++- (void)onScreenCaptureChanged:(NSNotification *)noti
++{
++    if (@available(iOS 11.0, *)) {
++        BOOL captured = [UIScreen mainScreen].isCaptured;
++        [self notifyOnChangeWithMessage:captured ? @"screenCaptured|1" : @"screenCaptured|0"];
++    }
++}
++
+ - (void)onDocumentChanged:(NSNotification *)noti
+ {
+ 
+@@ -626,9 +658,19 @@ using namespace facebook::react;
+         PDFPage *page = [_pdfDocument pageAtIndex:_pdfDocument.pageCount-1];
+         CGSize pageSize = [_pdfView rowSizeForPage:page];
+         NSString *jsonString = [self getTableContents];
++        unsigned long long ramMb = [NSProcessInfo processInfo].physicalMemory / (1024ULL * 1024ULL);
+ 
++        [self notifyOnChangeWithMessage:[NSString stringWithFormat:@"deviceRam|%llu", ramMb]];
++        if (@available(iOS 11.0, *)) {
++            if ([UIScreen mainScreen].isCaptured) {
++                [self notifyOnChangeWithMessage:@"screenCaptured|1"];
++            }
++        }
+         [self notifyOnChangeWithMessage:
+          [[NSString alloc] initWithString:[NSString stringWithFormat:@"loadComplete|%lu|%f|%f|%@", numberOfPages, pageSize.width, pageSize.height,jsonString]]];
++        dispatch_async(dispatch_get_main_queue(), ^{
++            [self emitCurrentViewMatrix];
++        });
+     }
+ 
+ }
+@@ -724,10 +766,16 @@ using namespace facebook::react;
+ 
+     if (_pdfDocument) {
+         PDFPage *currentPage = _pdfView.currentPage;
++        if (!_enableAnnotationRendering && currentPage) {
++            for (unsigned long j=0; j<currentPage.annotations.count; j++) {
++                currentPage.annotations[j].shouldDisplay = NO;
++            }
++        }
+         unsigned long page = [_pdfDocument indexForPage:currentPage];
+         unsigned long numberOfPages = _pdfDocument.pageCount;
+ 
+         [self notifyOnChangeWithMessage:[[NSString alloc] initWithString:[NSString stringWithFormat:@"pageChanged|%lu|%lu", page+1, numberOfPages]]];
++        [self emitCurrentViewMatrix];
+     }
+ 
+ }
+@@ -740,6 +788,7 @@ using namespace facebook::react;
+             _scale = _pdfView.scaleFactor/_fixScaleFactor;
+             [self notifyOnChangeWithMessage:[[NSString alloc] initWithString:[NSString stringWithFormat:@"scaleChanged|%f", _scale]]];
+         }
++        [self emitCurrentViewMatrix];
+     }
+ }
+ 

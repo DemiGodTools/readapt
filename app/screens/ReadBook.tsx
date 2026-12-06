@@ -1,6 +1,6 @@
 /**
  * @file ReadBook.tsx
- * @description Modular PDF Reader Screen Orchestrator
+ * @description Flagship Modular PDF Reader Screen Orchestrator (Stage 2)
  */
 
 import React, { useEffect, useMemo, useRef, useState, useCallback } from "react";
@@ -18,6 +18,7 @@ import {
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Source } from "react-native-pdf";
+import * as Haptics from "expo-haptics";
 import {
   useSharedValue,
   useAnimatedStyle,
@@ -58,6 +59,7 @@ import { usePdfDocumentLoader, getCachedBookMeta } from "../../hooks/reader/useP
 import { useReaderAnnotations } from "../../hooks/reader/useReaderAnnotations";
 import { useReaderEntitlements } from "../../hooks/reader/useReaderEntitlements";
 import { useReaderProgress } from "../../hooks/reader/useReaderProgress";
+import { useReaderBookmarks } from "../../hooks/reader/useReaderBookmarks";
 
 import { PdfViewerStage } from "../../components/reader/PdfViewerStage";
 import { AnnotationToolbars } from "../../components/reader/AnnotationToolbars";
@@ -67,11 +69,13 @@ import { ReaderControlOverlays } from "../../components/reader/ReaderControlOver
 import { ReaderMetaSection } from "../../components/reader/ReaderMetaSection";
 
 import {
+  CanvasTheme,
   CARD_HEIGHT,
   CARD_SCALE,
   CONTAINER_PADDING_TOP,
   INITIAL_CONTENT_OFFSET,
   MORPH_DISTANCE,
+  PageViewMatrix,
   PDF_FRAME_MARGIN_TOP,
   PLAYER_CONTAINER_PADDING,
   SCREEN_HEIGHT,
@@ -95,6 +99,8 @@ type Props = {
   };
   navigation: any;
 };
+
+const THEME_CYCLE: CanvasTheme[] = ["light", "dim", "dark"];
 
 const BookReaderScreen = ({ route, navigation }: Props) => {
   const insets = useSafeAreaInsets();
@@ -135,7 +141,9 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
   const [showComments, setShowComments] = useState(false);
   const [showDetailsPanel, setShowDetailsPanel] = useState(false);
   const [isTocOpen, setIsTocOpen] = useState(false);
-  const [canvasTheme, setCanvasTheme] = useState<"dark" | "light">("dark");
+  const [canvasTheme, setCanvasTheme] = useState<CanvasTheme>("light");
+  const [pageMatrix, setPageMatrix] = useState<PageViewMatrix | null>(null);
+  const [isScreenCaptured, setIsScreenCaptured] = useState(false);
 
   // Download UI state
   const [isDownloading, setIsDownloading] = useState(false);
@@ -218,11 +226,13 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
     }
   }, [currentBookDownloadStatus]);
 
-  // Restore theme preference
+  // Restore 3-mode theme preference ("light" | "dim" | "dark")
   useEffect(() => {
     AsyncStorage.getItem("pdf_canvas_theme")
       .then((saved) => {
-        if (saved === "dark" || saved === "light") setCanvasTheme(saved);
+        if (saved === "light" || saved === "dim" || saved === "dark") {
+          setCanvasTheme(saved);
+        }
       })
       .catch(() => {});
   }, []);
@@ -248,7 +258,7 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
     setTotalPages: () => {},
   });
 
-  // 1. Document Loader Hook (bounded LRU cache, %%EOF validation, cancellation safety)
+  // 1. Document Loader Hook (HTTP 206 streaming on Android API 26+, bounded LRU cache, TTFP telemetry)
   const {
     book,
     setBook,
@@ -260,6 +270,10 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
     isQnaLoading,
     loadError,
     downloadPercent,
+    deviceRamMb,
+    setDeviceRamMb,
+    reportFirstPageRendered,
+    handleLowMemoryWarning,
     startSessionLoad,
     retryLoad,
     handlePdfError,
@@ -325,7 +339,7 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
     dismissResumeBanner,
     executeSaveProgress,
     onPageChangedHandler,
-    onPdfLoadComplete,
+    onPdfLoadComplete: baseOnPdfLoadComplete,
     goToPage,
     resetProgressForChapter,
   } = useReaderProgress({
@@ -340,15 +354,34 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
     navigation,
   });
 
+  const onPdfLoadComplete = useCallback(
+    (numPages: number) => {
+      baseOnPdfLoadComplete(numPages);
+      reportFirstPageRendered(numPages);
+    },
+    [baseOnPdfLoadComplete, reportFirstPageRendered]
+  );
+
   progressSyncBridgeRef.current = {
     save: () => executeSaveProgress(currentPageRef.current, totalPagesRef.current, true),
     setTotalPages,
   };
 
-  // 5. Annotations Hook (per-page storage, auto-save, Undo + Redo)
+  // 5. Bookmarks Hook
+  const {
+    bookmarks,
+    isCurrentPageBookmarked,
+    toggleBookmark,
+    removeBookmark,
+  } = useReaderBookmarks(resolvedUserId, activeChapterId, currentPage);
+
+  // 6. Page-Anchored Annotations Hook (per-page storage, auto-save, Undo + Redo, Draw/Pan toggle)
   const {
     isAnnotating,
     setIsAnnotating,
+    enterAnnotationMode,
+    annotInteractionMode,
+    setAnnotInteractionMode,
     selectedTool,
     setSelectedTool,
     selectedColor,
@@ -358,6 +391,7 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
     showSizeSlider,
     setShowSizeSlider,
     currentPageStrokes,
+    activeRect,
     canUndo,
     canRedo,
     isSavedRecently,
@@ -376,6 +410,7 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
     isLocked,
     userId: resolvedUserId,
     fullHeight,
+    pageMatrix,
     onRequestConfirmClear: (confirmAction) => {
       setCustomModal({
         visible: true,
@@ -407,6 +442,7 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
 
     resetProgressForChapter(incomingPage, activeChapterId);
     resetForNewChapter();
+    setPageMatrix(null);
 
     setShowQnaPanel(false);
     setSolvedIds(new Set());
@@ -562,14 +598,26 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
     };
   }, [user?.likes, activeChapterId, book?.likes]);
 
-  // PDF Source (local verified file URI)
+  // PDF Source: supports both local verified file:// and native Android HTTP 206 streaming URLs
   const pdfSource: Source | null = useMemo(() => {
     if (!pdfPath || book?.type === "audio" || isAccessBlocked) return null;
+    const isRemote =
+      pdfPath.startsWith("http://") || pdfPath.startsWith("https://");
+    if (isRemote) {
+      return {
+        uri: pdfPath,
+        stream: true,
+        cache: false,
+        headers: accessToken
+          ? { Authorization: `Bearer ${accessToken}` }
+          : undefined,
+      };
+    }
     return {
       uri: pdfPath,
       cache: false,
     };
-  }, [pdfPath, book?.type, isAccessBlocked]);
+  }, [pdfPath, book?.type, isAccessBlocked, accessToken]);
 
   // PDF Viewer callbacks
   const onPdfPageSingleTap = useCallback(() => {
@@ -590,7 +638,7 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
     [isAnnotating, onUserActivity]
   );
 
-  // Pure Native-Driver Scroll Morph (no JS borderDriver per-frame bridge traffic)
+  // Pure Native-Driver Scroll Morph
   const handleScroll = useMemo(
     () =>
       Animated.event([{ nativeEvent: { contentOffset: { y: scrollY } } }], {
@@ -602,6 +650,14 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
             scrollDirectionRef.current = y > prevY ? "down" : "up";
           }
           currentScrollYRef.current = y;
+
+          if (isSnappingRef.current) {
+            if (y <= 2 || y >= MORPH_DISTANCE - 2) {
+              isSnappingRef.current = false;
+            }
+            return;
+          }
+
           if (y >= MORPH_DISTANCE - 10 && !isLockedRef.current) {
             setIsLocked(true);
             if (isAnnotating) {
@@ -658,18 +714,25 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
 
   const handleMomentumScrollEnd = useCallback(
     (e: any) => {
-      if (isSnappingRef.current) return;
+      if (isSnappingRef.current) {
+        isSnappingRef.current = false;
+        return;
+      }
       snapToNearestState(e.nativeEvent.contentOffset.y);
     },
     [snapToNearestState]
   );
 
   const handleExpandToRead = useCallback(() => {
+    isSnappingRef.current = true;
+    scrollDirectionRef.current = "up";
     setIsLocked(false);
     scrollRef.current?.scrollTo({ y: 0, animated: true });
   }, []);
 
   const handleCollapseReader = useCallback(() => {
+    isSnappingRef.current = true;
+    scrollDirectionRef.current = "down";
     setIsLocked(true);
     scrollRef.current?.scrollTo({ y: MORPH_DISTANCE, animated: true });
   }, []);
@@ -750,10 +813,12 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
     return () => subscription.remove();
   }, [handleBackAction]);
 
-  // Actions: Theme, Like, Share, Download, QnA, Navigation
-  const toggleCanvasTheme = useCallback(() => {
+  // Actions: 3-Mode Theme Cycle ("light" -> "dim" -> "dark"), Like, Share, Download, QnA
+  const cycleCanvasTheme = useCallback(() => {
+    void Haptics.selectionAsync().catch(() => {});
     setCanvasTheme((prev) => {
-      const nextTheme = prev === "dark" ? "light" : "dark";
+      const idx = THEME_CYCLE.indexOf(prev);
+      const nextTheme = THEME_CYCLE[(idx + 1) % THEME_CYCLE.length];
       AsyncStorage.setItem("pdf_canvas_theme", nextTheme).catch(() => {});
       return nextTheme;
     });
@@ -1158,10 +1223,13 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
     [user, showToast, executeSaveProgress, navigation]
   );
 
-  // Derived visual & animation values
-  const isDark = canvasTheme === "dark";
-  const currentBgColor = isDark ? "#12121c" : "#f4f4f6";
-  const currentBorderColor = isDark
+  // Derived 3-mode visual & animation values:
+  // "light": no PDF tint, light outside bg (#f4f4f6)
+  // "dim": dark eye-comfort PDF tint, outside bg stays light (#f4f4f6)
+  // "dark": dark eye-comfort PDF tint + dark black outside bg (#090a10)
+  const isFullDark = canvasTheme === "dark";
+  const currentBgColor = isFullDark ? "#090a10" : "#f4f4f6";
+  const currentBorderColor = isFullDark
     ? "rgba(255,255,255,0.08)"
     : "rgba(0,0,0,0.12)";
 
@@ -1223,24 +1291,35 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
             incomingPage={incomingPage}
             fullHeight={fullHeight}
             isLocked={isLocked}
+            canvasTheme={canvasTheme}
+            deviceRamMb={deviceRamMb}
+            isScreenCaptured={isScreenCaptured}
             hideExpandBadge={showComments || showDetailsPanel || isTocOpen}
             disableOuterTouches={showComments || showDetailsPanel || isTocOpen}
             currentBgColor={currentBgColor}
             currentBorderColor={currentBorderColor}
             translateY={translateY}
             scale={scale}
+            expandOverlayOpacity={progress}
             loadError={loadError}
             downloadPercent={downloadPercent}
             onRetryLoad={retryLoad}
             onExpandToRead={handleExpandToRead}
+            onCollapseReader={handleCollapseReader}
             onPageChanged={onPageChangedHandler}
             onLoadComplete={onPdfLoadComplete}
             onPageSingleTap={onPdfPageSingleTap}
             onScaleChanged={onPdfScaleChanged}
             onError={handlePdfError}
+            onViewMatrixChange={setPageMatrix}
+            onDeviceRam={setDeviceRamMb}
+            onScreenCaptureChange={setIsScreenCaptured}
+            onLowMemory={handleLowMemoryWarning}
             isAnnotating={isAnnotating}
+            annotInteractionMode={annotInteractionMode}
             panHandlers={panHandlers}
             currentPageStrokes={currentPageStrokes}
+            activePageRect={activeRect}
             activeSvgPathRef={activeSvgPathRef}
             selectedColor={selectedColor}
             currentToolSize={currentToolSize}
@@ -1302,9 +1381,14 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
             }
             overlayControlsOpacity={overlayControlsOpacity}
             canvasTheme={canvasTheme}
-            onToggleTheme={toggleCanvasTheme}
+            onCycleTheme={cycleCanvasTheme}
             onCollapseReader={handleCollapseReader}
+            currentPage={currentPage}
+            totalPages={totalCountResolved}
             pageCountLabel={pageCountLabel}
+            onJumpToPage={goToPage}
+            isBookmarked={isCurrentPageBookmarked}
+            onToggleBookmark={() => toggleBookmark(currentPage)}
             canAnnotate={currentEntitlement.canAnnotate}
             onPressAnnotate={() => {
               const ent = getEntitlementState(user, Date.now());
@@ -1315,7 +1399,7 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
                     : "Upgrade to Basic, Standard, or Pro to use annotations.",
                 });
               } else {
-                setIsAnnotating(true);
+                enterAnnotationMode();
               }
             }}
             onOpenToc={() => setIsTocOpen(true)}
@@ -1332,6 +1416,10 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
 
           <AnnotationToolbars
             visible={!isLocked && isAnnotating}
+            annotInteractionMode={annotInteractionMode}
+            onToggleInteractionMode={() =>
+              setAnnotInteractionMode((m) => (m === "draw" ? "pan" : "draw"))
+            }
             selectedTool={selectedTool}
             onSelectTool={setSelectedTool}
             selectedColor={selectedColor}
@@ -1407,6 +1495,8 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
             isOpen={isTocOpen}
             onClose={() => setIsTocOpen(false)}
             toc={book?.toc}
+            bookmarks={bookmarks}
+            onRemoveBookmark={removeBookmark}
             onSelectPage={goToPage}
           />
 

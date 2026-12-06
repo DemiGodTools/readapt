@@ -1,14 +1,15 @@
 import { useState, useRef, useEffect, useCallback, useLayoutEffect, useMemo } from "react";
 import { PanResponder } from "react-native";
 import AsyncStorage from "@react-native-async-storage/async-storage";
+import * as Haptics from "expo-haptics";
 import {
   ANNOTATION_COLORS,
   AnnotationPoint,
   AnnotationStroke,
   AnnotationTool,
-  buildSmoothSvgPath,
   ChapterAnnotations,
   IS_LOW_END_DEVICE,
+  PageViewMatrix,
   SCREEN_WIDTH,
 } from "../../types/Reader";
 
@@ -18,6 +19,7 @@ interface UseReaderAnnotationsParams {
   isLocked: boolean;
   userId?: string;
   fullHeight: number;
+  pageMatrix: PageViewMatrix | null;
   onRequestConfirmClear: (confirmAction: () => void) => void;
 }
 
@@ -32,9 +34,11 @@ export const useReaderAnnotations = ({
   isLocked,
   userId = "guest",
   fullHeight,
+  pageMatrix,
   onRequestConfirmClear,
 }: UseReaderAnnotationsParams) => {
   const [isAnnotating, setIsAnnotating] = useState(false);
+  const [annotInteractionMode, setAnnotInteractionMode] = useState<"draw" | "pan">("draw");
   const [selectedTool, setSelectedTool] = useState<AnnotationTool>("marker");
   const [selectedColor, setSelectedColor] = useState<string>(
     ANNOTATION_COLORS[0].value
@@ -52,13 +56,31 @@ export const useReaderAnnotations = ({
   const latestStrokesRef = useRef<AnnotationStroke[]>([]);
   latestStrokesRef.current = currentPageStrokes;
 
+  const activeRect = useMemo(() => {
+    if (
+      pageMatrix &&
+      pageMatrix.page === currentPage &&
+      pageMatrix.width > 10 &&
+      pageMatrix.height > 10
+    ) {
+      return pageMatrix;
+    }
+    return {
+      page: currentPage,
+      zoom: 1,
+      x: 0,
+      y: 0,
+      width: SCREEN_WIDTH,
+      height: fullHeight,
+    };
+  }, [pageMatrix, currentPage, fullHeight]);
+
   const loadedPageMetaRef = useRef<{ chapterId: string; page: number; userId: string }>({
     chapterId: activeChapterId,
     page: currentPage,
     userId,
   });
 
-  // One-time migration from legacy monolithic `annot_${chapterId}` blob into sharded per-page keys
   const migratedChaptersRef = useRef<Set<string>>(new Set());
 
   const persistPageStrokes = useCallback(
@@ -119,7 +141,6 @@ export const useReaderAnnotations = ({
           }
         }
 
-        // Migrate legacy single-blob chapter annotations once if present
         if (!migratedChaptersRef.current.has(chapterId)) {
           migratedChaptersRef.current.add(chapterId);
           const legacyKey = getLegacyStorageKey(chapterId);
@@ -203,14 +224,17 @@ export const useReaderAnnotations = ({
       autoSaveTimerRef.current = null;
     }
     await persistPageStrokes(userId, activeChapterId, currentPage, latestStrokesRef.current);
+    void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
     setIsSavedRecently(true);
     setTimeout(() => {
       setIsSavedRecently(false);
       setIsAnnotating(false);
+      setAnnotInteractionMode("draw");
     }, 220);
   }, [activeChapterId, currentPage, persistPageStrokes, userId]);
 
   const handleUndo = useCallback(() => {
+    void Haptics.selectionAsync().catch(() => {});
     setCurrentPageStrokes((prev) => {
       if (prev.length === 0) return prev;
       const last = prev[prev.length - 1];
@@ -222,6 +246,7 @@ export const useReaderAnnotations = ({
   }, [activeChapterId, currentPage, scheduleAutoSave, userId]);
 
   const handleRedo = useCallback(() => {
+    void Haptics.selectionAsync().catch(() => {});
     setRedoStack((prevRedo) => {
       if (prevRedo.length === 0) return prevRedo;
       const restored = prevRedo[prevRedo.length - 1];
@@ -249,19 +274,28 @@ export const useReaderAnnotations = ({
     setShowSizeSlider(false);
     void flushAutoSave();
     setIsAnnotating(false);
+    setAnnotInteractionMode("draw");
   }, [flushAutoSave]);
 
+  const enterAnnotationMode = useCallback(() => {
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+    setAnnotInteractionMode("draw");
+    setIsAnnotating(true);
+  }, []);
+
   const activeStrokeRef = useRef<AnnotationStroke | null>(null);
+  const activePathStrRef = useRef<string>("");
   const lastPointRef = useRef<AnnotationPoint | null>(null);
-  const rafPendingRef = useRef<boolean>(false);
 
   const toolConfigRef = useRef({
     isAnnotating,
+    annotInteractionMode,
     selectedTool,
     selectedColor,
     currentToolSize,
     currentToolOpacity,
-    fullHeight,
+    rectWidth: activeRect.width,
+    rectHeight: activeRect.height,
     userId,
     activeChapterId,
     currentPage,
@@ -269,11 +303,13 @@ export const useReaderAnnotations = ({
 
   toolConfigRef.current = {
     isAnnotating,
+    annotInteractionMode,
     selectedTool,
     selectedColor,
     currentToolSize,
     currentToolOpacity,
-    fullHeight,
+    rectWidth: activeRect.width,
+    rectHeight: activeRect.height,
     userId,
     activeChapterId,
     currentPage,
@@ -282,15 +318,21 @@ export const useReaderAnnotations = ({
   const panResponder = useMemo(
     () =>
       PanResponder.create({
-        onStartShouldSetPanResponder: () => toolConfigRef.current.isAnnotating,
-        onMoveShouldSetPanResponder: () => toolConfigRef.current.isAnnotating,
+        onStartShouldSetPanResponder: () =>
+          toolConfigRef.current.isAnnotating &&
+          toolConfigRef.current.annotInteractionMode === "draw",
+        onMoveShouldSetPanResponder: () =>
+          toolConfigRef.current.isAnnotating &&
+          toolConfigRef.current.annotInteractionMode === "draw",
         onPanResponderGrant: (evt) => {
           const cfg = toolConfigRef.current;
-          if (!cfg.isAnnotating) return;
+          if (!cfg.isAnnotating || cfg.annotInteractionMode !== "draw") return;
           setShowSizeSlider(false);
           const { locationX, locationY } = evt.nativeEvent;
-          const normX = Math.max(0, Math.min(1, locationX / SCREEN_WIDTH));
-          const normY = Math.max(0, Math.min(1, locationY / cfg.fullHeight));
+          const rw = Math.max(1, cfg.rectWidth);
+          const rh = Math.max(1, cfg.rectHeight);
+          const normX = Math.max(0, Math.min(1, locationX / rw));
+          const normY = Math.max(0, Math.min(1, locationY / rh));
           const initialStroke: AnnotationStroke = {
             id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
             tool: cfg.selectedTool,
@@ -301,44 +343,38 @@ export const useReaderAnnotations = ({
           };
           activeStrokeRef.current = initialStroke;
           lastPointRef.current = { x: normX, y: normY };
-          const d = buildSmoothSvgPath(
-            initialStroke.points,
-            SCREEN_WIDTH,
-            cfg.fullHeight
-          );
-          activeSvgPathRef.current?.setNativeProps({ d });
+          const px = (normX * rw).toFixed(1);
+          const py = (normY * rh).toFixed(1);
+          activePathStrRef.current = `M ${px} ${py}`;
+          activeSvgPathRef.current?.setNativeProps({
+            d: `${activePathStrRef.current} L ${px} ${py}`,
+          });
         },
         onPanResponderMove: (evt) => {
           const cfg = toolConfigRef.current;
           if (
             !cfg.isAnnotating ||
+            cfg.annotInteractionMode !== "draw" ||
             !activeStrokeRef.current ||
             !lastPointRef.current
           ) {
             return;
           }
           const { locationX, locationY } = evt.nativeEvent;
-          const normX = Math.max(0, Math.min(1, locationX / SCREEN_WIDTH));
-          const normY = Math.max(0, Math.min(1, locationY / cfg.fullHeight));
+          const rw = Math.max(1, cfg.rectWidth);
+          const rh = Math.max(1, cfg.rectHeight);
+          const normX = Math.max(0, Math.min(1, locationX / rw));
+          const normY = Math.max(0, Math.min(1, locationY / rh));
           const dx = normX - lastPointRef.current.x;
           const dy = normY - lastPointRef.current.y;
-          const decimationThreshold = IS_LOW_END_DEVICE ? 0.00004 : 0.000018;
+          const decimationThreshold = IS_LOW_END_DEVICE ? 0.000018 : 0.000008;
           if (dx * dx + dy * dy > decimationThreshold) {
             lastPointRef.current = { x: normX, y: normY };
             activeStrokeRef.current.points.push({ x: normX, y: normY });
-            if (!rafPendingRef.current) {
-              rafPendingRef.current = true;
-              requestAnimationFrame(() => {
-                rafPendingRef.current = false;
-                if (!activeStrokeRef.current) return;
-                const d = buildSmoothSvgPath(
-                  activeStrokeRef.current.points,
-                  SCREEN_WIDTH,
-                  toolConfigRef.current.fullHeight
-                );
-                activeSvgPathRef.current?.setNativeProps({ d });
-              });
-            }
+            const px = (normX * rw).toFixed(1);
+            const py = (normY * rh).toFixed(1);
+            activePathStrRef.current += ` L ${px} ${py}`;
+            activeSvgPathRef.current?.setNativeProps({ d: activePathStrRef.current });
           }
         },
         onPanResponderRelease: () => {
@@ -346,8 +382,8 @@ export const useReaderAnnotations = ({
           if (!cfg.isAnnotating || !activeStrokeRef.current) return;
           const completed = activeStrokeRef.current;
           activeStrokeRef.current = null;
+          activePathStrRef.current = "";
           lastPointRef.current = null;
-          rafPendingRef.current = false;
           if (completed.points.length > 0) {
             setRedoStack([]);
             setCurrentPageStrokes((prev) => {
@@ -361,8 +397,8 @@ export const useReaderAnnotations = ({
         },
         onPanResponderTerminate: () => {
           activeStrokeRef.current = null;
+          activePathStrRef.current = "";
           lastPointRef.current = null;
-          rafPendingRef.current = false;
           activeSvgPathRef.current?.setNativeProps({ d: "" });
         },
       }),
@@ -375,6 +411,7 @@ export const useReaderAnnotations = ({
       autoSaveTimerRef.current = null;
     }
     setIsAnnotating(false);
+    setAnnotInteractionMode("draw");
     setShowSizeSlider(false);
     setCurrentPageStrokes([]);
     setRedoStack([]);
@@ -383,6 +420,9 @@ export const useReaderAnnotations = ({
   return {
     isAnnotating,
     setIsAnnotating,
+    enterAnnotationMode,
+    annotInteractionMode,
+    setAnnotInteractionMode,
     selectedTool,
     setSelectedTool,
     selectedColor,
@@ -392,6 +432,7 @@ export const useReaderAnnotations = ({
     showSizeSlider,
     setShowSizeSlider,
     currentPageStrokes,
+    activeRect,
     canUndo: currentPageStrokes.length > 0,
     canRedo: redoStack.length > 0,
     isSavedRecently,

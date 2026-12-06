@@ -1,4 +1,4 @@
-import React, { memo, useRef, useCallback } from "react";
+import React, { memo, useRef, useCallback, useMemo } from "react";
 import {
   View,
   Text,
@@ -7,14 +7,19 @@ import {
   Animated,
   StyleSheet,
 } from "react-native";
-import Pdf, { Source } from "react-native-pdf";
+import Pdf, { PdfViewMatrix, Source } from "react-native-pdf";
 import Svg, { Polyline, Line } from "react-native-svg";
 import Feather from "react-native-vector-icons/Feather";
+import { Gesture, GestureDetector } from "react-native-gesture-handler";
+import { runOnJS } from "react-native-reanimated";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import pallete from "../../lib/Colors";
 import {
   AnnotationStroke,
+  CanvasTheme,
   CARD_RADIUS,
   IS_LOW_END_DEVICE,
+  PageViewMatrix,
   SCREEN_WIDTH,
 } from "../../types/Reader";
 import { AnnotationOverlay } from "./AnnotationOverlay";
@@ -23,11 +28,17 @@ interface MemoizedPdfCanvasProps {
   pdfRef: React.MutableRefObject<any>;
   source: Source;
   initialPage: number;
+  maxScaleTuned: number;
+  antialiasingTuned: boolean;
   onPageChanged: (page: number, numberOfPages: number) => void;
   onLoadComplete: (numberOfPages: number) => void;
   onPageSingleTap: () => void;
   onScaleChanged: (scale: number) => void;
   onError: (error: any) => void;
+  onViewMatrixChange: (matrix: PdfViewMatrix) => void;
+  onDeviceRam: (ramMb: number) => void;
+  onScreenCaptureChange: (captured: boolean) => void;
+  onLowMemory: () => void;
 }
 
 const MemoizedPdfCanvas = memo(
@@ -35,11 +46,17 @@ const MemoizedPdfCanvas = memo(
     pdfRef,
     source,
     initialPage,
+    maxScaleTuned,
+    antialiasingTuned,
     onPageChanged,
     onLoadComplete,
     onPageSingleTap,
     onScaleChanged,
     onError,
+    onViewMatrixChange,
+    onDeviceRam,
+    onScreenCaptureChange,
+    onLowMemory,
   }: MemoizedPdfCanvasProps) => {
     const callbacksRef = useRef({
       onPageChanged,
@@ -47,6 +64,10 @@ const MemoizedPdfCanvas = memo(
       onPageSingleTap,
       onScaleChanged,
       onError,
+      onViewMatrixChange,
+      onDeviceRam,
+      onScreenCaptureChange,
+      onLowMemory,
     });
 
     callbacksRef.current = {
@@ -55,6 +76,10 @@ const MemoizedPdfCanvas = memo(
       onPageSingleTap,
       onScaleChanged,
       onError,
+      onViewMatrixChange,
+      onDeviceRam,
+      onScreenCaptureChange,
+      onLowMemory,
     };
 
     const handlePageChanged = useCallback((page: number, total: number) => {
@@ -77,8 +102,21 @@ const MemoizedPdfCanvas = memo(
       callbacksRef.current.onError(err);
     }, []);
 
-    const maxScaleTuned = IS_LOW_END_DEVICE ? 2.0 : 3.0;
-    const antialiasingTuned = !IS_LOW_END_DEVICE;
+    const handleViewMatrix = useCallback((m: PdfViewMatrix) => {
+      callbacksRef.current.onViewMatrixChange(m);
+    }, []);
+
+    const handleDeviceRam = useCallback((ram: number) => {
+      callbacksRef.current.onDeviceRam(ram);
+    }, []);
+
+    const handleScreenCapture = useCallback((captured: boolean) => {
+      callbacksRef.current.onScreenCaptureChange(captured);
+    }, []);
+
+    const handleLowMem = useCallback(() => {
+      callbacksRef.current.onLowMemory();
+    }, []);
 
     return (
       <Pdf
@@ -101,6 +139,10 @@ const MemoizedPdfCanvas = memo(
         onPageSingleTap={handleSingleTap}
         onScaleChanged={handleScaleChanged}
         onError={handleError}
+        onViewMatrixChange={handleViewMatrix}
+        onDeviceRam={handleDeviceRam}
+        onScreenCaptureChange={handleScreenCapture}
+        onLowMemory={handleLowMem}
         style={styles.singlePdfView}
       />
     );
@@ -116,24 +158,35 @@ interface PdfViewerStageProps {
   incomingPage: number;
   fullHeight: number;
   isLocked: boolean;
+  canvasTheme: CanvasTheme;
+  deviceRamMb: number | null;
+  isScreenCaptured: boolean;
   hideExpandBadge: boolean;
   disableOuterTouches: boolean;
   currentBgColor: string;
   currentBorderColor: string;
   translateY: Animated.AnimatedInterpolation<string | number>;
   scale: Animated.AnimatedInterpolation<string | number>;
+  expandOverlayOpacity: Animated.AnimatedInterpolation<string | number>;
   loadError: string | null;
   downloadPercent: number;
   onRetryLoad: () => void;
   onExpandToRead: () => void;
+  onCollapseReader: () => void;
   onPageChanged: (page: number, numberOfPages: number) => void;
   onLoadComplete: (numberOfPages: number) => void;
   onPageSingleTap: () => void;
   onScaleChanged: (scale: number) => void;
   onError: (err: any) => void;
+  onViewMatrixChange: (matrix: PageViewMatrix) => void;
+  onDeviceRam: (ramMb: number) => void;
+  onScreenCaptureChange: (captured: boolean) => void;
+  onLowMemory: () => void;
   isAnnotating: boolean;
+  annotInteractionMode: "draw" | "pan";
   panHandlers: any;
   currentPageStrokes: AnnotationStroke[];
+  activePageRect: PageViewMatrix;
   activeSvgPathRef: React.MutableRefObject<any>;
   selectedColor: string;
   currentToolSize: number;
@@ -147,29 +200,66 @@ export const PdfViewerStage = memo(
     incomingPage,
     fullHeight,
     isLocked,
+    canvasTheme,
+    deviceRamMb,
+    isScreenCaptured,
     hideExpandBadge,
     disableOuterTouches,
     currentBgColor,
     currentBorderColor,
     translateY,
     scale,
+    expandOverlayOpacity,
     loadError,
     downloadPercent,
     onRetryLoad,
     onExpandToRead,
+    onCollapseReader,
     onPageChanged,
     onLoadComplete,
     onPageSingleTap,
     onScaleChanged,
     onError,
+    onViewMatrixChange,
+    onDeviceRam,
+    onScreenCaptureChange,
+    onLowMemory,
     isAnnotating,
+    annotInteractionMode,
     panHandlers,
     currentPageStrokes,
+    activePageRect,
     activeSvgPathRef,
     selectedColor,
     currentToolSize,
     currentToolOpacity,
   }: PdfViewerStageProps) => {
+    const insets = useSafeAreaInsets();
+    const isLowRam = deviceRamMb !== null ? deviceRamMb < 3600 : IS_LOW_END_DEVICE;
+    const maxScaleTuned = isLowRam ? 2.2 : 3.0;
+    const antialiasingTuned = !isLowRam;
+
+    // Interactive pull-to-collapse handle at top center when reading fullscreen
+    const pullDownGesture = useMemo(
+      () =>
+        Gesture.Pan()
+          .activeOffsetY(14)
+          .failOffsetX([-20, 20])
+          .onEnd((e) => {
+            if (e.translationY > 55 || e.velocityY > 450) {
+              runOnJS(onCollapseReader)();
+            }
+          }),
+      [onCollapseReader]
+    );
+
+    const tintOverlayColor =
+      canvasTheme === "dark"
+        ? "rgba(8, 10, 18, 0.34)"
+        : canvasTheme === "dim"
+          ? "rgba(10, 12, 22, 0.24)"
+          : null;
+
     return (
       <Animated.View
         pointerEvents={
@@ -200,32 +290,87 @@ export const PdfViewerStage = memo(
         >
           {pdfSource ? (
             <View
-              style={[styles.pdfBackdropContainer, { height: fullHeight }]}
-              pointerEvents={isLocked ? "none" : "auto"}
+              style={[
+                styles.pdfBackdropContainer,
+                { height: fullHeight, backgroundColor: currentBgColor },
+              ]}
             >
               <MemoizedPdfCanvas
                 key={pdfSource.uri}
                 pdfRef={pdfRef}
                 source={pdfSource}
                 initialPage={incomingPage}
+                maxScaleTuned={maxScaleTuned}
+                antialiasingTuned={antialiasingTuned}
                 onPageChanged={onPageChanged}
                 onLoadComplete={onLoadComplete}
                 onPageSingleTap={onPageSingleTap}
                 onScaleChanged={onScaleChanged}
                 onError={onError}
+                onViewMatrixChange={onViewMatrixChange}
+                onDeviceRam={onDeviceRam}
+                onScreenCaptureChange={onScreenCaptureChange}
+                onLowMemory={onLowMemory}
               />
+
+              {/* Dim / Dark Eye-Comfort Tint (keeps diagrams/text natural without inversion) */}
+              {tintOverlayColor && (
+                <View
+                  pointerEvents="none"
+                  style={[
+                    StyleSheet.absoluteFillObject,
+                    { backgroundColor: tintOverlayColor },
+                  ]}
+                />
+              )}
 
               <AnnotationOverlay
                 visible={!isLocked}
                 isAnnotating={isAnnotating}
+                annotInteractionMode={annotInteractionMode}
                 panHandlers={panHandlers}
                 strokes={currentPageStrokes}
                 activeSvgPathRef={activeSvgPathRef}
                 selectedColor={selectedColor}
                 currentToolSize={currentToolSize}
                 currentToolOpacity={currentToolOpacity}
-                fullHeight={fullHeight}
+                pageRect={activePageRect}
               />
+
+              {/* Fullscreen Pull-to-Collapse Handle */}
+              {!isLocked && !isAnnotating && (
+                <GestureDetector gesture={pullDownGesture}>
+                  <View
+                    style={[
+                      styles.pullHandleZone,
+                      { top: insets.top + 4 },
+                    ]}
+                  >
+                    <View
+                      style={[
+                        styles.pullHandleBar,
+                        {
+                          backgroundColor:
+                            canvasTheme === "dark"
+                              ? "rgba(255,255,255,0.28)"
+                              : "rgba(0,0,0,0.22)",
+                        },
+                      ]}
+                    />
+                  </View>
+                </GestureDetector>
+              )}
+
+              {/* iOS Screen Recording Shield */}
+              {isScreenCaptured && (
+                <View style={styles.screenCaptureShield} pointerEvents="auto">
+                  <Feather name="shield" size={34} color="#00d2a0" />
+                  <Text style={styles.shieldTitle}>Screen Recording Detected</Text>
+                  <Text style={styles.shieldDesc}>
+                    Protected content is hidden while screen recording or mirroring is active.
+                  </Text>
+                </View>
+              )}
             </View>
           ) : loadError ? (
             <View
@@ -235,13 +380,20 @@ export const PdfViewerStage = memo(
               ]}
             >
               <Feather name="alert-circle" size={32} color="#f87171" />
-              <Text style={styles.errorText}>{loadError}</Text>
+              <Text
+                style={[
+                  styles.errorText,
+                  { color: canvasTheme === "dark" ? "#e5e7eb" : "#1f2937" },
+                ]}
+              >
+                {loadError}
+              </Text>
               <TouchableOpacity
                 style={styles.retryButton}
                 onPress={onRetryLoad}
                 activeOpacity={0.85}
               >
-                <Feather name="refresh-cw" size={14} color="#041511" />
+                <Feather name="refresh-cw" size={14} color="#ffffff" />
                 <Text style={styles.retryButtonText}>Retry</Text>
               </TouchableOpacity>
             </View>
@@ -262,28 +414,35 @@ export const PdfViewerStage = memo(
           )}
 
           {isLocked && !hideExpandBadge && !loadError && (
-            <TouchableOpacity
-              style={styles.expandOverlay}
-              activeOpacity={0.9}
-              onPress={onExpandToRead}
+            <Animated.View
+              style={[
+                styles.expandOverlay,
+                { opacity: expandOverlayOpacity },
+              ]}
             >
-              <View style={styles.expandBadge}>
-                <Svg
-                  width={14}
-                  height={14}
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="#ffffff"
-                  strokeWidth="2.5"
-                >
-                  <Polyline points="15 3 21 3 21 9" />
-                  <Polyline points="9 21 3 21 3 15" />
-                  <Line x1="21" y1="3" x2="14" y2="10" />
-                  <Line x1="3" y1="21" x2="10" y2="14" />
-                </Svg>
-                <Text style={styles.expandBadgeText}>Tap to Read</Text>
-              </View>
-            </TouchableOpacity>
+              <TouchableOpacity
+                style={styles.expandHitArea}
+                activeOpacity={0.9}
+                onPress={onExpandToRead}
+              >
+                <View style={styles.expandBadge}>
+                  <Svg
+                    width={14}
+                    height={14}
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="#ffffff"
+                    strokeWidth="2.5"
+                  >
+                    <Polyline points="15 3 21 3 21 9" />
+                    <Polyline points="9 21 3 21 3 15" />
+                    <Line x1="21" y1="3" x2="14" y2="10" />
+                    <Line x1="3" y1="21" x2="10" y2="14" />
+                  </Svg>
+                  <Text style={styles.expandBadgeText}>Tap to Read</Text>
+                </View>
+              </TouchableOpacity>
+            </Animated.View>
           )}
         </View>
       </Animated.View>
@@ -315,6 +474,41 @@ const styles = StyleSheet.create({
     height: "100%",
     backgroundColor: "transparent",
   },
+  pullHandleZone: {
+    position: "absolute",
+    alignSelf: "center",
+    width: 84,
+    height: 28,
+    alignItems: "center",
+    justifyContent: "center",
+    zIndex: 40,
+  },
+  pullHandleBar: {
+    width: 42,
+    height: 4.5,
+    borderRadius: 3,
+  },
+  screenCaptureShield: {
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: "#090b10",
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 32,
+    gap: 10,
+    zIndex: 999,
+  },
+  shieldTitle: {
+    color: "#ffffff",
+    fontSize: 17,
+    fontWeight: "700",
+    marginTop: 6,
+  },
+  shieldDesc: {
+    color: "#9ca3af",
+    fontSize: 13,
+    textAlign: "center",
+    lineHeight: 19,
+  },
   pdfPlaceholder: {
     flex: 1,
     width: "100%",
@@ -330,7 +524,6 @@ const styles = StyleSheet.create({
     marginTop: 4,
   },
   errorText: {
-    color: "#e5e7eb",
     fontSize: 14,
     textAlign: "center",
     lineHeight: 20,
@@ -353,6 +546,9 @@ const styles = StyleSheet.create({
   expandOverlay: {
     ...StyleSheet.absoluteFillObject,
     backgroundColor: "rgba(0,0,0,0.22)",
+  },
+  expandHitArea: {
+    flex: 1,
     alignItems: "center",
     justifyContent: "flex-end",
     paddingBottom: 16,

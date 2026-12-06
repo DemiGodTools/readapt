@@ -208,6 +208,15 @@ export const PdfCacheManager = {
     return ramUriMap.get(buildUserCacheKey(userId, chapterId)) || null;
   },
 
+  getRamUriByChapterSync(chapterId: string): string | null {
+    if (!chapterId) return null;
+    const suffix = `::${chapterId}`;
+    for (const [k, uri] of ramUriMap.entries()) {
+      if (k.endsWith(suffix)) return uri;
+    }
+    return null;
+  },
+
   getRealPageCount(chapterId: string): number {
     return ramRealPagesMap.get(chapterId) || 0;
   },

@@ -1,6 +1,8 @@
 import React, { memo } from "react";
 import { View, Text, TouchableOpacity, StyleSheet } from "react-native";
 import Svg, { Path, Line, Circle, Polyline } from "react-native-svg";
+import Feather from "react-native-vector-icons/Feather";
+import * as Haptics from "expo-haptics";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import pallete from "../../lib/Colors";
 import { ANNOTATION_COLORS, AnnotationTool } from "../../types/Reader";
@@ -8,6 +10,8 @@ import { VerticalSizeSlider } from "./VerticalSizeSlider";
 
 interface AnnotationToolbarsProps {
   visible: boolean;
+  annotInteractionMode: "draw" | "pan";
+  onToggleInteractionMode: () => void;
   selectedTool: AnnotationTool;
   onSelectTool: (tool: AnnotationTool) => void;
   selectedColor: string;
@@ -29,6 +33,8 @@ interface AnnotationToolbarsProps {
 export const AnnotationToolbars = memo(
   ({
     visible,
+    annotInteractionMode,
+    onToggleInteractionMode,
     selectedTool,
     onSelectTool,
     selectedColor,
@@ -49,6 +55,8 @@ export const AnnotationToolbars = memo(
     const insets = useSafeAreaInsets();
     if (!visible) return null;
 
+    const isPanMode = annotInteractionMode === "pan";
+
     return (
       <View
         pointerEvents="box-none"
@@ -60,116 +68,145 @@ export const AnnotationToolbars = memo(
             { paddingTop: insets.top + 10 },
           ]}
         >
-          <TouchableOpacity
-            style={[styles.annotTopAction, !canUndo && styles.disabledBtn]}
-            onPress={onUndo}
-            disabled={!canUndo}
-            activeOpacity={0.7}
-          >
-            <Svg
-              width={18}
-              height={18}
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="#ffffff"
-              strokeWidth="2.2"
-            >
-              <Polyline points="1 4 1 10 7 10" />
-              <Path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10" />
-            </Svg>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={[styles.annotTopAction, !canRedo && styles.disabledBtn]}
-            onPress={onRedo}
-            disabled={!canRedo}
-            activeOpacity={0.7}
-          >
-            <Svg
-              width={18}
-              height={18}
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="#ffffff"
-              strokeWidth="2.2"
-            >
-              <Polyline points="23 4 23 10 17 10" />
-              <Path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
-            </Svg>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={[styles.annotTopAction, !canUndo && styles.disabledBtn]}
-            onPress={onClear}
-            disabled={!canUndo}
-            activeOpacity={0.7}
-          >
-            <Svg
-              width={18}
-              height={18}
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="#ff6b6b"
-              strokeWidth="2"
-            >
-              <Polyline points="3 6 5 6 21 6" />
-              <Path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
-            </Svg>
-          </TouchableOpacity>
-
+          {/* Toggle between Draw mode and Zoom/Pan mode */}
           <TouchableOpacity
             style={[
-              styles.annotTopAction,
-              styles.annotSaveAction,
-              isSavedRecently && styles.annotSaveActionSuccess,
+              styles.modePillBtn,
+              isPanMode && styles.modePillBtnActive,
             ]}
-            onPress={onSave}
-            activeOpacity={0.7}
+            onPress={() => {
+              void Haptics.selectionAsync().catch(() => {});
+              onToggleInteractionMode();
+            }}
+            activeOpacity={0.8}
           >
-            {isSavedRecently ? (
-              <Svg
-                width={18}
-                height={18}
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="#00D2B4"
-                strokeWidth="3"
-              >
-                <Polyline points="20 6 9 17 4 12" />
-              </Svg>
-            ) : (
-              <Svg
-                width={18}
-                height={18}
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="#00D2B4"
-                strokeWidth="2"
-              >
-                <Path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z" />
-                <Polyline points="17 21 17 13 7 13 7 21" />
-                <Polyline points="7 3 7 8 15 8" />
-              </Svg>
-            )}
+            <Feather
+              name={isPanMode ? "move" : "edit-3"}
+              size={14}
+              color={isPanMode ? "#041511" : "#ffffff"}
+            />
+            <Text
+              style={[
+                styles.modePillText,
+                isPanMode && styles.modePillTextActive,
+              ]}
+            >
+              {isPanMode ? "Zoom / Pan" : "Draw"}
+            </Text>
           </TouchableOpacity>
 
-          <TouchableOpacity
-            style={[styles.annotTopAction, { marginLeft: 8 }]}
-            onPress={onExit}
-            activeOpacity={0.7}
-          >
-            <Svg
-              width={18}
-              height={18}
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="#ffffff"
-              strokeWidth="2.5"
+          <View style={styles.topRightActions}>
+            <TouchableOpacity
+              style={[styles.annotTopAction, !canUndo && styles.disabledBtn]}
+              onPress={onUndo}
+              disabled={!canUndo}
+              activeOpacity={0.7}
             >
-              <Line x1="18" y1="6" x2="6" y2="18" />
-              <Line x1="6" y1="6" x2="18" y2="18" />
-            </Svg>
-          </TouchableOpacity>
+              <Svg
+                width={18}
+                height={18}
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="#ffffff"
+                strokeWidth="2.2"
+              >
+                <Polyline points="1 4 1 10 7 10" />
+                <Path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10" />
+              </Svg>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={[styles.annotTopAction, !canRedo && styles.disabledBtn]}
+              onPress={onRedo}
+              disabled={!canRedo}
+              activeOpacity={0.7}
+            >
+              <Svg
+                width={18}
+                height={18}
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="#ffffff"
+                strokeWidth="2.2"
+              >
+                <Polyline points="23 4 23 10 17 10" />
+                <Path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
+              </Svg>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={[styles.annotTopAction, !canUndo && styles.disabledBtn]}
+              onPress={onClear}
+              disabled={!canUndo}
+              activeOpacity={0.7}
+            >
+              <Svg
+                width={18}
+                height={18}
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="#ff6b6b"
+                strokeWidth="2"
+              >
+                <Polyline points="3 6 5 6 21 6" />
+                <Path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+              </Svg>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={[
+                styles.annotTopAction,
+                styles.annotSaveAction,
+                isSavedRecently && styles.annotSaveActionSuccess,
+              ]}
+              onPress={onSave}
+              activeOpacity={0.7}
+            >
+              {isSavedRecently ? (
+                <Svg
+                  width={18}
+                  height={18}
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="#00D2B4"
+                  strokeWidth="3"
+                >
+                  <Polyline points="20 6 9 17 4 12" />
+                </Svg>
+              ) : (
+                <Svg
+                  width={18}
+                  height={18}
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="#00D2B4"
+                  strokeWidth="2"
+                >
+                  <Path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z" />
+                  <Polyline points="17 21 17 13 7 13 7 21" />
+                  <Polyline points="7 3 7 8 15 8" />
+                </Svg>
+              )}
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={styles.annotTopAction}
+              onPress={onExit}
+              activeOpacity={0.7}
+            >
+              <Svg
+                width={18}
+                height={18}
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="#ffffff"
+                strokeWidth="2.5"
+              >
+                <Line x1="18" y1="6" x2="6" y2="18" />
+                <Line x1="6" y1="6" x2="18" y2="18" />
+              </Svg>
+            </TouchableOpacity>
+          </View>
         </View>
 
         <VerticalSizeSlider
@@ -194,7 +231,10 @@ export const AnnotationToolbars = memo(
                 styles.toolChip,
                 selectedTool === "marker" && styles.toolChipActive,
               ]}
-              onPress={() => onSelectTool("marker")}
+              onPress={() => {
+                void Haptics.selectionAsync().catch(() => {});
+                onSelectTool("marker");
+              }}
               activeOpacity={0.8}
             >
               <Svg
@@ -214,7 +254,10 @@ export const AnnotationToolbars = memo(
                 styles.toolChip,
                 selectedTool === "highlighter" && styles.toolChipActive,
               ]}
-              onPress={() => onSelectTool("highlighter")}
+              onPress={() => {
+                void Haptics.selectionAsync().catch(() => {});
+                onSelectTool("highlighter");
+              }}
               activeOpacity={0.8}
             >
               <Svg
@@ -222,7 +265,9 @@ export const AnnotationToolbars = memo(
                 height={18}
                 viewBox="0 0 24 24"
                 fill="none"
-                stroke={selectedTool === "highlighter" ? "#ffffff" : "#a0a5b5"}
+                stroke={
+                  selectedTool === "highlighter" ? "#ffffff" : "#a0a5b5"
+                }
                 strokeWidth="2"
               >
                 <Path d="M9 11l-6 6v3h3l6-6" />
@@ -240,7 +285,10 @@ export const AnnotationToolbars = memo(
                 return (
                   <TouchableOpacity
                     key={col.id}
-                    onPress={() => onSelectColor(col.value)}
+                    onPress={() => {
+                      void Haptics.selectionAsync().catch(() => {});
+                      onSelectColor(col.value);
+                    }}
                     activeOpacity={0.8}
                     style={[
                       styles.colorDotWrapper,
@@ -302,19 +350,46 @@ const styles = StyleSheet.create({
     right: 0,
     backgroundColor: "rgba(15, 15, 20, 0.95)",
     flexDirection: "row",
-    justifyContent: "flex-end",
+    justifyContent: "space-between",
     alignItems: "center",
-    paddingHorizontal: 16,
+    paddingHorizontal: 14,
     paddingBottom: 10,
-    gap: 10,
     borderBottomWidth: 1,
     borderBottomColor: "rgba(255,255,255,0.08)",
+  },
+  modePillBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 16,
+    backgroundColor: "rgba(255,255,255,0.1)",
+    borderWidth: 1,
+    borderColor: "rgba(255,255,255,0.18)",
+  },
+  modePillBtnActive: {
+    backgroundColor: "#00D2B4",
+    borderColor: "#00D2B4",
+  },
+  modePillText: {
+    color: "#ffffff",
+    fontSize: 12,
+    fontWeight: "700",
+  },
+  modePillTextActive: {
+    color: "#041511",
+  },
+  topRightActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
   },
   annotTopAction: {
     flexDirection: "row",
     alignItems: "center",
     gap: 4,
-    paddingHorizontal: 10,
+    paddingHorizontal: 9,
     paddingVertical: 6,
     borderRadius: 8,
     backgroundColor: "rgba(255,255,255,0.06)",
@@ -326,7 +401,7 @@ const styles = StyleSheet.create({
     backgroundColor: "rgba(0, 210, 180, 0.12)",
     borderWidth: 1,
     borderColor: "rgba(0, 210, 180, 0.3)",
-    minWidth: 54,
+    minWidth: 46,
     justifyContent: "center",
   },
   annotSaveActionSuccess: {

@@ -8,6 +8,7 @@ import {
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Gesture, GestureDetector } from "react-native-gesture-handler";
+import Feather from "react-native-vector-icons/Feather";
 import Reanimated, {
   useSharedValue,
   useAnimatedStyle,
@@ -16,19 +17,29 @@ import Reanimated, {
 } from "react-native-reanimated";
 import PopButton from "../props/PopButton";
 import pallete from "../../lib/Colors";
-import { TOC_WIDTH } from "../../types/Reader";
+import { BookmarkItem, TOC_WIDTH } from "../../types/Reader";
 
 interface TocDrawerProps {
   isOpen: boolean;
   onClose: () => void;
   toc: { cut: string; title: string }[] | undefined;
+  bookmarks: BookmarkItem[];
+  onRemoveBookmark: (page: number) => void;
   onSelectPage: (page: number) => void;
 }
 
 export const TocDrawer = memo(
-  ({ isOpen, onClose, toc, onSelectPage }: TocDrawerProps) => {
+  ({
+    isOpen,
+    onClose,
+    toc,
+    bookmarks,
+    onRemoveBookmark,
+    onSelectPage,
+  }: TocDrawerProps) => {
     const insets = useSafeAreaInsets();
     const [isRendered, setIsRendered] = useState(isOpen);
+    const [activeTab, setActiveTab] = useState<"chapters" | "bookmarks">("chapters");
     const translateX = useSharedValue(TOC_WIDTH);
 
     useEffect(() => {
@@ -51,7 +62,6 @@ export const TocDrawer = memo(
       });
     }, [onClose, translateX]);
 
-    // Require clear horizontal rightward swipe and yield to vertical TOC scroll
     const panGesture = useMemo(
       () =>
         Gesture.Pan()
@@ -97,34 +107,99 @@ export const TocDrawer = memo(
             ]}
           >
             <View style={styles.tocDragIndicator} />
-            <Text style={styles.tocHeader}>TABLE OF CONTENTS</Text>
+
+            <View style={styles.tabRow}>
+              <TouchableOpacity
+                style={[
+                  styles.tabPill,
+                  activeTab === "chapters" && styles.tabPillActive,
+                ]}
+                onPress={() => setActiveTab("chapters")}
+                activeOpacity={0.8}
+              >
+                <Text
+                  style={[
+                    styles.tabLabel,
+                    activeTab === "chapters" && styles.tabLabelActive,
+                  ]}
+                >
+                  Chapters
+                </Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[
+                  styles.tabPill,
+                  activeTab === "bookmarks" && styles.tabPillActive,
+                ]}
+                onPress={() => setActiveTab("bookmarks")}
+                activeOpacity={0.8}
+              >
+                <Text
+                  style={[
+                    styles.tabLabel,
+                    activeTab === "bookmarks" && styles.tabLabelActive,
+                  ]}
+                >
+                  Bookmarks ({bookmarks.length})
+                </Text>
+              </TouchableOpacity>
+            </View>
+
             <ScrollView
               style={styles.tocScrollContainer}
               contentContainerStyle={styles.tocListContent}
               showsVerticalScrollIndicator={false}
               nestedScrollEnabled
             >
-              {toc && toc.length > 0 ? (
-                toc.map((ch, i) => (
-                  <PopButton
-                    key={i}
-                    styles={styles.tocChip}
-                    onPress={() => {
-                      const target = Number(ch.cut);
-                      if (!isNaN(target)) onSelectPage(target);
-                      handleClose();
-                    }}
-                  >
-                    <Text style={styles.chipName} numberOfLines={2}>
-                      {ch.title}
-                    </Text>
-                    <View style={styles.chipPageWrapper}>
-                      <Text style={styles.chipPage}>P. {String(ch.cut)}</Text>
-                    </View>
-                  </PopButton>
+              {activeTab === "chapters" ? (
+                toc && toc.length > 0 ? (
+                  toc.map((ch, i) => (
+                    <PopButton
+                      key={i}
+                      styles={styles.tocChip}
+                      onPress={() => {
+                        const target = Number(ch.cut);
+                        if (!isNaN(target)) onSelectPage(target);
+                        handleClose();
+                      }}
+                    >
+                      <Text style={styles.chipName} numberOfLines={2}>
+                        {ch.title}
+                      </Text>
+                      <View style={styles.chipPageWrapper}>
+                        <Text style={styles.chipPage}>P. {String(ch.cut)}</Text>
+                      </View>
+                    </PopButton>
+                  ))
+                ) : (
+                  <Text style={styles.emptyTocText}>No chapters listed</Text>
+                )
+              ) : bookmarks.length > 0 ? (
+                bookmarks.map((bm) => (
+                  <View key={bm.page} style={styles.tocChip}>
+                    <TouchableOpacity
+                      style={styles.bmJumpArea}
+                      onPress={() => {
+                        onSelectPage(bm.page);
+                        handleClose();
+                      }}
+                      activeOpacity={0.8}
+                    >
+                      <Feather name="bookmark" size={16} color={pallete.accent} />
+                      <Text style={styles.chipName}>Page {bm.page}</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      onPress={() => onRemoveBookmark(bm.page)}
+                      hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+                    >
+                      <Feather name="trash-2" size={15} color="#9ca3af" />
+                    </TouchableOpacity>
+                  </View>
                 ))
               ) : (
-                <Text style={styles.emptyTocText}>No chapters listed</Text>
+                <Text style={styles.emptyTocText}>
+                  No bookmarks yet. Tap the bookmark icon while reading to pin a page.
+                </Text>
               )}
             </ScrollView>
           </Reanimated.View>
@@ -168,15 +243,32 @@ const styles = StyleSheet.create({
     left: 8,
     top: "48%",
   },
-  tocHeader: {
+  tabRow: {
+    flexDirection: "row",
+    gap: 8,
+    marginTop: 8,
+    marginBottom: 16,
+    backgroundColor: "rgba(255,255,255,0.05)",
+    padding: 4,
+    borderRadius: 12,
+  },
+  tabPill: {
+    flex: 1,
+    paddingVertical: 8,
+    borderRadius: 9,
+    alignItems: "center",
+  },
+  tabPillActive: {
+    backgroundColor: pallete.accent,
+  },
+  tabLabel: {
     fontSize: 12,
-    marginTop: 12,
+    fontWeight: "600",
+    color: "#9ca3af",
+  },
+  tabLabelActive: {
+    color: "#ffffff",
     fontWeight: "700",
-    color: pallete.accent,
-    textAlign: "center",
-    textTransform: "uppercase",
-    letterSpacing: 1.2,
-    marginBottom: 18,
   },
   tocScrollContainer: {
     flex: 1,
@@ -194,6 +286,12 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     justifyContent: "space-between",
     alignItems: "center",
+  },
+  bmJumpArea: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
   },
   chipName: {
     color: "#e5e7eb",
@@ -221,5 +319,7 @@ const styles = StyleSheet.create({
     color: pallete.textgray,
     textAlign: "center",
     marginTop: 24,
+    fontSize: 13,
+    lineHeight: 20,
   },
 });

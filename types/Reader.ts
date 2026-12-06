@@ -19,12 +19,26 @@ export const TOC_WIDTH = Math.min(SCREEN_WIDTH * 0.84, 350);
 export const SLIDER_TRACK_HEIGHT = 132;
 export const INITIAL_CONTENT_OFFSET = { x: 0, y: MORPH_DISTANCE };
 
-// Note: true RAM inspection requires a Stage 2 native module; until then, classify
-// conservative Android screen/density bounds safely.
 export const DEVICE_PIXEL_RATIO = PixelRatio.get();
 export const IS_LOW_END_DEVICE =
   Platform.OS === "android" &&
-  (SCREEN_WIDTH < 380 || SCREEN_HEIGHT < 750 || DEVICE_PIXEL_RATIO <= 2.0);
+  (SCREEN_WIDTH < 380 || SCREEN_HEIGHT < 750 || DEVICE_PIXEL_RATIO < 2.0);
+
+export type CanvasTheme = "light" | "dim" | "dark";
+
+export type PageViewMatrix = {
+  page: number;
+  zoom: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+};
+
+export type BookmarkItem = {
+  page: number;
+  createdAt: number;
+};
 
 export type AnnotationTool = "marker" | "highlighter";
 export type AnnotationPoint = { x: number; y: number };
