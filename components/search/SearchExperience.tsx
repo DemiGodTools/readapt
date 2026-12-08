@@ -252,6 +252,15 @@ export default function SearchExperience({ mode, initialQuery }: SearchExperienc
   const [isLoadingIndex, setIsLoadingIndex] = useState(true);
   const [recentSearches, setRecentSearches] = useState<string[]>([]);
   const [requestedQueries, setRequestedQueries] = useState<Record<string, boolean>>({});
+  const isMountedRef = useRef(true);
+  const isSyncingRef = useRef(false);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   // Load recent searches
   useEffect(() => {
@@ -297,146 +306,161 @@ export default function SearchExperience({ mode, initialQuery }: SearchExperienc
   }, []);
 
   // Hydrate full catalog search-index (0ms AsyncStorage + ETag CDN-cached sync)
-  useEffect(() => {
-    let isMounted = true;
+  const syncCatalog = useCallback(async (forceRefresh = false) => {
+    if (isSyncingRef.current) return;
+    isSyncingRef.current = true;
 
-    const hydrate = async () => {
-      let hasCached = false;
-      let cachedEtag: string | null = null;
-      let cachedTs = 0;
+    let hasCached = false;
+    let cachedEtag: string | null = null;
+    let cachedTs = 0;
 
-      try {
-        const [rawIndex, rawEtag, rawTs] = await Promise.all([
-          AsyncStorage.getItem(SEARCH_INDEX_CACHE_KEY),
-          AsyncStorage.getItem(SEARCH_INDEX_ETAG_KEY),
-          AsyncStorage.getItem(SEARCH_INDEX_TS_KEY),
-        ]);
+    try {
+      const [rawIndex, rawEtag, rawTs] = await Promise.all([
+        AsyncStorage.getItem(SEARCH_INDEX_CACHE_KEY),
+        AsyncStorage.getItem(SEARCH_INDEX_ETAG_KEY),
+        AsyncStorage.getItem(SEARCH_INDEX_TS_KEY),
+      ]);
 
-        if (rawIndex && isMounted) {
-          const parsed: SearchIndexPayload = JSON.parse(rawIndex);
-          if (Array.isArray(parsed?.items) && parsed.items.length > 0) {
-            setCatalogItems(parsed.items);
-            setCategories(Array.isArray(parsed.categories) ? parsed.categories : []);
-            setIsLoadingIndex(false);
-            hasCached = true;
-          }
-        }
-        cachedEtag = rawEtag;
-        cachedTs = rawTs ? Number(rawTs) : 0;
-      } catch {}
-
-      const isFresh = hasCached && Date.now() - cachedTs < INDEX_TTL_MS;
-      if (isFresh) return;
-
-      try {
-        const res = await api.get("/search-index", {
-          headers: cachedEtag ? { "If-None-Match": cachedEtag } : undefined,
-          validateStatus: (status) => status === 200 || status === 304,
-          timeout: 12000,
-        });
-
-        if (!isMounted) return;
-
-        if (res.status === 304) {
-          AsyncStorage.setItem(SEARCH_INDEX_TS_KEY, String(Date.now())).catch(() => {});
+      if (rawIndex && isMountedRef.current) {
+        const parsed: SearchIndexPayload = JSON.parse(rawIndex);
+        if (Array.isArray(parsed?.items) && parsed.items.length > 0) {
+          setCatalogItems(parsed.items);
+          setCategories(Array.isArray(parsed.categories) ? parsed.categories : []);
           setIsLoadingIndex(false);
-          return;
+          hasCached = true;
         }
-
-        const payload: SearchIndexPayload = res?.data;
-        if (
-          payload &&
-          payload.success !== false &&
-          Array.isArray(payload.items) &&
-          payload.items.length > 0
-        ) {
-          setCatalogItems(payload.items);
-          setCategories(Array.isArray(payload.categories) ? payload.categories : []);
-          setIsLoadingIndex(false);
-
-          const nextEtag = res.headers?.etag || res.headers?.ETag;
-          AsyncStorage.setItem(SEARCH_INDEX_CACHE_KEY, JSON.stringify(payload)).catch(() => {});
-          AsyncStorage.setItem(SEARCH_INDEX_TS_KEY, String(Date.now())).catch(() => {});
-          if (nextEtag) {
-            AsyncStorage.setItem(SEARCH_INDEX_ETAG_KEY, String(nextEtag)).catch(() => {});
-          }
-        } else {
-          throw new Error("Invalid or empty search index response");
-        }
-      } catch {
-        // Graceful fallback to cached_feed_data if /search-index is unreachable or not yet deployed
-        if (!hasCached && isMounted) {
-          try {
-            const rawFeed = await AsyncStorage.getItem("cached_feed_data");
-            if (rawFeed) {
-              const feed = JSON.parse(rawFeed);
-              const fallbackItems: SearchIndexItem[] = [];
-              const seen = new Set<string>();
-              const pushFeedBook = (b: any) => {
-                const doc = b?.content || b;
-                if (!doc?._id || seen.has(String(doc._id))) return;
-                seen.add(String(doc._id));
-                fallbackItems.push({
-                  id: String(doc._id),
-                  kind: "book",
-                  mediaType: doc.type === "audio" ? "audio" : "pdf",
-                  title: String(doc.title || ""),
-                  author: String(doc.author || "READAPT"),
-                  cover: String(doc.cover || ""),
-                  categoryId: String(doc.category?._id || doc.category || ""),
-                  categoryName: typeof doc.category === "object" ? String(doc.category?.name || "") : "",
-                  subCategoryName: "",
-                  forPlan: typeof doc.for === "number" ? doc.for : 0,
-                  likes: typeof doc.likes === "number" ? doc.likes : 0,
-                  duration: typeof doc.duration === "number" ? doc.duration : 0,
-                  total: typeof doc.total === "number" ? doc.total : 0,
-                  chapterCount: 0,
-                  isTrending: Boolean(doc.isTrending),
-                  updatedAt: 0,
-                  shortDesc: String(doc.details || doc.description || "").slice(0, 180),
-                  keywords: "",
-                });
-              };
-              (feed?.trending || []).forEach(pushFeedBook);
-              (feed?.personalized || []).forEach(pushFeedBook);
-              (feed?.available || []).forEach(pushFeedBook);
-              (feed?.series || []).forEach((s: any) => {
-                if (!s?._id) return;
-                fallbackItems.push({
-                  id: String(s._id),
-                  kind: s.type === "framework" ? "framework" : "series",
-                  title: String(s.title || ""),
-                  author: String(s.author || "READAPT"),
-                  cover: String(s.cover || ""),
-                  categoryId: String(s.category?._id || s.category || ""),
-                  categoryName: typeof s.category === "object" ? String(s.category?.name || "") : "",
-                  subCategoryName: "",
-                  forPlan: typeof s.for === "number" ? s.for : 0,
-                  likes: typeof s.joinedCount === "number" ? s.joinedCount : 0,
-                  duration: 0,
-                  total: Array.isArray(s.chapters) ? s.chapters.length : 0,
-                  chapterCount: Array.isArray(s.chapters) ? s.chapters.length : 0,
-                  isTrending: false,
-                  updatedAt: 0,
-                  shortDesc: String(s.description || "").slice(0, 180),
-                  keywords: "",
-                });
-              });
-              if (fallbackItems.length > 0 && isMounted) {
-                setCatalogItems(fallbackItems);
-              }
-            }
-          } catch {}
-        }
-        if (isMounted) setIsLoadingIndex(false);
       }
-    };
+      cachedEtag = rawEtag;
+      cachedTs = rawTs ? Number(rawTs) : 0;
+    } catch {}
 
-    hydrate();
-    return () => {
-      isMounted = false;
-    };
+    const isFresh = !forceRefresh && hasCached && Date.now() - cachedTs < INDEX_TTL_MS;
+    if (isFresh) {
+      isSyncingRef.current = false;
+      return;
+    }
+
+    if (!hasCached && isMountedRef.current) {
+      setIsLoadingIndex(true);
+    }
+
+    try {
+      const res = await api.get("/search-index", {
+        headers: cachedEtag && !forceRefresh ? { "If-None-Match": cachedEtag } : undefined,
+        validateStatus: (status) => status === 200 || status === 304,
+        timeout: 12000,
+      });
+
+      if (!isMountedRef.current) return;
+
+      if (res.status === 304) {
+        AsyncStorage.setItem(SEARCH_INDEX_TS_KEY, String(Date.now())).catch(() => {});
+        setIsLoadingIndex(false);
+        return;
+      }
+
+      const payload: SearchIndexPayload = res?.data;
+      if (
+        payload &&
+        payload.success !== false &&
+        Array.isArray(payload.items) &&
+        payload.items.length > 0
+      ) {
+        setCatalogItems(payload.items);
+        setCategories(Array.isArray(payload.categories) ? payload.categories : []);
+        setIsLoadingIndex(false);
+
+        const nextEtag = res.headers?.etag || res.headers?.ETag;
+        AsyncStorage.setItem(SEARCH_INDEX_CACHE_KEY, JSON.stringify(payload)).catch(() => {});
+        AsyncStorage.setItem(SEARCH_INDEX_TS_KEY, String(Date.now())).catch(() => {});
+        if (nextEtag) {
+          AsyncStorage.setItem(SEARCH_INDEX_ETAG_KEY, String(nextEtag)).catch(() => {});
+        }
+      } else {
+        throw new Error("Invalid or empty search index response");
+      }
+    } catch {
+      // Graceful fallback to cached_feed_data if /search-index is unreachable or not yet deployed
+      if (!hasCached && isMountedRef.current) {
+        try {
+          const rawFeed = await AsyncStorage.getItem("cached_feed_data");
+          if (rawFeed) {
+            const feed = JSON.parse(rawFeed);
+            const fallbackItems: SearchIndexItem[] = [];
+            const seen = new Set<string>();
+            const pushFeedBook = (b: any) => {
+              const doc = b?.content || b;
+              if (!doc?._id || seen.has(String(doc._id))) return;
+              seen.add(String(doc._id));
+              fallbackItems.push({
+                id: String(doc._id),
+                kind: "book",
+                mediaType: doc.type === "audio" ? "audio" : "pdf",
+                title: String(doc.title || ""),
+                author: String(doc.author || "READAPT"),
+                cover: String(doc.cover || ""),
+                categoryId: String(doc.category?._id || doc.category || ""),
+                categoryName: typeof doc.category === "object" ? String(doc.category?.name || "") : "",
+                subCategoryName: "",
+                forPlan: typeof doc.for === "number" ? doc.for : 0,
+                likes: typeof doc.likes === "number" ? doc.likes : 0,
+                duration: typeof doc.duration === "number" ? doc.duration : 0,
+                total: typeof doc.total === "number" ? doc.total : 0,
+                chapterCount: 0,
+                isTrending: Boolean(doc.isTrending),
+                updatedAt: 0,
+                shortDesc: String(doc.details || doc.description || "").slice(0, 180),
+                keywords: "",
+              });
+            };
+            (feed?.trending || []).forEach(pushFeedBook);
+            (feed?.personalized || []).forEach(pushFeedBook);
+            (feed?.available || []).forEach(pushFeedBook);
+            (feed?.series || []).forEach((s: any) => {
+              if (!s?._id) return;
+              fallbackItems.push({
+                id: String(s._id),
+                kind: s.type === "framework" ? "framework" : "series",
+                title: String(s.title || ""),
+                author: String(s.author || "READAPT"),
+                cover: String(s.cover || ""),
+                categoryId: String(s.category?._id || s.category || ""),
+                categoryName: typeof s.category === "object" ? String(s.category?.name || "") : "",
+                subCategoryName: "",
+                forPlan: typeof s.for === "number" ? s.for : 0,
+                likes: typeof s.joinedCount === "number" ? s.joinedCount : 0,
+                duration: 0,
+                total: Array.isArray(s.chapters) ? s.chapters.length : 0,
+                chapterCount: Array.isArray(s.chapters) ? s.chapters.length : 0,
+                isTrending: false,
+                updatedAt: 0,
+                shortDesc: String(s.description || "").slice(0, 180),
+                keywords: "",
+              });
+            });
+            if (fallbackItems.length > 0 && isMountedRef.current) {
+              setCatalogItems(fallbackItems);
+            }
+          }
+        } catch {}
+      }
+      if (isMountedRef.current) setIsLoadingIndex(false);
+    } finally {
+      isSyncingRef.current = false;
+    }
   }, []);
+
+  useEffect(() => {
+    syncCatalog(false);
+  }, [syncCatalog]);
+
+  useFocusEffect(
+    useCallback(() => {
+      if (catalogItems.length === 0) {
+        syncCatalog(true);
+      }
+    }, [catalogItems.length, syncCatalog])
+  );
 
   // Sync initialQuery if route param changes
   useEffect(() => {
@@ -1148,6 +1172,19 @@ export default function SearchExperience({ mode, initialQuery }: SearchExperienc
 
           {isLoadingIndex && catalogItems.length === 0 ? (
             <IndexSyncLoader />
+          ) : catalogItems.length === 0 ? (
+            <View style={styles.emptyStateContainer}>
+              <Text style={styles.emptyTitle}>Catalog unavailable offline</Text>
+              <Text style={styles.emptySubtitle}>
+                Connect to the internet to sync the library catalog for search.
+              </Text>
+              <TouchableOpacity
+                style={styles.resetFilterBtn}
+                activeOpacity={0.8}
+                onPress={() => syncCatalog(true)}>
+                <Text style={styles.resetFilterBtnText}>Retry Sync</Text>
+              </TouchableOpacity>
+            </View>
           ) : searchResults.totalCount === 0 ? (
             /* SMART NO-RESULTS RESCUE */
             <ScrollView
