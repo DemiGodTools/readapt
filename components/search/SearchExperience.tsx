@@ -258,6 +258,7 @@ export default function SearchExperience({ mode, initialQuery }: SearchExperienc
     initialQuery ? "results" : mode === "screen" ? "typing" : "home"
   );
   const [query, setQuery] = useState(initialQuery || "");
+  const [debouncedQuery, setDebouncedQuery] = useState(initialQuery || "");
   const [activeSearchTerm, setActiveSearchTerm] = useState(initialQuery || "");
   const [activeFilter, setActiveFilter] = useState<FilterTab>("All");
   const [freeOnly, setFreeOnly] = useState(false);
@@ -474,11 +475,29 @@ export default function SearchExperience({ mode, initialQuery }: SearchExperienc
     return combined.slice(0, 8);
   }, [categories, trendingBooks]);
 
-  // Live 0ms Typeahead
-  const typeahead = useMemo(
+  // 120ms smart debounce for thumbnail-heavy direct hits (text suggestions remain 0ms)
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (!trimmed) {
+      setDebouncedQuery("");
+      return;
+    }
+    const timer = setTimeout(() => {
+      setDebouncedQuery(trimmed);
+    }, 120);
+    return () => clearTimeout(timer);
+  }, [query]);
+
+  // Live 0ms text typeahead (topics & authors) + 120ms debounced direct-hit cards (2+ chars)
+  const instantTypeahead = useMemo(
     () => getLiveTypeahead(query, catalogItems, categories),
     [query, catalogItems, categories]
   );
+
+  const debouncedDirectHits = useMemo(() => {
+    if (debouncedQuery.trim().length < 2) return [];
+    return getLiveTypeahead(debouncedQuery, catalogItems, categories).directHits;
+  }, [debouncedQuery, catalogItems, categories]);
 
   // Full Scored Search Results
   const searchResults = useMemo(
@@ -986,11 +1005,11 @@ export default function SearchExperience({ mode, initialQuery }: SearchExperienc
               </>
             ) : (
               <>
-                {/* Direct Top Matches */}
-                {typeahead.directHits.length > 0 && (
+                {/* Direct Top Matches (120ms debounced, 2+ chars to prevent thumbnail churn) */}
+                {debouncedDirectHits.length > 0 && (
                   <View style={styles.sectionWrap}>
                     <Text style={styles.typeaheadLabel}>TOP MATCHES</Text>
-                    {typeahead.directHits.map((hit) => (
+                    {debouncedDirectHits.map((hit) => (
                       <TouchableOpacity
                         key={hit.id}
                         style={styles.directHitRow}
@@ -1031,11 +1050,31 @@ export default function SearchExperience({ mode, initialQuery }: SearchExperienc
                   </View>
                 )}
 
+                {/* Instant 0ms Topic & Query Suggestions */}
+                {instantTypeahead.topics.length > 0 && (
+                  <View style={styles.sectionWrap}>
+                    <Text style={styles.typeaheadLabel}>SUGGESTIONS</Text>
+                    {instantTypeahead.topics.map((topic) => (
+                      <TouchableOpacity
+                        key={topic}
+                        style={styles.suggestedItemRow}
+                        activeOpacity={0.65}
+                        onPress={() => handleExecuteSearch(topic)}>
+                        <View style={styles.suggestedItemLeft}>
+                          <SearchIcon color="#64748b" size={16} />
+                          <Text style={styles.suggestedItemText}>{topic}</Text>
+                        </View>
+                        <ChevronRightIcon />
+                      </TouchableOpacity>
+                    ))}
+                  </View>
+                )}
+
                 {/* Authors */}
-                {typeahead.authors.length > 0 && (
+                {instantTypeahead.authors.length > 0 && (
                   <View style={styles.sectionWrap}>
                     <Text style={styles.typeaheadLabel}>AUTHORS</Text>
-                    {typeahead.authors.map((author) => (
+                    {instantTypeahead.authors.map((author) => (
                       <TouchableOpacity
                         key={author}
                         style={styles.suggestedItemRow}
