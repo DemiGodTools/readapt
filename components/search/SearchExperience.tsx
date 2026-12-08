@@ -11,7 +11,6 @@ import {
   Dimensions,
   Vibration,
   BackHandler,
-  Modal,
   Animated,
   Easing,
   Keyboard,
@@ -37,7 +36,6 @@ import {
   SearchIndexItem,
   SearchIndexPayload,
   ScoredSearchItem,
-  SortOption,
   getLiveTypeahead,
   runSearchQuery,
 } from "../../lib/searchEngine";
@@ -75,13 +73,6 @@ const FALLBACK_POPULAR = [
 
 const FILTER_TABS = ["All", "Books", "Audio", "Series", "Frameworks"] as const;
 type FilterTab = (typeof FILTER_TABS)[number];
-
-const SORT_OPTIONS: { key: SortOption; label: string; desc: string }[] = [
-  { key: "relevance", label: "Relevance", desc: "Best match for your search" },
-  { key: "popular", label: "Most Popular", desc: "Highest liked & joined" },
-  { key: "newest", label: "Newest First", desc: "Recently added or updated" },
-  { key: "quickest", label: "Quickest", desc: "Shortest read or listen time" },
-];
 
 const getOptimizedThumb = (url?: string, width = 180, height = 260): string => {
   if (!url) {
@@ -147,12 +138,6 @@ const ClockIcon = () => (
 const ChevronRightIcon = () => (
   <Svg width={18} height={18} viewBox="0 0 24 24" fill="none">
     <Path d="M9 18L15 12L9 6" stroke="#64748b" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" />
-  </Svg>
-);
-
-const ChevronDownIcon = () => (
-  <Svg width={14} height={14} viewBox="0 0 24 24" fill="none">
-    <Path d="M6 9L12 15L18 9" stroke="#9ca3af" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" />
   </Svg>
 );
 
@@ -261,9 +246,6 @@ export default function SearchExperience({ mode, initialQuery }: SearchExperienc
   const [debouncedQuery, setDebouncedQuery] = useState(initialQuery || "");
   const [activeSearchTerm, setActiveSearchTerm] = useState(initialQuery || "");
   const [activeFilter, setActiveFilter] = useState<FilterTab>("All");
-  const [freeOnly, setFreeOnly] = useState(false);
-  const [sortBy, setSortBy] = useState<SortOption>("relevance");
-  const [sortModalVisible, setSortModalVisible] = useState(false);
 
   const [catalogItems, setCatalogItems] = useState<SearchIndexItem[]>([]);
   const [categories, setCategories] = useState<SearchIndexCategory[]>([]);
@@ -362,7 +344,12 @@ export default function SearchExperience({ mode, initialQuery }: SearchExperienc
         }
 
         const payload: SearchIndexPayload = res?.data;
-        if (payload && Array.isArray(payload.items)) {
+        if (
+          payload &&
+          payload.success !== false &&
+          Array.isArray(payload.items) &&
+          payload.items.length > 0
+        ) {
           setCatalogItems(payload.items);
           setCategories(Array.isArray(payload.categories) ? payload.categories : []);
           setIsLoadingIndex(false);
@@ -373,6 +360,8 @@ export default function SearchExperience({ mode, initialQuery }: SearchExperienc
           if (nextEtag) {
             AsyncStorage.setItem(SEARCH_INDEX_ETAG_KEY, String(nextEtag)).catch(() => {});
           }
+        } else {
+          throw new Error("Invalid or empty search index response");
         }
       } catch {
         // Graceful fallback to cached_feed_data if /search-index is unreachable or not yet deployed
@@ -501,8 +490,8 @@ export default function SearchExperience({ mode, initialQuery }: SearchExperienc
 
   // Full Scored Search Results
   const searchResults = useMemo(
-    () => runSearchQuery(activeSearchTerm, catalogItems, { freeOnly, sortBy }),
-    [activeSearchTerm, catalogItems, freeOnly, sortBy]
+    () => runSearchQuery(activeSearchTerm, catalogItems, { sortBy: "relevance" }),
+    [activeSearchTerm, catalogItems]
   );
 
   // Active tab filtered items
@@ -548,7 +537,7 @@ export default function SearchExperience({ mode, initialQuery }: SearchExperienc
       Keyboard.dismiss();
       setViewMode("results");
 
-      const res = runSearchQuery(clean, catalogItems, { freeOnly, sortBy });
+      const res = runSearchQuery(clean, catalogItems, { sortBy: "relevance" });
       trackEvent("search_performed", {
         query: clean.slice(0, 80),
         results_count: res.totalCount,
@@ -557,7 +546,7 @@ export default function SearchExperience({ mode, initialQuery }: SearchExperienc
         trackEvent("search_zero_results", { query: clean.slice(0, 80) });
       }
     },
-    [catalogItems, freeOnly, saveRecentSearch, sortBy]
+    [catalogItems, saveRecentSearch]
   );
 
   const handleOpenItem = useCallback(
@@ -617,11 +606,12 @@ export default function SearchExperience({ mode, initialQuery }: SearchExperienc
 
   const handleRequestBook = useCallback(() => {
     const clean = activeSearchTerm.trim();
-    if (!clean || requestedQueries[clean]) return;
+    const key = clean.toLowerCase();
+    if (!clean || requestedQueries[key]) return;
     try {
       Vibration.vibrate(8);
     } catch {}
-    setRequestedQueries((prev) => ({ ...prev, [clean]: true }));
+    setRequestedQueries((prev) => ({ ...prev, [key]: true }));
     trackEvent("book_request", { query: clean.slice(0, 80) });
     showToast({ title: `Requested "${clean}" — we'll look into adding it!` });
   }, [activeSearchTerm, requestedQueries, showToast]);
@@ -630,10 +620,6 @@ export default function SearchExperience({ mode, initialQuery }: SearchExperienc
   useFocusEffect(
     useCallback(() => {
       const onBackPress = () => {
-        if (sortModalVisible) {
-          setSortModalVisible(false);
-          return true;
-        }
         if (viewMode === "results") {
           setViewMode("typing");
           return true;
@@ -650,7 +636,7 @@ export default function SearchExperience({ mode, initialQuery }: SearchExperienc
       };
       const sub = BackHandler.addEventListener("hardwareBackPress", onBackPress);
       return () => sub.remove();
-    }, [mode, navigation, sortModalVisible, viewMode])
+    }, [mode, navigation, viewMode])
   );
 
   const handleHeaderBack = () => {
@@ -668,7 +654,6 @@ export default function SearchExperience({ mode, initialQuery }: SearchExperienc
     }
   };
 
-  const activeSortLabel = SORT_OPTIONS.find((s) => s.key === sortBy)?.label || "Relevance";
   const bottomPad = mode === "tab" ? insets.bottom + 90 : insets.bottom + 40;
 
   const renderBookCard = (item: SearchIndexItem, idx: number, fromSearch = false) => {
@@ -1109,7 +1094,7 @@ export default function SearchExperience({ mode, initialQuery }: SearchExperienc
           {viewMode === "results" && (
             <>
 
-          {/* Filter Chips Row with Live Counts + Free Only Toggle */}
+          {/* Filter Chips Row with Live Counts */}
           <View style={styles.filterChipsRow}>
             <ScrollView
               horizontal
@@ -1143,30 +1128,12 @@ export default function SearchExperience({ mode, initialQuery }: SearchExperienc
                   </TouchableOpacity>
                 );
               })}
-
-              <TouchableOpacity
-                style={[styles.filterTabPill, freeOnly && styles.freeToggleActive]}
-                activeOpacity={0.75}
-                onPress={() => {
-                  try {
-                    Vibration.vibrate(6);
-                  } catch {}
-                  setFreeOnly((v) => !v);
-                }}>
-                <Text
-                  style={[
-                    styles.filterTabPillText,
-                    freeOnly && styles.freeToggleTextActive,
-                  ]}>
-                  Free Only
-                </Text>
-              </TouchableOpacity>
             </ScrollView>
           </View>
 
-          {/* Meta Bar + Working Sort Button */}
+          {/* Results Meta Bar */}
           <View style={styles.resultsMetaBar}>
-            <View style={{ flex: 1, paddingRight: 8 }}>
+            <View style={{ flex: 1 }}>
               <Text style={styles.resultsCountText} numberOfLines={1}>
                 {searchResults.totalCount}{" "}
                 {searchResults.totalCount === 1 ? "result" : "results"} for "{activeSearchTerm}"
@@ -1177,19 +1144,6 @@ export default function SearchExperience({ mode, initialQuery }: SearchExperienc
                 </Text>
               )}
             </View>
-
-            <TouchableOpacity
-              style={styles.sortSelector}
-              activeOpacity={0.75}
-              onPress={() => {
-                try {
-                  Vibration.vibrate(6);
-                } catch {}
-                setSortModalVisible(true);
-              }}>
-              <Text style={styles.sortSelectorText}>Sort: {activeSortLabel}</Text>
-              <ChevronDownIcon />
-            </TouchableOpacity>
           </View>
 
           {isLoadingIndex && catalogItems.length === 0 ? (
@@ -1213,13 +1167,13 @@ export default function SearchExperience({ mode, initialQuery }: SearchExperienc
                 <TouchableOpacity
                   style={[
                     styles.requestBookBtn,
-                    requestedQueries[activeSearchTerm.trim()] && styles.requestBookBtnDone,
+                    requestedQueries[activeSearchTerm.trim().toLowerCase()] && styles.requestBookBtnDone,
                   ]}
                   activeOpacity={0.8}
-                  disabled={Boolean(requestedQueries[activeSearchTerm.trim()])}
+                  disabled={Boolean(requestedQueries[activeSearchTerm.trim().toLowerCase()])}
                   onPress={handleRequestBook}>
                   <Text style={styles.requestBookBtnText}>
-                    {requestedQueries[activeSearchTerm.trim()]
+                    {requestedQueries[activeSearchTerm.trim().toLowerCase()]
                       ? "✓ Request Logged"
                       : `Request "${activeSearchTerm.trim()}"`}
                   </Text>
@@ -1263,7 +1217,6 @@ export default function SearchExperience({ mode, initialQuery }: SearchExperienc
                 style={styles.resetFilterBtn}
                 activeOpacity={0.8}
                 onPress={() => {
-                  setFreeOnly(false);
                   setActiveFilter("All");
                 }}>
                 <Text style={styles.resetFilterBtnText}>
@@ -1337,47 +1290,6 @@ export default function SearchExperience({ mode, initialQuery }: SearchExperienc
           )}
         </View>
       )}
-
-      {/* SORT MODAL */}
-      <Modal
-        visible={sortModalVisible}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setSortModalVisible(false)}>
-        <Pressable style={styles.modalBackdrop} onPress={() => setSortModalVisible(false)}>
-          <Pressable style={styles.modalSheet} onPress={() => {}}>
-            <Text style={styles.modalTitle}>Sort Results By</Text>
-            {SORT_OPTIONS.map((opt) => {
-              const selected = sortBy === opt.key;
-              return (
-                <TouchableOpacity
-                  key={opt.key}
-                  style={[styles.modalOption, selected && styles.modalOptionActive]}
-                  activeOpacity={0.75}
-                  onPress={() => {
-                    try {
-                      Vibration.vibrate(6);
-                    } catch {}
-                    setSortBy(opt.key);
-                    setSortModalVisible(false);
-                  }}>
-                  <View>
-                    <Text
-                      style={[
-                        styles.modalOptionTitle,
-                        selected && styles.modalOptionTitleActive,
-                      ]}>
-                      {opt.label}
-                    </Text>
-                    <Text style={styles.modalOptionDesc}>{opt.desc}</Text>
-                  </View>
-                  {selected && <Text style={styles.modalCheck}>✓</Text>}
-                </TouchableOpacity>
-              );
-            })}
-          </Pressable>
-        </Pressable>
-      </Modal>
     </View>
   );
 }
@@ -1568,11 +1480,6 @@ const styles = StyleSheet.create({
   filterTabPillDimmed: { opacity: 0.5 },
   filterTabPillText: { fontSize: 13, fontWeight: "600", color: "#cbd5e1" },
   filterTabPillTextActive: { color: "#0f172a" },
-  freeToggleActive: {
-    backgroundColor: "rgba(56, 189, 248, 0.16)",
-    borderColor: "#38bdf8",
-  },
-  freeToggleTextActive: { color: "#38bdf8" },
   resultsMetaBar: {
     flexDirection: "row",
     alignItems: "center",
@@ -1582,18 +1489,6 @@ const styles = StyleSheet.create({
   },
   resultsCountText: { fontSize: 13, color: "#94a3b8", fontWeight: "500" },
   fuzzyNoteText: { fontSize: 11.5, color: "#2dd4bf", marginTop: 2 },
-  sortSelector: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 5,
-    backgroundColor: "#181e2c",
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 14,
-    borderWidth: 1,
-    borderColor: "rgba(255, 255, 255, 0.08)",
-  },
-  sortSelectorText: { fontSize: 12.5, color: "#e2e8f0", fontWeight: "600" },
   resultsScrollContent: { paddingHorizontal: HORIZONTAL_PADDING, paddingTop: 4 },
   resultsSection: { marginBottom: 24 },
   gridHeaderTitle: { fontSize: 16, fontWeight: "700", color: "#ffffff", marginBottom: 12 },
@@ -1701,33 +1596,4 @@ const styles = StyleSheet.create({
   resetFilterBtnText: { fontSize: 13.5, fontWeight: "700", color: "#0f172a" },
   rescueSection: { marginTop: 10, marginBottom: 22 },
   rescueHeading: { fontSize: 15, fontWeight: "700", color: "#ffffff", marginBottom: 12 },
-  modalBackdrop: {
-    flex: 1,
-    backgroundColor: "rgba(0, 0, 0, 0.65)",
-    justifyContent: "flex-end",
-  },
-  modalSheet: {
-    backgroundColor: "#131927",
-    borderTopLeftRadius: 22,
-    borderTopRightRadius: 22,
-    padding: 20,
-    paddingBottom: 32,
-    borderTopWidth: 1,
-    borderColor: "rgba(255, 255, 255, 0.08)",
-  },
-  modalTitle: { fontSize: 17, fontWeight: "700", color: "#ffffff", marginBottom: 14 },
-  modalOption: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    paddingVertical: 13,
-    paddingHorizontal: 14,
-    borderRadius: 12,
-    marginBottom: 6,
-  },
-  modalOptionActive: { backgroundColor: "rgba(45, 212, 191, 0.12)" },
-  modalOptionTitle: { fontSize: 15, fontWeight: "600", color: "#e2e8f0" },
-  modalOptionTitleActive: { color: "#2dd4bf" },
-  modalOptionDesc: { fontSize: 12, color: "#94a3b8", marginTop: 2 },
-  modalCheck: { fontSize: 16, fontWeight: "700", color: "#2dd4bf" },
 });
