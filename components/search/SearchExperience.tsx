@@ -37,6 +37,7 @@ import {
   SearchIndexPayload,
   ScoredSearchItem,
   getLiveTypeahead,
+  prepareSearchIndex,
   runSearchQuery,
 } from "../../lib/searchEngine";
 
@@ -487,7 +488,13 @@ export default function SearchExperience({ mode, initialQuery }: SearchExperienc
     return combined.slice(0, 8);
   }, [categories, trendingBooks]);
 
-  // 120ms smart debounce for thumbnail-heavy direct hits (text suggestions remain 0ms)
+  // Pre-compute normalized tokens, stems, and phonetics ONCE per catalog sync (<1ms search on low-end devices)
+  const preparedCatalog = useMemo(
+    () => prepareSearchIndex(catalogItems),
+    [catalogItems]
+  );
+
+  // 90ms debounce for typeahead so rapid backspace/typing never blocks TextInput on JS thread
   useEffect(() => {
     const trimmed = query.trim();
     if (!trimmed) {
@@ -496,25 +503,24 @@ export default function SearchExperience({ mode, initialQuery }: SearchExperienc
     }
     const timer = setTimeout(() => {
       setDebouncedQuery(trimmed);
-    }, 120);
+    }, 90);
     return () => clearTimeout(timer);
   }, [query]);
 
-  // Live 0ms text typeahead (topics & authors) + 120ms debounced direct-hit cards (2+ chars)
-  const instantTypeahead = useMemo(
-    () => getLiveTypeahead(query, catalogItems, categories),
-    [query, catalogItems, categories]
+  const typeahead = useMemo(
+    () => getLiveTypeahead(debouncedQuery, preparedCatalog, categories),
+    [debouncedQuery, preparedCatalog, categories]
   );
 
   const debouncedDirectHits = useMemo(() => {
     if (debouncedQuery.trim().length < 2) return [];
-    return getLiveTypeahead(debouncedQuery, catalogItems, categories).directHits;
-  }, [debouncedQuery, catalogItems, categories]);
+    return typeahead.directHits;
+  }, [debouncedQuery, typeahead.directHits]);
 
   // Full Scored Search Results
   const searchResults = useMemo(
-    () => runSearchQuery(activeSearchTerm, catalogItems, { sortBy: "relevance" }),
-    [activeSearchTerm, catalogItems]
+    () => runSearchQuery(activeSearchTerm, preparedCatalog, { sortBy: "relevance" }),
+    [activeSearchTerm, preparedCatalog]
   );
 
   // Active tab filtered items
@@ -560,7 +566,7 @@ export default function SearchExperience({ mode, initialQuery }: SearchExperienc
       Keyboard.dismiss();
       setViewMode("results");
 
-      const res = runSearchQuery(clean, catalogItems, { sortBy: "relevance" });
+      const res = runSearchQuery(clean, preparedCatalog, { sortBy: "relevance" });
       trackEvent("search_performed", {
         query: clean.slice(0, 80),
         results_count: res.totalCount,
@@ -569,7 +575,7 @@ export default function SearchExperience({ mode, initialQuery }: SearchExperienc
         trackEvent("search_zero_results", { query: clean.slice(0, 80) });
       }
     },
-    [catalogItems, saveRecentSearch]
+    [catalogItems.length, preparedCatalog, saveRecentSearch]
   );
 
   const handleOpenItem = useCallback(
@@ -639,6 +645,8 @@ export default function SearchExperience({ mode, initialQuery }: SearchExperienc
           if (mode === "screen") {
             navigation.goBack();
           } else {
+            setQuery("");
+            setDebouncedQuery("");
             setViewMode("home");
           }
           return true;
@@ -660,6 +668,8 @@ export default function SearchExperience({ mode, initialQuery }: SearchExperienc
       if (mode === "screen") {
         navigation.goBack();
       } else {
+        setQuery("");
+        setDebouncedQuery("");
         setViewMode("home");
       }
     }
@@ -754,6 +764,8 @@ export default function SearchExperience({ mode, initialQuery }: SearchExperienc
               try {
                 Vibration.vibrate(6);
               } catch {}
+              setQuery("");
+              setDebouncedQuery("");
               setViewMode("typing");
             }}>
             <SearchIcon color="#9ca3af" size={19} />
@@ -924,12 +936,16 @@ export default function SearchExperience({ mode, initialQuery }: SearchExperienc
                 autoFocus={viewMode === "typing"}
                 returnKeyType="search"
                 autoCapitalize="none"
+                autoCorrect={false}
+                autoComplete="off"
+                spellCheck={false}
                 onSubmitEditing={() => handleExecuteSearch(query)}
               />
               {query.length > 0 && (
                 <TouchableOpacity
                   onPress={() => {
                     setQuery("");
+                    setDebouncedQuery("");
                     setViewMode("typing");
                     inputRef.current?.focus();
                   }}
@@ -1046,11 +1062,11 @@ export default function SearchExperience({ mode, initialQuery }: SearchExperienc
                   </View>
                 )}
 
-                {/* Instant 0ms Topic & Query Suggestions */}
-                {instantTypeahead.topics.length > 0 && (
+                {/* Instant Topic & Query Suggestions */}
+                {typeahead.topics.length > 0 && (
                   <View style={styles.sectionWrap}>
                     <Text style={styles.typeaheadLabel}>SUGGESTIONS</Text>
-                    {instantTypeahead.topics.map((topic) => (
+                    {typeahead.topics.map((topic) => (
                       <TouchableOpacity
                         key={topic}
                         style={styles.suggestedItemRow}
@@ -1067,10 +1083,10 @@ export default function SearchExperience({ mode, initialQuery }: SearchExperienc
                 )}
 
                 {/* Authors */}
-                {instantTypeahead.authors.length > 0 && (
+                {typeahead.authors.length > 0 && (
                   <View style={styles.sectionWrap}>
                     <Text style={styles.typeaheadLabel}>AUTHORS</Text>
-                    {instantTypeahead.authors.map((author) => (
+                    {typeahead.authors.map((author) => (
                       <TouchableOpacity
                         key={author}
                         style={styles.suggestedItemRow}

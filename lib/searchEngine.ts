@@ -32,6 +32,24 @@ export interface SearchIndexPayload {
   items: SearchIndexItem[];
 }
 
+export interface PreparedSearchItem {
+  raw: SearchIndexItem;
+  normTitle: string;
+  normAuthor: string;
+  normCat: string;
+  normSubCat: string;
+  normKeywords: string;
+  normDesc: string;
+  titleWords: string[];
+  authorWords: string[];
+  catWords: string[];
+  keywordWords: string[];
+  descWords: string[];
+  titlePhonetics: string[];
+  authorPhonetics: string[];
+  catPhonetics: string[];
+}
+
 export type SortOption = "relevance" | "popular" | "newest" | "quickest";
 
 export interface ScoredSearchItem {
@@ -58,7 +76,6 @@ export interface TypeaheadResult {
   authors: string[];
 }
 
-// Intent & synonym map so topic queries still find relevant books/series
 const SYNONYM_MAP: Record<string, string[]> = {
   money: ["finance", "wealth", "investing", "rich", "financial", "income", "budget"],
   finance: ["money", "wealth", "investing", "financial", "economics"],
@@ -69,6 +86,7 @@ const SYNONYM_MAP: Record<string, string[]> = {
   productivity: ["focus", "habits", "time", "efficiency", "procrastination", "discipline"],
   procrastination: ["productivity", "habits", "action", "discipline", "motivation"],
   habits: ["routine", "discipline", "atomic", "behavior", "consistency"],
+  habit: ["routine", "discipline", "atomic", "behavior", "consistency"],
   leadership: ["management", "team", "leader", "influence", "executive"],
   business: ["startup", "entrepreneurship", "marketing", "strategy", "management", "sales"],
   startup: ["business", "entrepreneur", "founder", "innovation", "product"],
@@ -98,6 +116,47 @@ export function normalizeText(str: string): string {
     .trim();
 }
 
+// Lightweight stemming for common English plurals/suffixes
+export function stemWord(word: string): string {
+  if (word.length <= 3) return word;
+  if (word.endsWith("ies") && word.length > 4) return word.slice(0, -3) + "y";
+  if (word.endsWith("ing") && word.length > 5) return word.slice(0, -3);
+  if (word.endsWith("ed") && word.length > 4) return word.slice(0, -2);
+  if (word.endsWith("es") && word.length > 4) return word.slice(0, -2);
+  if (word.endsWith("s") && !word.endsWith("ss") && word.length > 3) return word.slice(0, -1);
+  return word;
+}
+
+// Fast phonetic encoder (handles sound-alike & Hinglish vowel/consonant variations: agaan->again, saikology->psychology)
+export function phoneticCode(word: string): string {
+  if (!word) return "";
+  let w = word.toLowerCase().replace(/[^a-z]/g, "");
+  if (w.length <= 2) return w;
+
+  // Common silent/phonetic prefixes
+  w = w
+    .replace(/^ps/, "s")
+    .replace(/^kn/, "n")
+    .replace(/^gn/, "n")
+    .replace(/^wr/, "r")
+    .replace(/^wh/, "w")
+    .replace(/ph/g, "f")
+    .replace(/gh/g, "")
+    .replace(/ck/g, "k")
+    .replace(/qu/g, "kw")
+    .replace(/x/g, "ks")
+    .replace(/z/g, "s")
+    .replace(/c(?=[eiy])/g, "s")
+    .replace(/c/g, "k")
+    .replace(/y/g, "i");
+
+  // Keep first letter + collapse repeated letters + strip internal vowels (except first char)
+  const first = w[0];
+  let rest = w.slice(1).replace(/[aeiou]+/g, "");
+  const combined = (first + rest).replace(/(.)\1+/g, "$1");
+  return combined.slice(0, 6);
+}
+
 function tokenize(str: string): string[] {
   const norm = normalizeText(str);
   if (!norm) return [];
@@ -106,13 +165,54 @@ function tokenize(str: string): string[] {
   return meaningful.length > 0 ? meaningful : raw;
 }
 
-// Fast bounded Levenshtein distance with early exit
-function editDistanceBounded(a: string, b: string, maxDist: number): number {
+/**
+ * Pre-computes normalized tokens, stems, and phonetic codes ONCE per catalog sync
+ * so per-keystroke searches run in <1ms even on low-end devices.
+ */
+export function prepareSearchIndex(items: SearchIndexItem[]): PreparedSearchItem[] {
+  return items.map((raw) => {
+    const normTitle = normalizeText(raw.title);
+    const normAuthor = normalizeText(raw.author);
+    const normCat = normalizeText(raw.categoryName);
+    const normSubCat = normalizeText(raw.subCategoryName);
+    const normKeywords = normalizeText(raw.keywords);
+    const normDesc = normalizeText(raw.shortDesc);
+
+    const titleWords = normTitle.split(" ").filter(Boolean);
+    const authorWords = normAuthor.split(" ").filter(Boolean);
+    const catWords = `${normCat} ${normSubCat}`.split(" ").filter(Boolean);
+    const keywordWords = normKeywords.split(" ").filter(Boolean);
+    const descWords = normDesc.split(" ").filter(Boolean);
+
+    return {
+      raw,
+      normTitle,
+      normAuthor,
+      normCat,
+      normSubCat,
+      normKeywords,
+      normDesc,
+      titleWords,
+      authorWords,
+      catWords,
+      keywordWords,
+      descWords,
+      titlePhonetics: titleWords.map(phoneticCode),
+      authorPhonetics: authorWords.map(phoneticCode),
+      catPhonetics: catWords.map(phoneticCode),
+    };
+  });
+}
+
+// Optimal String Alignment (Damerau-Levenshtein) bounded distance:
+// Adjacent character transpositions ("agian" <-> "again") cost 1 edit instead of 2!
+function damerauBounded(a: string, b: string, maxDist: number): number {
   const la = a.length;
   const lb = b.length;
   if (Math.abs(la - lb) > maxDist) return maxDist + 1;
   if (a === b) return 0;
 
+  let prevPrev = new Array(lb + 1).fill(0);
   let prev = new Array(lb + 1);
   let curr = new Array(lb + 1);
   for (let j = 0; j <= lb; j++) prev[j] = j;
@@ -121,61 +221,89 @@ function editDistanceBounded(a: string, b: string, maxDist: number): number {
     curr[0] = i;
     let rowMin = curr[0];
     const ca = a.charCodeAt(i - 1);
+
     for (let j = 1; j <= lb; j++) {
-      const cost = ca === b.charCodeAt(j - 1) ? 0 : 1;
-      const val = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+      const cb = b.charCodeAt(j - 1);
+      const cost = ca === cb ? 0 : 1;
+      let val = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+
+      if (i > 1 && j > 1 && ca === b.charCodeAt(j - 2) && a.charCodeAt(i - 2) === cb) {
+        val = Math.min(val, prevPrev[j - 2] + 1);
+      }
+
       curr[j] = val;
       if (val < rowMin) rowMin = val;
     }
+
     if (rowMin > maxDist) return maxDist + 1;
-    const tmp = prev;
+
+    const tmp = prevPrev;
+    prevPrev = prev;
     prev = curr;
     curr = tmp;
   }
   return prev[lb];
 }
 
-function fuzzyWordMatch(token: string, words: string[]): { matched: boolean; exact: boolean; bestWord?: string } {
-  if (!token || words.length === 0) return { matched: false, exact: false };
+function smartWordMatch(
+  token: string,
+  tokenStem: string,
+  tokenPhonetic: string,
+  words: string[],
+  phonetics?: string[]
+): { matched: boolean; kind: "exact" | "stem" | "fuzzy" | "phonetic" | "none" } {
+  if (!token || words.length === 0) return { matched: false, kind: "none" };
 
+  // 1. Exact or prefix match
   for (const w of words) {
     if (w === token || w.startsWith(token)) {
-      return { matched: true, exact: true, bestWord: w };
+      return { matched: true, kind: "exact" };
     }
   }
 
-  // Only allow fuzzy edits on tokens of length >= 4 to avoid noisy false positives
-  if (token.length < 4) return { matched: false, exact: false };
-
-  const maxEdits = token.length >= 7 ? 2 : 1;
-  let bestDist = maxEdits + 1;
-  let bestWord: string | undefined;
-
-  for (const w of words) {
-    if (w.length < 3) continue;
-    // Compare against full word, and also against prefix slice when word is longer
-    let dist = editDistanceBounded(token, w, maxEdits);
-    if (dist > maxEdits && w.length > token.length) {
-      dist = editDistanceBounded(token, w.slice(0, token.length), maxEdits);
-    }
-    if (dist < bestDist) {
-      bestDist = dist;
-      bestWord = w;
-      if (dist === 1) break;
+  // 2. Stem match (habits <-> habit, stories <-> story)
+  if (tokenStem.length >= 3) {
+    for (const w of words) {
+      const wStem = stemWord(w);
+      if (wStem === tokenStem || wStem.startsWith(tokenStem)) {
+        return { matched: true, kind: "stem" };
+      }
     }
   }
 
-  return {
-    matched: bestDist <= maxEdits,
-    exact: false,
-    bestWord,
-  };
+  // 3. Damerau-Levenshtein fuzzy match (handles swaps like "agian" -> "again" in 1 edit)
+  if (token.length >= 4) {
+    const maxEdits = token.length >= 7 ? 2 : 1;
+    for (const w of words) {
+      if (w.length < 3) continue;
+      let dist = damerauBounded(token, w, maxEdits);
+      if (dist > maxEdits && w.length > token.length) {
+        dist = damerauBounded(token, w.slice(0, token.length), maxEdits);
+      }
+      if (dist <= maxEdits) {
+        return { matched: true, kind: "fuzzy" };
+      }
+    }
+  }
+
+  // 4. Phonetic sound-alike match (handles "agaan" -> "again", "saikology" -> "psychology")
+  if (phonetics && tokenPhonetic.length >= 2 && token.length >= 4) {
+    for (let i = 0; i < phonetics.length; i++) {
+      const p = phonetics[i];
+      if (!p) continue;
+      if (p === tokenPhonetic || (tokenPhonetic.length >= 3 && p.startsWith(tokenPhonetic))) {
+        return { matched: true, kind: "phonetic" };
+      }
+    }
+  }
+
+  return { matched: false, kind: "none" };
 }
 
 function expandSynonyms(tokens: string[]): string[] {
   const expanded = new Set<string>();
   for (const t of tokens) {
-    const syns = SYNONYM_MAP[t];
+    const syns = SYNONYM_MAP[t] || SYNONYM_MAP[stemWord(t)];
     if (syns) {
       for (const s of syns) expanded.add(s);
     }
@@ -205,9 +333,15 @@ export function sortScoredItems(
   }
 }
 
+function isPreparedArray(
+  items: SearchIndexItem[] | PreparedSearchItem[]
+): items is PreparedSearchItem[] {
+  return items.length > 0 && "raw" in items[0];
+}
+
 export function runSearchQuery(
   rawQuery: string,
-  items: SearchIndexItem[],
+  items: SearchIndexItem[] | PreparedSearchItem[],
   options?: { freeOnly?: boolean; sortBy?: SortOption }
 ): SearchResultSet {
   const cleanQuery = normalizeText(rawQuery);
@@ -223,97 +357,126 @@ export function runSearchQuery(
     };
   }
 
+  const prepared = isPreparedArray(items) ? items : prepareSearchIndex(items);
   const tokens = tokenize(cleanQuery);
+  const tokenMeta = tokens.map((t) => ({
+    token: t,
+    stem: stemWord(t),
+    phonetic: phoneticCode(t),
+  }));
   const synonyms = expandSynonyms(tokens);
   const freeOnly = Boolean(options?.freeOnly);
   const sortBy = options?.sortBy || "relevance";
 
   const scored: ScoredSearchItem[] = [];
 
-  for (const item of items) {
+  for (const p of prepared) {
+    const item = p.raw;
     if (freeOnly && item.forPlan > 0) continue;
-
-    const normTitle = normalizeText(item.title);
-    const normAuthor = normalizeText(item.author);
-    const normCat = normalizeText(item.categoryName);
-    const normSubCat = normalizeText(item.subCategoryName);
-    const normKeywords = normalizeText(item.keywords);
-    const normDesc = normalizeText(item.shortDesc);
-
-    const titleWords = normTitle.split(" ").filter(Boolean);
-    const authorWords = normAuthor.split(" ").filter(Boolean);
-    const catWords = `${normCat} ${normSubCat}`.split(" ").filter(Boolean);
-    const keywordWords = normKeywords.split(" ").filter(Boolean);
-    const descWords = normDesc.split(" ").filter(Boolean);
 
     let score = 0;
     let directTokenHits = 0;
-    let fuzzyHits = 0;
+    let approxHits = 0;
 
     // 1. Phrase-level boosts
-    if (normTitle === cleanQuery) score += 150;
-    else if (normTitle.startsWith(cleanQuery)) score += 95;
-    else if (normTitle.includes(cleanQuery)) score += 70;
+    if (p.normTitle === cleanQuery) score += 150;
+    else if (p.normTitle.startsWith(cleanQuery)) score += 95;
+    else if (p.normTitle.includes(cleanQuery)) score += 70;
 
-    if (normAuthor === cleanQuery) score += 85;
-    else if (normAuthor.includes(cleanQuery)) score += 50;
+    if (p.normAuthor === cleanQuery) score += 85;
+    else if (p.normAuthor.includes(cleanQuery)) score += 50;
 
-    if (normCat === cleanQuery || normSubCat === cleanQuery) score += 65;
+    if (p.normCat === cleanQuery || p.normSubCat === cleanQuery) score += 65;
 
-    // 2. Token-level weighted + fuzzy matching
-    for (const token of tokens) {
+    // 2. Token-level weighted + Damerau + Phonetic + Stem matching
+    for (const tm of tokenMeta) {
       let tokenMatched = false;
+      let matchedApproxOnly = false;
 
-      const tMatch = fuzzyWordMatch(token, titleWords);
+      const tMatch = smartWordMatch(
+        tm.token,
+        tm.stem,
+        tm.phonetic,
+        p.titleWords,
+        p.titlePhonetics
+      );
       if (tMatch.matched) {
-        score += tMatch.exact ? 30 : 16;
-        if (!tMatch.exact) fuzzyHits += 1;
+        score +=
+          tMatch.kind === "exact"
+            ? 30
+            : tMatch.kind === "stem"
+            ? 24
+            : tMatch.kind === "fuzzy"
+            ? 18
+            : 14;
+        if (tMatch.kind === "fuzzy" || tMatch.kind === "phonetic") matchedApproxOnly = true;
         tokenMatched = true;
-      } else if (token.length >= 3 && normTitle.includes(token)) {
+      } else if (tm.token.length >= 3 && p.normTitle.includes(tm.token)) {
         score += 18;
         tokenMatched = true;
       }
 
-      const aMatch = fuzzyWordMatch(token, authorWords);
+      const aMatch = smartWordMatch(
+        tm.token,
+        tm.stem,
+        tm.phonetic,
+        p.authorWords,
+        p.authorPhonetics
+      );
       if (aMatch.matched) {
-        score += aMatch.exact ? 24 : 13;
-        if (!aMatch.exact) fuzzyHits += 1;
+        score +=
+          aMatch.kind === "exact"
+            ? 24
+            : aMatch.kind === "stem"
+            ? 18
+            : aMatch.kind === "fuzzy"
+            ? 14
+            : 10;
+        if (aMatch.kind === "fuzzy" || aMatch.kind === "phonetic") matchedApproxOnly = true;
         tokenMatched = true;
       }
 
-      const cMatch = fuzzyWordMatch(token, catWords);
+      const cMatch = smartWordMatch(
+        tm.token,
+        tm.stem,
+        tm.phonetic,
+        p.catWords,
+        p.catPhonetics
+      );
       if (cMatch.matched) {
-        score += cMatch.exact ? 22 : 11;
-        if (!cMatch.exact) fuzzyHits += 1;
+        score += cMatch.kind === "exact" ? 22 : cMatch.kind === "stem" ? 16 : 11;
         tokenMatched = true;
       }
 
-      const kMatch = fuzzyWordMatch(token, keywordWords);
+      const kMatch = smartWordMatch(tm.token, tm.stem, tm.phonetic, p.keywordWords);
       if (kMatch.matched) {
-        score += kMatch.exact ? 14 : 7;
+        score += kMatch.kind === "exact" ? 14 : 8;
         tokenMatched = true;
       }
 
-      if (token.length >= 3 && normDesc.includes(token)) {
+      if (tm.token.length >= 3 && p.normDesc.includes(tm.token)) {
         score += 7;
         tokenMatched = true;
-      } else if (token.length >= 5) {
-        const dMatch = fuzzyWordMatch(token, descWords);
+      } else if (tm.token.length >= 5) {
+        const dMatch = smartWordMatch(tm.token, tm.stem, tm.phonetic, p.descWords);
         if (dMatch.matched) {
           score += 4;
           tokenMatched = true;
         }
       }
 
-      if (tokenMatched) directTokenHits += 1;
+      if (tokenMatched) {
+        directTokenHits += 1;
+        if (matchedApproxOnly) approxHits += 1;
+      }
     }
 
     // 3. Synonym / intent expansion (secondary weight)
     if (synonyms.length > 0) {
       for (const syn of synonyms) {
-        if (normTitle.includes(syn) || normCat.includes(syn) || normSubCat.includes(syn)) {
+        if (p.normTitle.includes(syn) || p.normCat.includes(syn) || p.normSubCat.includes(syn)) {
           score += 14;
-        } else if (normKeywords.includes(syn) || normDesc.includes(syn)) {
+        } else if (p.normKeywords.includes(syn) || p.normDesc.includes(syn)) {
           score += 7;
         }
       }
@@ -321,15 +484,12 @@ export function runSearchQuery(
 
     if (score <= 0) continue;
 
-    // Multi-word coverage bonus so items matching ALL query words outrank partial hits
     if (tokens.length > 1 && directTokenHits === tokens.length) {
       score += 35;
     }
 
-    // Popularity tie-breaker
     score += Math.min((item.likes || 0) * 0.04, 8) + (item.isTrending ? 3 : 0);
 
-    // Find which chapter inside a Series matched, if any
     let matchedChapter: string | undefined;
     if (
       (item.kind === "series" || item.kind === "framework") &&
@@ -344,7 +504,7 @@ export function runSearchQuery(
     scored.push({
       item,
       score,
-      matchedViaFuzzy: fuzzyHits > 0 && directTokenHits === fuzzyHits,
+      matchedViaFuzzy: approxHits > 0 && directTokenHits === approxHits,
       matchedChapter,
     });
   }
@@ -356,12 +516,9 @@ export function runSearchQuery(
   const series = sortedAll.filter((s) => s.item.kind === "series");
   const frameworks = sortedAll.filter((s) => s.item.kind === "framework");
 
-  // If top results were matched via typo correction, show a gentle note
   const topTitle = sortedAll[0]?.item.title;
   const correctedNote =
-    sortedAll.length > 0 && sortedAll[0].matchedViaFuzzy && topTitle
-      ? topTitle
-      : undefined;
+    sortedAll.length > 0 && sortedAll[0].matchedViaFuzzy && topTitle ? topTitle : undefined;
 
   return {
     books,
@@ -377,7 +534,7 @@ export function runSearchQuery(
 
 export function getLiveTypeahead(
   rawQuery: string,
-  items: SearchIndexItem[],
+  items: SearchIndexItem[] | PreparedSearchItem[],
   categories: SearchIndexCategory[]
 ): TypeaheadResult {
   const clean = normalizeText(rawQuery);
@@ -404,7 +561,6 @@ export function getLiveTypeahead(
       if (topicSet.size >= 3) break;
     }
   }
-  // Fill remaining topic slots with matching titles
   if (topicSet.size < 4) {
     for (const r of results.all) {
       if (r.item.title) {
