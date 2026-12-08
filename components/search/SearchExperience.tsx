@@ -251,7 +251,6 @@ export default function SearchExperience({ mode, initialQuery }: SearchExperienc
   const [categories, setCategories] = useState<SearchIndexCategory[]>([]);
   const [isLoadingIndex, setIsLoadingIndex] = useState(true);
   const [recentSearches, setRecentSearches] = useState<string[]>([]);
-  const [requestedQueries, setRequestedQueries] = useState<Record<string, boolean>>({});
   const isMountedRef = useRef(true);
   const isSyncingRef = useRef(false);
 
@@ -627,18 +626,6 @@ export default function SearchExperience({ mode, initialQuery }: SearchExperienc
     },
     [activeSearchTerm, navigation, showToast, user]
   );
-
-  const handleRequestBook = useCallback(() => {
-    const clean = activeSearchTerm.trim();
-    const key = clean.toLowerCase();
-    if (!clean || requestedQueries[key]) return;
-    try {
-      Vibration.vibrate(8);
-    } catch {}
-    setRequestedQueries((prev) => ({ ...prev, [key]: true }));
-    trackEvent("book_request", { query: clean.slice(0, 80) });
-    showToast({ title: `Requested "${clean}" — we'll look into adding it!` });
-  }, [activeSearchTerm, requestedQueries, showToast]);
 
   // Hardware back handler scoped to screen focus
   useFocusEffect(
@@ -1198,23 +1185,8 @@ export default function SearchExperience({ mode, initialQuery }: SearchExperienc
                   No exact matches for "{activeSearchTerm}"
                 </Text>
                 <Text style={styles.emptySubtitle}>
-                  Try a broader keyword, explore a topic below, or request this title.
+                  We're adding new titles every week — try a broader keyword or explore a popular topic below.
                 </Text>
-
-                <TouchableOpacity
-                  style={[
-                    styles.requestBookBtn,
-                    requestedQueries[activeSearchTerm.trim().toLowerCase()] && styles.requestBookBtnDone,
-                  ]}
-                  activeOpacity={0.8}
-                  disabled={Boolean(requestedQueries[activeSearchTerm.trim().toLowerCase()])}
-                  onPress={handleRequestBook}>
-                  <Text style={styles.requestBookBtnText}>
-                    {requestedQueries[activeSearchTerm.trim().toLowerCase()]
-                      ? "✓ Request Logged"
-                      : `Request "${activeSearchTerm.trim()}"`}
-                  </Text>
-                </TouchableOpacity>
               </View>
 
               <View style={styles.rescueSection}>
@@ -1611,19 +1583,6 @@ const styles = StyleSheet.create({
     lineHeight: 19,
     marginBottom: 16,
   },
-  requestBookBtn: {
-    backgroundColor: "rgba(45, 212, 191, 0.14)",
-    borderWidth: 1,
-    borderColor: "#2dd4bf",
-    paddingHorizontal: 18,
-    paddingVertical: 10,
-    borderRadius: 20,
-  },
-  requestBookBtnDone: {
-    backgroundColor: "rgba(34, 197, 94, 0.14)",
-    borderColor: "#22c55e",
-  },
-  requestBookBtnText: { fontSize: 13.5, fontWeight: "700", color: "#2dd4bf" },
   resetFilterBtn: {
     backgroundColor: "#2dd4bf",
     paddingHorizontal: 20,
