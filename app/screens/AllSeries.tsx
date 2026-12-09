@@ -105,18 +105,15 @@ const getOptimizedThumb = (url?: string) => {
 
 // Joined member count extraction
 const getSeriesJoinedCount = (s: any): number => {
-  const arrLen = Array.isArray(s?.joinedBy)
-    ? s.joinedBy.length
-    : Array.isArray(s?.usersJoined)
-      ? s.usersJoined.length
-      : 0;
-  const numCount =
-    typeof s?.joinedCount === "number" && Number.isFinite(s.joinedCount)
-      ? Math.max(0, s.joinedCount)
-      : typeof s?.joinedBy === "number" && Number.isFinite(s.joinedBy)
-        ? Math.max(0, s.joinedBy)
-        : 0;
-  return Math.max(numCount, arrLen);
+  if (typeof s?.joinedCount === "number" && Number.isFinite(s.joinedCount)) {
+    return Math.max(0, s.joinedCount);
+  }
+  if (Array.isArray(s?.joinedBy)) return s.joinedBy.length;
+  if (typeof s?.joinedBy === "number" && Number.isFinite(s.joinedBy)) {
+    return Math.max(0, s.joinedBy);
+  }
+  if (Array.isArray(s?.usersJoined)) return s.usersJoined.length;
+  return 0;
 };
 
 // Total chapter/level count extraction

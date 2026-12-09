@@ -16,6 +16,9 @@ import {
 } from 'react-native';
 import Svg, { Path, Polyline, Line } from 'react-native-svg';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import Constants from 'expo-constants';
+
+const APP_VERSION = Constants.expoConfig?.version || '1.0.0';
 
 const ACCENT = '#01796F';
 const BG = '#090314';
@@ -85,8 +88,8 @@ const About = ({ route, navigation }: Props) => {
   const openPhone = () => Linking.openURL('tel:+917073036234');
   const openFeedback = () =>
     Linking.openURL('mailto:readaptsupport@gmail.com?subject=Feedback%20/%20Report%20an%20Issue');
-  const openPrivacy = () => Linking.openURL('https://drive.google.com/file/d/1bcqXVKT4yyC3PCPlttcxuARzA1IHob2Z/view'); // replace with real URL
-  const openTerms = () => Linking.openURL('https://drive.google.com/file/d/1N4WK0jX7ZDYXMTSgWLc51LQOrQoZ-8hR/view');     // replace with real URL
+  const openPrivacy = () => Linking.openURL('https://redapt-admin.vercel.app/privacy');
+  const openTerms = () => Linking.openURL('https://redapt-admin.vercel.app/terms');
   const insets = useSafeAreaInsets()
 
   return (
@@ -107,7 +110,7 @@ const About = ({ route, navigation }: Props) => {
           </View>
           <View style={styles.brandDetails}>
             <Text style={styles.appName}>Readapt</Text>
-            <Text style={styles.appVersion}>Version 1.0.2</Text>
+            <Text style={styles.appVersion}>Version {APP_VERSION}</Text>
           </View>
         </View>
 
