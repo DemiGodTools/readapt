@@ -1,4 +1,11 @@
-import React, { useEffect, useState, useMemo, useCallback, useRef } from "react";
+import React, {
+  useEffect,
+  useState,
+  useMemo,
+  useCallback,
+  useRef,
+  memo,
+} from "react";
 import {
   Text,
   View,
@@ -6,6 +13,7 @@ import {
   TouchableOpacity,
   Pressable,
   ScrollView,
+  FlatList,
   Dimensions,
   Platform,
   Vibration,
@@ -13,12 +21,15 @@ import {
   Share,
   DeviceEventEmitter,
   BackHandler,
+  LayoutChangeEvent,
 } from "react-native";
 import Svg, { Path, Circle, Polyline, Line, Rect } from "react-native-svg";
 import { LinearGradient } from "expo-linear-gradient";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import CachedImage, { isRenderableUrl } from "../../components/props/CachedImage";
 import { useNavigation, useRoute } from "@react-navigation/native";
+import { useGlobalAudio } from "../../hooks/useGlobalAudio";
+import { canAccessChapter } from "../../lib/seriesAccessGuard";
 import { NativeStackNavigationProp } from "@react-navigation/native-stack";
 import { safeNavigate } from "../../lib/safeNav";
 import AsyncStorage from "@react-native-async-storage/async-storage";
@@ -34,6 +45,8 @@ import Animated, {
   withTiming,
   Easing,
   runOnJS,
+  interpolate,
+  Extrapolation,
 } from "react-native-reanimated";
 
 import pallete from "../../lib/Colors";
@@ -50,10 +63,19 @@ import Offline from "../../components/state/Offline";
 
 const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get("window");
 const COMPLETED_QNA_KEY_PREFIX = "@completed_qna_chapters_";
+const GUTTER = 18;
 
-// --- SVG Icons ---
-const BackIcon = () => (
-  <Svg width={22} height={22} viewBox="0 0 24 24" fill="none">
+// Unified Matte Dark Surface Tokens
+const SURFACE_BG = pallete.bgmain;
+const SURFACE_CARD = "#131722";
+const SURFACE_SHEET = "#111520";
+const SURFACE_SUBTLE = "rgba(255, 255, 255, 0.05)";
+const BORDER_SUBTLE = "rgba(255, 255, 255, 0.08)";
+const BORDER_HAIRLINE = "rgba(255, 255, 255, 0.06)";
+
+// --- Memoized SVG Icons ---
+const BackIcon = memo(() => (
+  <Svg width={21} height={21} viewBox="0 0 24 24" fill="none">
     <Path
       d="M19 12H5M5 12L12 19M5 12L12 5"
       stroke="#ffffff"
@@ -62,10 +84,10 @@ const BackIcon = () => (
       strokeLinejoin="round"
     />
   </Svg>
-);
+));
 
-const ShareIcon = () => (
-  <Svg width={20} height={20} viewBox="0 0 24 24" fill="none">
+const ShareIcon = memo(() => (
+  <Svg width={19} height={19} viewBox="0 0 24 24" fill="none">
     <Path
       d="M4 12V20C4 20.5304 4.21071 21.0391 4.58579 21.4142C4.96086 21.7893 5.46957 22 6 22H18C18.5304 22 19.0391 21.7893 19.4142 21.4142C19.7893 21.0391 20 20.5304 20 20V12"
       stroke="#ffffff"
@@ -73,13 +95,28 @@ const ShareIcon = () => (
       strokeLinecap="round"
       strokeLinejoin="round"
     />
-    <Polyline points="16 6 12 2 8 6" stroke="#ffffff" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" />
-    <Line x1="12" y1="2" x2="12" y2="15" stroke="#ffffff" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" />
+    <Polyline
+      points="16 6 12 2 8 6"
+      stroke="#ffffff"
+      strokeWidth={2}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+    <Line
+      x1="12"
+      y1="2"
+      x2="12"
+      y2="15"
+      stroke="#ffffff"
+      strokeWidth={2}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
   </Svg>
-);
+));
 
-const ExitDoorIcon = () => (
-  <Svg width={20} height={20} viewBox="0 0 24 24" fill="none">
+const ExitDoorIcon = memo(() => (
+  <Svg width={19} height={19} viewBox="0 0 24 24" fill="none">
     <Path
       d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"
       stroke="#f87171"
@@ -105,9 +142,9 @@ const ExitDoorIcon = () => (
       strokeLinejoin="round"
     />
   </Svg>
-);
+));
 
-const BookIcon = ({ color = "#94a3b8" }: { color?: string }) => (
+const BookIcon = memo(({ color = "#94a3b8" }: { color?: string }) => (
   <Svg width={14} height={14} viewBox="0 0 24 24" fill="none">
     <Path
       d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"
@@ -124,44 +161,40 @@ const BookIcon = ({ color = "#94a3b8" }: { color?: string }) => (
       strokeLinejoin="round"
     />
   </Svg>
-);
+));
 
-const UsersIcon = ({ color = "#94a3b8" }: { color?: string }) => (
+const UsersIcon = memo(({ color = "#94a3b8" }: { color?: string }) => (
   <Svg width={14} height={14} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth={2}>
     <Path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
     <Circle cx="9" cy="7" r="4" />
     <Path d="M23 21v-2a4 4 0 0 0-3-3.87" />
     <Path d="M16 3.13a4 4 0 0 1 0 7.75" />
   </Svg>
-);
+));
 
-const LockSmallIcon = () => (
+const LockSmallIcon = memo(() => (
   <Svg width={15} height={15} viewBox="0 0 24 24" fill="none">
     <Rect x="3" y="11" width="18" height="11" rx="2" ry="2" stroke="#94a3b8" strokeWidth={2} />
     <Path d="M7 11V7a5 5 0 0 1 10 0v4" stroke="#94a3b8" strokeWidth={2} strokeLinecap="round" />
   </Svg>
+));
+
+const ChevronRightIcon = memo(
+  ({ color = "#2dd4bf", size = 18 }: { color?: string; size?: number }) => (
+    <Svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+      <Path
+        d="M9 18L15 12L9 6"
+        stroke={color}
+        strokeWidth={2.5}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </Svg>
+  )
 );
 
-const ChevronRightIcon = ({ color = "#2dd4bf", size = 18 }: { color?: string; size?: number }) => (
-  <Svg width={size} height={size} viewBox="0 0 24 24" fill="none">
-    <Path
-      d="M9 18L15 12L9 6"
-      stroke={color}
-      strokeWidth={2.5}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-    />
-  </Svg>
-);
-
-const CloseIcon = () => (
-  <Svg width={18} height={18} viewBox="0 0 24 24" fill="none">
-    <Path d="M18 6L6 18M6 6L18 18" stroke="#94a3b8" strokeWidth={2} strokeLinecap="round" />
-  </Svg>
-);
-
-const AlertTriangleIcon = () => (
-  <Svg width={32} height={32} viewBox="0 0 24 24" fill="none">
+const AlertTriangleIcon = memo(() => (
+  <Svg width={30} height={30} viewBox="0 0 24 24" fill="none">
     <Path
       d="M10.29 3.86L1.82 18A2 2 0 003.55 21H20.45A2 2 0 0022.18 18L13.71 3.86A2 2 0 0010.29 3.86Z"
       stroke="#f59e0b"
@@ -172,8 +205,9 @@ const AlertTriangleIcon = () => (
     <Line x1="12" y1="9" x2="12" y2="13" stroke="#f59e0b" strokeWidth={2} strokeLinecap="round" />
     <Circle cx="12" cy="17" r="1" fill="#f59e0b" />
   </Svg>
-);
+));
 
+// --- Utilities ---
 const formatCompactNumber = (num?: number): string => {
   if (!num || isNaN(num)) return "0";
   if (num >= 1000000) return (num / 1000000).toFixed(1).replace(/\.0$/, "") + "M";
@@ -214,6 +248,80 @@ const getJoinedSeriesId = (val: any): string | null => {
   return null;
 };
 
+// --- Memoized Member Row for FlatList Virtualization ---
+interface MemberListItem {
+  id: string;
+  name: string;
+  username: string;
+  image?: string;
+  isCurrentUser?: boolean;
+}
+
+const MemberRow = memo(
+  ({ item, accentColor }: { item: MemberListItem; accentColor: string }) => {
+    const cleanUsername = item.username.replace(/^@/, "");
+    return (
+      <View style={styles.memberRowItem}>
+        <View style={styles.avatarWrap}>
+          <CachedImage
+            uri={item.image}
+            label={item.name}
+            style={styles.memberAvatarImg}
+            letterSize={15}
+            transition={0}
+            placeholder={
+              <View
+                style={[
+                  styles.memberAvatarFallback,
+                  item.isCurrentUser && { backgroundColor: `${accentColor}22` },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.avatarInitialText,
+                    item.isCurrentUser && { color: accentColor },
+                  ]}
+                >
+                  {getInitials(item.name)}
+                </Text>
+              </View>
+            }
+          />
+        </View>
+
+        <View style={styles.memberInfoCol}>
+          <View style={styles.memberNameRow}>
+            <Text style={styles.memberNameText} numberOfLines={1}>
+              {item.name}
+            </Text>
+            {item.isCurrentUser && (
+              <View
+                style={[
+                  styles.youBadgePill,
+                  { backgroundColor: `${accentColor}20` },
+                ]}
+              >
+                <Text style={[styles.youBadgeText, { color: accentColor }]}>
+                  YOU
+                </Text>
+              </View>
+            )}
+          </View>
+          <Text
+            style={[
+              styles.memberUsernameText,
+              item.isCurrentUser && { color: accentColor },
+            ]}
+            numberOfLines={1}
+          >
+            @{cleanUsername}
+          </Text>
+        </View>
+      </View>
+    );
+  }
+);
+
 // ============================================================================
 // MAIN COMPONENT: SeriesOverview
 // ============================================================================
@@ -221,6 +329,7 @@ export default function SeriesOverview() {
   const insets = useSafeAreaInsets();
   const navigation = useNavigation<NativeStackNavigationProp<RootStackParamList>>();
   const route = useRoute<any>();
+
   const currentSeriesId = useMemo(() => {
     const raw =
       route.params?.seriesId ||
@@ -238,6 +347,7 @@ export default function SeriesOverview() {
   const { user, reload, updateUser } = useUser();
   const { showToast } = useToast();
   const { isConnected } = useNetworkStatus();
+  const { currentTrack, removeAllTracks } = useGlobalAudio();
 
   // State
   const [seriesData, setSeriesData] = useState<ISeries | null>(null);
@@ -250,10 +360,9 @@ export default function SeriesOverview() {
   const [completeChapters, setCompleteChapters] = useState(0);
   const [completedChapterIds, setCompletedChapterIds] = useState<string[]>([]);
   const [recommendedBook, setRecommendedBook] = useState<any>(null);
-  const [loadingRecommendedBook, setLoadingRecommendedBook] = useState<boolean>(true);
+  const [loadingRecommendedBook, setLoadingRecommendedBook] = useState<boolean>(false);
 
-  // Tabs: 'chapters' (or Levels) | 'about'
-  // When user is joined, default tab is 'chapters'; when not joined, default tab is 'about'
+  // Tabs: 'chapters' | 'about'
   const [activeTab, setActiveTab] = useState<"chapters" | "about">(() => {
     const joinedId = getJoinedSeriesId(user?.joinedSeries);
     return Boolean(joinedId && currentSeriesId && joinedId === String(currentSeriesId))
@@ -261,10 +370,73 @@ export default function SeriesOverview() {
       : "about";
   });
 
+  // Smooth Sliding Tab Indicator
+  const tabLayoutsRef = useRef<{
+    chapters?: { x: number; width: number };
+    about?: { x: number; width: number };
+  }>({});
+  const indicatorX = useSharedValue(0);
+  const indicatorW = useSharedValue(0);
+
+  const syncTabIndicator = useCallback(
+    (tab: "chapters" | "about", animate = true) => {
+      const layout = tabLayoutsRef.current[tab];
+      if (!layout) return;
+      if (animate) {
+        indicatorX.value = withTiming(layout.x, {
+          duration: 180,
+          easing: Easing.out(Easing.cubic),
+        });
+        indicatorW.value = withTiming(layout.width, {
+          duration: 180,
+          easing: Easing.out(Easing.cubic),
+        });
+      } else {
+        indicatorX.value = layout.x;
+        indicatorW.value = layout.width;
+      }
+    },
+    [indicatorX, indicatorW]
+  );
+
+  const handleTabLayout = useCallback(
+    (tab: "chapters" | "about") => (e: LayoutChangeEvent) => {
+      const { x, width } = e.nativeEvent.layout;
+      tabLayoutsRef.current[tab] = { x, width };
+      if (activeTab === tab) {
+        syncTabIndicator(tab, false);
+      }
+    },
+    [activeTab, syncTabIndicator]
+  );
+
+  useEffect(() => {
+    syncTabIndicator(activeTab, true);
+  }, [activeTab, syncTabIndicator]);
+
+  const tabIndicatorAnimatedStyle = useAnimatedStyle(() => ({
+    transform: [{ translateX: indicatorX.value }],
+    width: indicatorW.value,
+  }));
+
   // Bottom Sheets
   const [isSwitchSheetVisible, setIsSwitchSheetVisible] = useState(false);
   const [isExitSheetVisible, setIsExitSheetVisible] = useState(false);
   const [isMembersSheetVisible, setIsMembersSheetVisible] = useState(false);
+
+  // Rapid-tap & in-flight locks
+  const isJoiningRef = useRef(false);
+  const isExitingRef = useRef(false);
+  const isSharingRef = useRef(false);
+  const lastNavTapRef = useRef(0);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   const isFramework = seriesData?.type === "framework";
   const accentColor = isFramework ? "#38bdf8" : "#2dd4bf";
@@ -274,95 +446,119 @@ export default function SeriesOverview() {
   const exitSheetY = useSharedValue(SCREEN_HEIGHT);
   const membersSheetY = useSharedValue(SCREEN_HEIGHT);
 
-  // 1. Fetch Series Details (0ms instant cache hydration + API sync)
-  const loadSeries = useCallback(async () => {
-    if (!currentSeriesId) {
-      setLoading(false);
-      return;
-    }
-    const cacheKey1 = `cache_series_${currentSeriesId}`;
-    const cacheKey2 = `cached_series_${currentSeriesId}`;
-
-    try {
-      const [c1, c2, feedRaw] = await AsyncStorage.multiGet([cacheKey1, cacheKey2, "cached_feed_data"]);
-      if (c1[1]) {
-        setSeriesData(JSON.parse(c1[1]));
-        setLoading(false);
-      } else if (c2[1]) {
-        setSeriesData(JSON.parse(c2[1]));
-        setLoading(false);
-      } else if (feedRaw[1]) {
-        try {
-          const feedParsed = JSON.parse(feedRaw[1]);
-          const found = (feedParsed?.series || []).find((s: any) => String(s?._id) === String(currentSeriesId));
-          if (found) {
-            setSeriesData(found);
-            setLoading(false);
-          }
-        } catch (_) {}
+  // 1. Fetch Series Details (0ms cache hydration + cancellable API sync)
+  const loadSeries = useCallback(
+    async (signal?: AbortSignal) => {
+      if (!currentSeriesId) {
+        if (isMountedRef.current) setLoading(false);
+        return;
       }
-    } catch {}
+      const cacheKey1 = `cache_series_${currentSeriesId}`;
+      const cacheKey2 = `cached_series_${currentSeriesId}`;
 
-    if (!isConnected) {
-      setLoading(false);
-      return;
-    }
-
-    try {
-      let token = accessToken;
-      if (!token) {
-        const stored =
-          (await SecureStore.getItemAsync("accessToken")) ||
-          (await AsyncStorage.getItem("accessToken"));
-        if (stored) {
-          try {
-            const parsed = JSON.parse(stored);
-            token = parsed?.token || (typeof parsed === "string" ? parsed : "");
-          } catch {
-            token = stored;
-          }
-        }
-      }
-
-      const headers = token ? { Authorization: `Bearer ${token}` } : undefined;
-
-      // Primary attempt: standard user endpoint with 12s timeout
-      let res: any = null;
       try {
-        res = await api.get(`/series/${currentSeriesId}`, {
-          headers,
-          timeout: 12000,
-        });
-      } catch (err: any) {
-        // Fallback: direct ROOT_API_BASE
-        try {
-          res = await api.get(`${ROOT_API_BASE}/user/series/${currentSeriesId}`, {
-            headers,
-            timeout: 12000,
-          });
-        } catch (_) {
-          res = await api.get(`${ROOT_API_BASE}/series/${currentSeriesId}`, {
-            headers,
-            timeout: 12000,
-          });
+        const [c1, c2, feedRaw] = await AsyncStorage.multiGet([
+          cacheKey1,
+          cacheKey2,
+          "cached_feed_data",
+        ]);
+        if (signal?.aborted || !isMountedRef.current) return;
+
+        if (c1[1]) {
+          setSeriesData(JSON.parse(c1[1]));
+          setLoading(false);
+        } else if (c2[1]) {
+          setSeriesData(JSON.parse(c2[1]));
+          setLoading(false);
+        } else if (feedRaw[1]) {
+          try {
+            const feedParsed = JSON.parse(feedRaw[1]);
+            const found = (feedParsed?.series || []).find(
+              (s: any) => String(s?._id) === String(currentSeriesId)
+            );
+            if (found) {
+              setSeriesData(found);
+              setLoading(false);
+            }
+          } catch {}
         }
+      } catch {}
+
+      if (!isConnected) {
+        if (isMountedRef.current && !signal?.aborted) setLoading(false);
+        return;
       }
 
-      const fresh = res?.data?.data || res?.data?.series || res?.data;
-      if (fresh && (fresh._id || fresh.title)) {
-        setSeriesData(fresh);
-        AsyncStorage.setItem(cacheKey1, JSON.stringify(fresh)).catch(() => {});
-        AsyncStorage.setItem(cacheKey2, JSON.stringify(fresh)).catch(() => {});
+      try {
+        let token = accessToken;
+        if (!token) {
+          const stored =
+            (await SecureStore.getItemAsync("accessToken")) ||
+            (await AsyncStorage.getItem("accessToken"));
+          if (stored) {
+            try {
+              const parsed = JSON.parse(stored);
+              token = parsed?.token || (typeof parsed === "string" ? parsed : "");
+            } catch {
+              token = stored;
+            }
+          }
+        }
+
+        if (signal?.aborted || !isMountedRef.current) return;
+        const headers = token ? { Authorization: `Bearer ${token}` } : undefined;
+
+        let res: any = null;
+        try {
+          res = await api.get(`/series/${currentSeriesId}`, {
+            headers,
+            timeout: 12000,
+            signal,
+          });
+        } catch {
+          if (signal?.aborted) return;
+          try {
+            res = await api.get(`${ROOT_API_BASE}/user/series/${currentSeriesId}`, {
+              headers,
+              timeout: 12000,
+              signal,
+            });
+          } catch {
+            if (signal?.aborted) return;
+            res = await api.get(`${ROOT_API_BASE}/series/${currentSeriesId}`, {
+              headers,
+              timeout: 12000,
+              signal,
+            });
+          }
+        }
+
+        if (signal?.aborted || !isMountedRef.current) return;
+        const fresh = res?.data?.data || res?.data?.series || res?.data;
+        if (fresh && (fresh._id || fresh.title)) {
+          setSeriesData(fresh);
+          AsyncStorage.multiSet([
+            [cacheKey1, JSON.stringify(fresh)],
+            [cacheKey2, JSON.stringify(fresh)],
+          ]).catch(() => {});
+        }
+      } catch (err: any) {
+        if (!signal?.aborted) {
+          console.warn("Series load failed:", err?.message);
+        }
+      } finally {
+        if (!signal?.aborted && isMountedRef.current) {
+          setLoading(false);
+        }
       }
-    } catch (err: any) {
-      console.warn("Series load failed:", err?.message);
-    } finally {
-      setLoading(false);
-    }
-  }, [currentSeriesId, accessToken, isConnected]);
+    },
+    [currentSeriesId, accessToken, isConnected]
+  );
 
   useEffect(() => {
-    loadSeries();
+    const controller = new AbortController();
+    loadSeries(controller.signal);
+    return () => controller.abort();
   }, [loadSeries]);
 
   const hasInitializedTabRef = useRef(false);
@@ -374,7 +570,9 @@ export default function SeriesOverview() {
     const targetId2 = seriesData?._id ? String(seriesData._id) : null;
 
     const currentlyJoined = Boolean(
-      joinedId && ((targetId1 && joinedId === targetId1) || (targetId2 && joinedId === targetId2))
+      joinedId &&
+        ((targetId1 && joinedId === targetId1) ||
+          (targetId2 && joinedId === targetId2))
     );
     setIsJoined(currentlyJoined);
     if (!hasInitializedTabRef.current) {
@@ -385,7 +583,7 @@ export default function SeriesOverview() {
 
   // Fetch title of other joined series if user is enrolled in another one
   useEffect(() => {
-    let cancel = false;
+    const controller = new AbortController();
     const fetchOtherJoinedTitle = async () => {
       const otherId = getJoinedSeriesId(user?.joinedSeries);
       const targetId1 = currentSeriesId ? String(currentSeriesId) : null;
@@ -400,26 +598,26 @@ export default function SeriesOverview() {
         try {
           const cacheKey = `series_title_${otherId}`;
           const cached = await AsyncStorage.getItem(cacheKey);
-          if (cached && !cancel) {
+          if (cached && !controller.signal.aborted) {
             setJoinedSeriesTitle(cached);
             return;
           }
 
-          const res = await api.get(`/series/${otherId}`);
-          if (res?.data?.data?.title && !cancel) {
+          const res = await api.get(`/series/${otherId}`, {
+            signal: controller.signal,
+          });
+          if (res?.data?.data?.title && !controller.signal.aborted) {
             setJoinedSeriesTitle(res.data.data.title);
             AsyncStorage.setItem(cacheKey, res.data.data.title).catch(() => {});
           }
         } catch {}
-      } else {
-        if (!cancel) setJoinedSeriesTitle(null);
+      } else if (!controller.signal.aborted) {
+        setJoinedSeriesTitle(null);
       }
     };
 
     fetchOtherJoinedTitle();
-    return () => {
-      cancel = true;
-    };
+    return () => controller.abort();
   }, [user?.joinedSeries, seriesData?._id, currentSeriesId, isConnected]);
 
   // Chapter items
@@ -438,13 +636,52 @@ export default function SeriesOverview() {
     return ids;
   }, [chapterItems]);
 
-  // 2. Strict Q&A Progress Calculation:
-  // A chapter only counts towards progress when user completes all Q&A!
+  const completedChapterIdsSet = useMemo(
+    () => new Set(completedChapterIds.map(String)),
+    [completedChapterIds]
+  );
+
+  // Pre-memoized chapter cards data so ContentCard React.memo is never busted on re-renders
+  const preparedChapters = useMemo(() => {
+    const resolvedSeriesRef = seriesData?._id || seriesData;
+    return chapterItems.map((item, index) => {
+      const raw = item?.content;
+      const chapterData: any = typeof raw === "object" ? raw : item;
+      const chapterId = String(chapterData?._id || chapterData?.id || "");
+      const prevItem = index > 0 ? chapterItems[index - 1] : null;
+      const prevRaw = prevItem?.content;
+      const prevId = String(
+        (typeof prevRaw === "object"
+          ? (prevRaw as any)?._id || (prevRaw as any)?.id
+          : prevRaw) || ""
+      );
+      const isLocked =
+        isFramework &&
+        index > 0 &&
+        (!prevId || !completedChapterIdsSet.has(prevId));
+      const isCompleted = Boolean(chapterId && completedChapterIdsSet.has(chapterId));
+
+      return {
+        key: chapterId || String(index),
+        book: {
+          ...chapterData,
+          series: resolvedSeriesRef,
+        },
+        index,
+        isLocked,
+        isCompleted,
+      };
+    });
+  }, [chapterItems, seriesData?._id, seriesData, isFramework, completedChapterIdsSet]);
+
+  // 2. Strict Q&A Progress Calculation
   const calculateQnaProgress = useCallback(async () => {
     if (chapterIdsSet.size === 0) return;
     try {
       const storageKey = `${COMPLETED_QNA_KEY_PREFIX}${user?._id || user?.userId || "guest"}`;
       const raw = await AsyncStorage.getItem(storageKey);
+      if (!isMountedRef.current) return;
+
       if (raw) {
         const completedIds: string[] = JSON.parse(raw);
         setCompletedChapterIds(completedIds);
@@ -474,53 +711,68 @@ export default function SeriesOverview() {
   }, [calculateQnaProgress]);
 
   useEffect(() => {
-    const sub = DeviceEventEmitter.addListener("like-updated", ({ chapterId, liked, count }: any) => {
-      if (!chapterId) return;
-      const targetId = String(chapterId);
-      setSeriesData((prev: any) => {
-        if (!prev || !Array.isArray(prev.chapters)) return prev;
-        const nextChapters = prev.chapters.map((ch: any) => {
-          const content = ch?.content || ch;
-          const id = content?._id ? String(content._id) : "";
-          if (id === targetId) {
-            const updatedContent = {
-              ...content,
-              likes: count,
-              isLiked: liked,
-            };
-            return ch?.content ? { ...ch, content: updatedContent } : updatedContent;
-          }
-          return ch;
+    const sub = DeviceEventEmitter.addListener(
+      "like-updated",
+      ({ chapterId, liked, count }: any) => {
+        if (!chapterId) return;
+        const targetId = String(chapterId);
+        setSeriesData((prev: any) => {
+          if (!prev || !Array.isArray(prev.chapters)) return prev;
+          let changed = false;
+          const nextChapters = prev.chapters.map((ch: any) => {
+            const content = ch?.content || ch;
+            const id = content?._id ? String(content._id) : "";
+            if (id === targetId) {
+              changed = true;
+              const updatedContent = {
+                ...content,
+                likes: count,
+                isLiked: liked,
+              };
+              return ch?.content ? { ...ch, content: updatedContent } : updatedContent;
+            }
+            return ch;
+          });
+          return changed ? { ...prev, chapters: nextChapters } : prev;
         });
-        return { ...prev, chapters: nextChapters };
-      });
-    });
+      }
+    );
     return () => sub.remove();
   }, []);
 
-  useEffect(() => {
-    let cancel = false;
-    const resolveRecommendation = async () => {
-      if (!seriesData) return;
+  const isSeriesFullyCompleted = useMemo(() => {
+    return completeChapters >= totalChapters && totalChapters > 0;
+  }, [completeChapters, totalChapters]);
 
+  // Only fetch recommendation when user has actually completed all levels/chapters
+  useEffect(() => {
+    if (!isJoined || !isSeriesFullyCompleted || !seriesData) return;
+
+    const controller = new AbortController();
+    const resolveRecommendation = async () => {
       const recBookRef = seriesData.recommendationBookId;
 
-      // 1. If recommendationBookId is already populated as an object
-      if (recBookRef && typeof recBookRef === "object" && (recBookRef.title || recBookRef._id)) {
-        if (!cancel) {
+      if (
+        recBookRef &&
+        typeof recBookRef === "object" &&
+        (recBookRef.title || recBookRef._id)
+      ) {
+        if (!controller.signal.aborted) {
           setRecommendedBook(recBookRef);
           setLoadingRecommendedBook(false);
         }
         return;
       }
 
-      // 2. If recommendationBookId is an ID string
+      setLoadingRecommendedBook(true);
+
       if (recBookRef && typeof recBookRef === "string") {
-        setLoadingRecommendedBook(true);
         try {
-          const res = await api.get(`/chapter/${recBookRef}`);
+          const res = await api.get(`/chapter/${recBookRef}`, {
+            signal: controller.signal,
+          });
           const bookData = res?.data?.data || res?.data?.chapter || res?.data;
-          if (bookData && !cancel) {
+          if (bookData && !controller.signal.aborted) {
             setRecommendedBook(bookData);
             setLoadingRecommendedBook(false);
             return;
@@ -528,14 +780,18 @@ export default function SeriesOverview() {
         } catch {}
       }
 
-      // 3. Fallback: fetch from popular chapters
-      setLoadingRecommendedBook(true);
+      if (controller.signal.aborted) return;
+
       try {
-        const res = await api.get("/chapter/popular");
+        const res = await api.get("/chapter/popular", {
+          signal: controller.signal,
+        });
         const list = res?.data?.data;
         if (Array.isArray(list) && list.length > 0) {
-          const candidate = list.find((c: any) => !chapterIdsSet.has(String(c._id || c.id))) || list[0];
-          if (candidate && !cancel) {
+          const candidate =
+            list.find((c: any) => !chapterIdsSet.has(String(c._id || c.id))) ||
+            list[0];
+          if (candidate && !controller.signal.aborted) {
             setRecommendedBook(candidate);
             setLoadingRecommendedBook(false);
             return;
@@ -543,28 +799,35 @@ export default function SeriesOverview() {
         }
       } catch {}
 
-      // 4. Secondary fallback
+      if (controller.signal.aborted) return;
+
       try {
-        const res = await api.get("/chapter");
+        const res = await api.get("/chapter", { signal: controller.signal });
         const list = res?.data?.data;
         if (Array.isArray(list) && list.length > 0) {
-          const candidate = list.find((c: any) => !chapterIdsSet.has(String(c._id || c.id))) || list[0];
-          if (candidate && !cancel) {
+          const candidate =
+            list.find((c: any) => !chapterIdsSet.has(String(c._id || c.id))) ||
+            list[0];
+          if (candidate && !controller.signal.aborted) {
             setRecommendedBook(candidate);
           }
         }
       } catch {}
 
-      if (!cancel) {
+      if (!controller.signal.aborted) {
         setLoadingRecommendedBook(false);
       }
     };
 
     resolveRecommendation();
-    return () => {
-      cancel = true;
-    };
-  }, [seriesData?.recommendationBookId, seriesData?._id, chapterIdsSet]);
+    return () => controller.abort();
+  }, [
+    isJoined,
+    isSeriesFullyCompleted,
+    seriesData?.recommendationBookId,
+    seriesData?._id,
+    chapterIdsSet,
+  ]);
 
   // First Chapter for Fresh User
   const firstChapter = useMemo<any>(() => {
@@ -594,13 +857,9 @@ export default function SeriesOverview() {
 
   const isCurrentActiveCompleted = useMemo(() => {
     return Boolean(
-      currentActiveChapterId && completedChapterIds.includes(currentActiveChapterId)
+      currentActiveChapterId && completedChapterIdsSet.has(currentActiveChapterId)
     );
-  }, [currentActiveChapterId, completedChapterIds]);
-
-  const isSeriesFullyCompleted = useMemo(() => {
-    return completeChapters >= totalChapters && totalChapters > 0;
-  }, [completeChapters, totalChapters]);
+  }, [currentActiveChapterId, completedChapterIdsSet]);
 
   const totalActiveQuestions = useMemo(() => {
     return currentActiveChapter?.questions?.length || 0;
@@ -617,7 +876,9 @@ export default function SeriesOverview() {
       }
       let count = 0;
       try {
-        const solvedRaw = await AsyncStorage.getItem(`@chapter_solved_qna_${currentActiveChapterId}`);
+        const solvedRaw = await AsyncStorage.getItem(
+          `@chapter_solved_qna_${currentActiveChapterId}`
+        );
         if (solvedRaw) {
           const parsed = JSON.parse(solvedRaw);
           if (Array.isArray(parsed)) {
@@ -626,7 +887,11 @@ export default function SeriesOverview() {
         }
       } catch {}
 
-      if (count === 0 && user?.questionsAttempted && Array.isArray(currentActiveChapter?.questions)) {
+      if (
+        count === 0 &&
+        user?.questionsAttempted &&
+        Array.isArray(currentActiveChapter?.questions)
+      ) {
         const attempts = user.questionsAttempted;
         currentActiveChapter.questions.forEach((q: any) => {
           const qId = String(q?._id || q?.id || q);
@@ -660,103 +925,180 @@ export default function SeriesOverview() {
     isSeriesFullyCompleted,
     totalActiveQuestions,
     user?.questionsAttempted,
+    currentActiveChapter?.questions,
   ]);
 
-  // Bottom Sheets Animations (Smooth non-bouncy timing)
-  const openSwitchSheet = () => {
+  // =========================================================================
+  // BOTTOM SHEETS (Smooth Non-Bouncy Timing + Linked Backdrop Fade + Guards)
+  // =========================================================================
+  const openSwitchSheet = useCallback(() => {
     setIsSwitchSheetVisible(true);
     switchSheetY.value = withTiming(0, {
-      duration: 250,
-      easing: Easing.out(Easing.quad),
+      duration: 240,
+      easing: Easing.out(Easing.cubic),
     });
-  };
+  }, [switchSheetY]);
 
-  const closeSwitchSheet = () => {
+  const closeSwitchSheet = useCallback(() => {
     switchSheetY.value = withTiming(
       SCREEN_HEIGHT,
-      { duration: 200, easing: Easing.in(Easing.quad) },
-      () => {
-        runOnJS(setIsSwitchSheetVisible)(false);
+      { duration: 190, easing: Easing.in(Easing.cubic) },
+      (finished) => {
+        if (finished) runOnJS(setIsSwitchSheetVisible)(false);
       }
     );
-  };
+  }, [switchSheetY]);
 
-  const switchSheetGesture = Gesture.Pan()
-    .onChange((event) => {
-      if (event.translationY > 0) switchSheetY.value = event.translationY;
-    })
-    .onEnd((event) => {
-      if (event.translationY > 80 || event.velocityY > 600) {
-        runOnJS(closeSwitchSheet)();
-      } else {
-        switchSheetY.value = withTiming(0, { duration: 180 });
-      }
-    });
+  const switchSheetGesture = useMemo(
+    () =>
+      Gesture.Pan()
+        .activeOffsetY(12)
+        .onChange((event) => {
+          "worklet";
+          if (event.translationY > 0) switchSheetY.value = event.translationY;
+        })
+        .onEnd((event) => {
+          "worklet";
+          if (event.translationY > 80 || event.velocityY > 600) {
+            runOnJS(closeSwitchSheet)();
+          } else {
+            switchSheetY.value = withTiming(0, {
+              duration: 180,
+              easing: Easing.out(Easing.cubic),
+            });
+          }
+        }),
+    [closeSwitchSheet, switchSheetY]
+  );
 
   const switchSheetAnimatedStyle = useAnimatedStyle(() => ({
     transform: [{ translateY: switchSheetY.value }],
   }));
 
-  const openExitSheet = () => {
+  const switchBackdropAnimatedStyle = useAnimatedStyle(() => ({
+    opacity: interpolate(
+      switchSheetY.value,
+      [0, SCREEN_HEIGHT * 0.6],
+      [1, 0],
+      Extrapolation.CLAMP
+    ),
+  }));
+
+  const openExitSheet = useCallback(() => {
+    if (isExitingRef.current) return;
     try {
       Vibration.vibrate(6);
     } catch {}
     setIsExitSheetVisible(true);
     exitSheetY.value = withTiming(0, {
-      duration: 250,
-      easing: Easing.out(Easing.quad),
+      duration: 240,
+      easing: Easing.out(Easing.cubic),
     });
-  };
+  }, [exitSheetY]);
 
-  const closeExitSheet = () => {
+  const closeExitSheet = useCallback(() => {
     exitSheetY.value = withTiming(
       SCREEN_HEIGHT,
-      { duration: 200, easing: Easing.in(Easing.quad) },
-      () => {
-        runOnJS(setIsExitSheetVisible)(false);
+      { duration: 190, easing: Easing.in(Easing.cubic) },
+      (finished) => {
+        if (finished) runOnJS(setIsExitSheetVisible)(false);
       }
     );
-  };
+  }, [exitSheetY]);
 
-  const exitSheetGesture = Gesture.Pan()
-    .onChange((event) => {
-      if (event.translationY > 0) exitSheetY.value = event.translationY;
-    })
-    .onEnd((event) => {
-      if (event.translationY > 80 || event.velocityY > 600) {
-        runOnJS(closeExitSheet)();
-      } else {
-        exitSheetY.value = withTiming(0, { duration: 180 });
-      }
-    });
+  const exitSheetGesture = useMemo(
+    () =>
+      Gesture.Pan()
+        .activeOffsetY(12)
+        .onChange((event) => {
+          "worklet";
+          if (event.translationY > 0) exitSheetY.value = event.translationY;
+        })
+        .onEnd((event) => {
+          "worklet";
+          if (event.translationY > 80 || event.velocityY > 600) {
+            runOnJS(closeExitSheet)();
+          } else {
+            exitSheetY.value = withTiming(0, {
+              duration: 180,
+              easing: Easing.out(Easing.cubic),
+            });
+          }
+        }),
+    [closeExitSheet, exitSheetY]
+  );
 
   const exitSheetAnimatedStyle = useAnimatedStyle(() => ({
     transform: [{ translateY: exitSheetY.value }],
   }));
 
-  const openMembersSheet = () => {
+  const exitBackdropAnimatedStyle = useAnimatedStyle(() => ({
+    opacity: interpolate(
+      exitSheetY.value,
+      [0, SCREEN_HEIGHT * 0.6],
+      [1, 0],
+      Extrapolation.CLAMP
+    ),
+  }));
+
+  const openMembersSheet = useCallback(() => {
     if (!isJoined) return;
     try {
       Vibration.vibrate(6);
     } catch {}
     setIsMembersSheetVisible(true);
     membersSheetY.value = withTiming(0, {
-      duration: 250,
-      easing: Easing.out(Easing.quad),
+      duration: 240,
+      easing: Easing.out(Easing.cubic),
     });
-  };
+  }, [isJoined, membersSheetY]);
 
-  const closeMembersSheet = () => {
+  const closeMembersSheet = useCallback(() => {
     membersSheetY.value = withTiming(
       SCREEN_HEIGHT,
-      { duration: 200, easing: Easing.in(Easing.quad) },
-      () => {
-        runOnJS(setIsMembersSheetVisible)(false);
+      { duration: 190, easing: Easing.in(Easing.cubic) },
+      (finished) => {
+        if (finished) runOnJS(setIsMembersSheetVisible)(false);
       }
     );
-  };
+  }, [membersSheetY]);
 
-  // Handle Android hardware back button: close bottom sheets if open instead of leaving screen
+  const membersSheetGesture = useMemo(
+    () =>
+      Gesture.Pan()
+        .activeOffsetY(12)
+        .onChange((event) => {
+          "worklet";
+          if (event.translationY > 0) membersSheetY.value = event.translationY;
+        })
+        .onEnd((event) => {
+          "worklet";
+          if (event.translationY > 80 || event.velocityY > 600) {
+            runOnJS(closeMembersSheet)();
+          } else {
+            membersSheetY.value = withTiming(0, {
+              duration: 180,
+              easing: Easing.out(Easing.cubic),
+            });
+          }
+        }),
+    [closeMembersSheet, membersSheetY]
+  );
+
+  const membersSheetAnimatedStyle = useAnimatedStyle(() => ({
+    transform: [{ translateY: membersSheetY.value }],
+  }));
+
+  const membersBackdropAnimatedStyle = useAnimatedStyle(() => ({
+    opacity: interpolate(
+      membersSheetY.value,
+      [0, SCREEN_HEIGHT * 0.6],
+      [1, 0],
+      Extrapolation.CLAMP
+    ),
+  }));
+
+  // Android hardware back button closes active bottom sheets first
   useEffect(() => {
     const handleHardwareBack = () => {
       if (isMembersSheetVisible) {
@@ -776,26 +1118,17 @@ export default function SeriesOverview() {
 
     const backSub = BackHandler.addEventListener("hardwareBackPress", handleHardwareBack);
     return () => backSub.remove();
-  }, [isMembersSheetVisible, isExitSheetVisible, isSwitchSheetVisible]);
-
-  const membersSheetGesture = Gesture.Pan()
-    .onChange((event) => {
-      if (event.translationY > 0) membersSheetY.value = event.translationY;
-    })
-    .onEnd((event) => {
-      if (event.translationY > 80 || event.velocityY > 600) {
-        runOnJS(closeMembersSheet)();
-      } else {
-        membersSheetY.value = withTiming(0, { duration: 180 });
-      }
-    });
-
-  const membersSheetAnimatedStyle = useAnimatedStyle(() => ({
-    transform: [{ translateY: membersSheetY.value }],
-  }));
+  }, [
+    isMembersSheetVisible,
+    isExitSheetVisible,
+    isSwitchSheetVisible,
+    closeMembersSheet,
+    closeExitSheet,
+    closeSwitchSheet,
+  ]);
 
   // Resolve active auth token helper
-  const getCleanAuthToken = async () => {
+  const getCleanAuthToken = useCallback(async () => {
     let token = accessToken;
     if (!token) {
       const stored =
@@ -811,42 +1144,20 @@ export default function SeriesOverview() {
       }
     }
     return token ? token.trim() : "";
-  };
+  }, [accessToken]);
 
-  // Join Action
-  const handleJoinPress = () => {
-    try {
-      Vibration.vibrate(6);
-    } catch {}
-
-    if (!isConnected) {
-      showToast({ title: "You are offline. Please connect to the Internet." });
-      return;
-    }
-
-    const otherJoined = getJoinedSeriesId(user?.joinedSeries);
-    const targetId = String(seriesData?._id || currentSeriesId || "");
-
-    if (otherJoined && targetId && otherJoined !== targetId) {
-      openSwitchSheet();
-      return;
-    }
-
-    executeJoinSeries();
-  };
-
-  const isJoiningRef = useRef(false);
-
-  const executeJoinSeries = async () => {
+  const executeJoinSeries = useCallback(async () => {
     const targetId = String(seriesData?._id || currentSeriesId || "");
     if (!targetId || isJoiningRef.current) return;
     isJoiningRef.current = true;
     const prevJoinedSeries = user?.joinedSeries;
 
-    // Optimistic UI updates
     setIsJoined(true);
     updateUser({ joinedSeries: targetId });
     setActiveTab("chapters");
+    if (currentTrack && !canAccessChapter(currentTrack, targetId).allowed) {
+      removeAllTracks();
+    }
 
     try {
       const token = await getCleanAuthToken();
@@ -903,16 +1214,59 @@ export default function SeriesOverview() {
     } finally {
       isJoiningRef.current = false;
     }
-  };
+  }, [
+    seriesData?._id,
+    seriesData?.title,
+    currentSeriesId,
+    user,
+    updateUser,
+    getCleanAuthToken,
+    showToast,
+    reload,
+  ]);
 
-  // Exit Series Action
-  const executeExitSeries = async () => {
+  const handleJoinPress = useCallback(() => {
+    if (isJoiningRef.current) return;
+    try {
+      Vibration.vibrate(6);
+    } catch {}
+
+    if (!isConnected) {
+      showToast({ title: "You are offline. Please connect to the Internet." });
+      return;
+    }
+
+    const otherJoined = getJoinedSeriesId(user?.joinedSeries);
+    const targetId = String(seriesData?._id || currentSeriesId || "");
+
+    if (otherJoined && targetId && otherJoined !== targetId) {
+      openSwitchSheet();
+      return;
+    }
+
+    executeJoinSeries();
+  }, [
+    isConnected,
+    showToast,
+    user?.joinedSeries,
+    seriesData?._id,
+    currentSeriesId,
+    openSwitchSheet,
+    executeJoinSeries,
+  ]);
+
+  const executeExitSeries = useCallback(async () => {
+    if (isExitingRef.current) return;
+    isExitingRef.current = true;
     const targetId = String(seriesData?._id || currentSeriesId || "");
     closeExitSheet();
 
     setIsJoined(false);
     updateUser({ joinedSeries: undefined });
     setActiveTab("about");
+    if (currentTrack && !canAccessChapter(currentTrack, null).allowed) {
+      removeAllTracks();
+    }
     setSeriesData((prev) => {
       if (!prev) return prev;
       return {
@@ -931,11 +1285,7 @@ export default function SeriesOverview() {
       if (token) headers.Authorization = `Bearer ${token}`;
       if (user?.email) headers["x-user-email"] = user.email;
 
-      await api.post(
-        "/series/exit",
-        { seriesId: targetId },
-        { headers }
-      );
+      await api.post("/series/exit", { seriesId: targetId }, { headers });
       showToast({ title: "Exited series." });
       DeviceEventEmitter.emit("SERIES_EXITED", { seriesId: targetId });
       reload().catch(() => {});
@@ -944,137 +1294,162 @@ export default function SeriesOverview() {
       showToast({ title: "Exited series." });
       DeviceEventEmitter.emit("SERIES_EXITED", { seriesId: targetId });
       reload().catch(() => {});
+    } finally {
+      isExitingRef.current = false;
     }
-  };
+  }, [
+    seriesData?._id,
+    currentSeriesId,
+    closeExitSheet,
+    updateUser,
+    user?._id,
+    user?.userId,
+    user?.email,
+    getCleanAuthToken,
+    showToast,
+    reload,
+  ]);
 
-  // Start Chapter Handler
-  const handleStartChapter = (targetChapter: any) => {
-    try {
-      Vibration.vibrate(6);
-    } catch {}
+  // Start Chapter Handler (with rapid-tap cooldown guard)
+  const handleStartChapter = useCallback(
+    (targetChapter: any) => {
+      const now = Date.now();
+      if (now - lastNavTapRef.current < 450) return;
+      lastNavTapRef.current = now;
 
-    if (!targetChapter) {
-      showToast({ title: "No chapters available yet" });
-      return;
-    }
+      try {
+        Vibration.vibrate(6);
+      } catch {}
 
-    const accessCheck = canUserAccessChapter(user, targetChapter.for ?? 0);
-    if (!accessCheck.allowed) {
-      showToast({
-        title: accessCheck.reason || "Upgrade your subscription to access this content.",
-      });
-      return;
-    }
+      if (!targetChapter) {
+        showToast({ title: "No chapters available yet" });
+        return;
+      }
 
-    const rawTargetId =
-      targetChapter?._id ||
-      targetChapter?.id ||
-      (typeof targetChapter?.content === "string" ? targetChapter.content : "");
-    if (!rawTargetId) {
-      showToast({ title: "Chapter reference missing" });
-      return;
-    }
-    const targetId = String(rawTargetId);
-    const mediaType = targetChapter.type ?? "pdf";
-    const resolvedSeriesId = String(seriesData?._id || currentSeriesId || "");
-    const resolvedSeriesType = seriesData?.type;
-    const enrichedBookData = {
-      ...targetChapter,
-      ...(resolvedSeriesId && !targetChapter.series ? { series: resolvedSeriesId } : {}),
-      ...(resolvedSeriesType && !targetChapter.seriesType ? { seriesType: resolvedSeriesType } : {}),
-    };
+      const accessCheck = canUserAccessChapter(user, targetChapter.for ?? 0);
+      if (!accessCheck.allowed) {
+        showToast({
+          title:
+            accessCheck.reason ||
+            "Upgrade your subscription to access this content.",
+        });
+        return;
+      }
 
-    if (mediaType === "pdf") {
-      safeNavigate(navigation, "ReadBook", {
+      const rawTargetId =
+        targetChapter?._id ||
+        targetChapter?.id ||
+        (typeof targetChapter?.content === "string" ? targetChapter.content : "");
+      if (!rawTargetId) {
+        showToast({ title: "Chapter reference missing" });
+        return;
+      }
+      const targetId = String(rawTargetId);
+      const mediaType = targetChapter.type ?? "pdf";
+      const resolvedSeriesId = String(seriesData?._id || currentSeriesId || "");
+      const resolvedSeriesType = seriesData?.type;
+      const enrichedBookData = {
+        ...targetChapter,
+        ...(resolvedSeriesId && !targetChapter.series ? { series: resolvedSeriesId } : {}),
+        ...(resolvedSeriesType && !targetChapter.seriesType
+          ? { seriesType: resolvedSeriesType }
+          : {}),
+      };
+
+      const targetRoute = mediaType === "pdf" ? "ReadBook" : "AudioRdr";
+      safeNavigate(navigation, targetRoute, {
         bookId: targetId,
         initialBookData: enrichedBookData,
         ...(resolvedSeriesId ? { seriesId: resolvedSeriesId } : {}),
-        ...(resolvedSeriesType ? { seriesType: resolvedSeriesType, isFramework: resolvedSeriesType === "framework" } : {}),
+        ...(resolvedSeriesType
+          ? {
+              seriesType: resolvedSeriesType,
+              isFramework: resolvedSeriesType === "framework",
+            }
+          : {}),
         showQnaRequirementToast: true,
       } as any);
-    } else {
-      safeNavigate(navigation, "AudioRdr", {
-        bookId: targetId,
-        initialBookData: enrichedBookData,
-        ...(resolvedSeriesId ? { seriesId: resolvedSeriesId } : {}),
-        ...(resolvedSeriesType ? { seriesType: resolvedSeriesType, isFramework: resolvedSeriesType === "framework" } : {}),
-        showQnaRequirementToast: true,
-      } as any);
-    }
-  };
+    },
+    [user, showToast, seriesData?._id, seriesData?.type, currentSeriesId, navigation]
+  );
 
-  // Share Handler
-  const handleShare = async () => {
+  // Share Handler (with in-flight lock to prevent duplicate Android share dialogs)
+  const handleShare = useCallback(async () => {
+    if (isSharingRef.current) return;
+    isSharingRef.current = true;
     try {
       await Share.share({
         title: seriesData?.title || "Readapt Series",
         message: `Check out "${seriesData?.title}" on Readapt! Build actionable skills with curated series.`,
       });
-    } catch {}
-  };
+    } catch {
+    } finally {
+      setTimeout(() => {
+        isSharingRef.current = false;
+      }, 300);
+    }
+  }, [seriesData?.title]);
 
   // Real Joined Members list parsed from seriesData.joinedBy
-  const memberList = useMemo(() => {
+  const flatMembersData = useMemo<MemberListItem[]>(() => {
     const rawJoined = seriesData?.joinedBy || [];
-    const list: Array<{
-      id: string;
-      name: string;
-      username: string;
-      image?: string;
-      isCurrentUser?: boolean;
-    }> = [];
+    const others: MemberListItem[] = [];
 
     rawJoined.forEach((m: any, idx: number) => {
-      if (!m) return;
-      if (typeof m === "object") {
-        const id = String(m._id || m.id || idx);
-        const name = m.name || "Learner";
-        const username = String(m.userId || m.username || name.toLowerCase().replace(/\s+/g, ""));
-        const image = m.image || m.avatar || m.pp || "";
-        const isCurrent =
-          Boolean(user?._id && String(user._id) === id) ||
-          Boolean(user?.userId && user.userId === username);
+      if (!m || typeof m !== "object") return;
+      const id = String(m._id || m.id || idx);
+      const name = m.name || "Learner";
+      const username = String(
+        m.userId || m.username || name.toLowerCase().replace(/\s+/g, "")
+      );
+      const image = m.image || m.avatar || m.pp || "";
+      const isCurrent =
+        Boolean(user?._id && String(user._id) === id) ||
+        Boolean(user?.userId && user.userId === username);
 
-        list.push({
-          id,
-          name,
-          username,
-          image,
-          isCurrentUser: isCurrent,
-        });
+      if (!isCurrent) {
+        others.push({ id, name, username, image, isCurrentUser: false });
       }
     });
 
-    return list;
-  }, [seriesData?.joinedBy, user?._id, user?.userId]);
+    if (isJoined && user) {
+      const currentUserRow: MemberListItem = {
+        id: String(user._id || "current-user"),
+        name: user.name || "You",
+        username: String(
+          user.userId || user.name?.toLowerCase().replace(/\s+/g, "") || "you"
+        ),
+        image: user.image || "",
+        isCurrentUser: true,
+      };
+      return [currentUserRow, ...others];
+    }
 
-  // Current User Card data for top of list (if user is joined)
-  const currentUserData = useMemo(() => {
-    if (!isJoined || !user) return null;
-    return {
-      id: String(user._id || "current-user"),
-      name: user.name || "You",
-      username: String(user.userId || user.name?.toLowerCase().replace(/\s+/g, "") || "you"),
-      image: user.image || "",
-    };
-  }, [isJoined, user]);
+    return others;
+  }, [seriesData?.joinedBy, isJoined, user]);
 
-  // Other members excluding current user to prevent duplicates
-  const otherMembers = useMemo(() => {
-    return memberList.filter((m) => !m.isCurrentUser);
-  }, [memberList]);
+  const renderMemberItem = useCallback(
+    ({ item }: { item: MemberListItem }) => (
+      <MemberRow item={item} accentColor={accentColor} />
+    ),
+    [accentColor]
+  );
 
-  // Total count of joined learners: uses server joinedCount (accurate even when joinedBy is capped at 30)
+  const memberKeyExtractor = useCallback((item: MemberListItem) => item.id, []);
+
+  // Total count of joined learners
   const totalJoinedCount = useMemo(() => {
     const serverCount = Number((seriesData as any)?.joinedCount) || 0;
     const rawJoined = seriesData?.joinedBy;
     if (Array.isArray(rawJoined)) {
       const currentUserId = user?._id ? String(user._id) : null;
-      const userInRaw = currentUserId && rawJoined.some((m: any) =>
-        typeof m === "object" ? String(m._id) === currentUserId : String(m) === currentUserId
-      );
-
-      // If user is currently joined locally but not yet present in rawJoined array
+      const userInRaw =
+        currentUserId &&
+        rawJoined.some((m: any) =>
+          typeof m === "object"
+            ? String(m._id) === currentUserId
+            : String(m) === currentUserId
+        );
       const arrayCount = isJoined && !userInRaw ? rawJoined.length + 1 : rawJoined.length;
       return Math.max(serverCount, arrayCount);
     }
@@ -1091,7 +1466,7 @@ export default function SeriesOverview() {
 
   if (loading && !seriesData) {
     return (
-      <View style={[styles.body, { justifyContent: "center", alignItems: "center" }]}>
+      <View style={[styles.body, styles.centerState]}>
         <ActivityIndicator size="large" color={accentColor} />
       </View>
     );
@@ -1099,30 +1474,32 @@ export default function SeriesOverview() {
 
   if (!seriesData && !loading) {
     return (
-      <View style={[styles.body, { justifyContent: "center", alignItems: "center", paddingHorizontal: 24 }]}>
+      <View style={[styles.body, styles.centerState, { paddingHorizontal: 24 }]}>
         <AlertTriangleIcon />
-        <Text style={{ color: "#fff", fontSize: 18, fontWeight: "700", marginTop: 14, textAlign: "center" }}>
-          Unable to Load Series
+        <Text style={styles.errorTitle}>Unable to Load Series</Text>
+        <Text style={styles.errorSubtitle}>
+          {currentSeriesId
+            ? "Could not fetch series details. Please check your connection and try again."
+            : "No series was selected."}
         </Text>
-        <Text style={{ color: "#94a3b8", fontSize: 13, marginTop: 8, textAlign: "center", lineHeight: 20 }}>
-          {currentSeriesId ? "Could not fetch series details. Please check your connection and try again." : "No series was selected."}
-        </Text>
-        <View style={{ flexDirection: "row", gap: 12, marginTop: 22 }}>
+        <View style={styles.errorActionsRow}>
           <TouchableOpacity
-            style={{ paddingHorizontal: 20, paddingVertical: 10, borderRadius: 10, backgroundColor: "rgba(255,255,255,0.08)" }}
+            style={styles.errorBackBtn}
+            activeOpacity={0.75}
             onPress={() => navigation.goBack()}
           >
-            <Text style={{ color: "#fff", fontWeight: "600" }}>Go Back</Text>
+            <Text style={styles.errorBackBtnText}>Go Back</Text>
           </TouchableOpacity>
           {currentSeriesId && (
             <TouchableOpacity
-              style={{ paddingHorizontal: 20, paddingVertical: 10, borderRadius: 10, backgroundColor: accentColor }}
+              style={[styles.errorRetryBtn, { backgroundColor: accentColor }]}
+              activeOpacity={0.8}
               onPress={() => {
                 setLoading(true);
                 loadSeries();
               }}
             >
-              <Text style={{ color: "#000", fontWeight: "700" }}>Try Again</Text>
+              <Text style={styles.errorRetryBtnText}>Try Again</Text>
             </TouchableOpacity>
           )}
         </View>
@@ -1130,7 +1507,9 @@ export default function SeriesOverview() {
     );
   }
 
-  const progressPercent = Math.round((completeChapters / Math.max(1, totalChapters)) * 100);
+  const progressPercent = Math.round(
+    (completeChapters / Math.max(1, totalChapters)) * 100
+  );
 
   return (
     <GestureHandlerRootView style={styles.body}>
@@ -1140,7 +1519,7 @@ export default function SeriesOverview() {
       <View style={[styles.topHeader, { paddingTop: Math.max(insets.top + 6, 20) }]}>
         <TouchableOpacity
           style={styles.headerIconBtn}
-          activeOpacity={0.7}
+          activeOpacity={0.65}
           onPress={() => navigation.goBack()}
           hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
         >
@@ -1154,18 +1533,17 @@ export default function SeriesOverview() {
         <View style={styles.headerRightActions}>
           <TouchableOpacity
             style={styles.headerIconBtn}
-            activeOpacity={0.7}
+            activeOpacity={0.65}
             onPress={handleShare}
             hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
           >
             <ShareIcon />
           </TouchableOpacity>
 
-          {/* Exit icon only for users who are currently joined in this series */}
           {isJoined && (
             <TouchableOpacity
               style={styles.headerIconBtn}
-              activeOpacity={0.7}
+              activeOpacity={0.65}
               onPress={openExitSheet}
               hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
             >
@@ -1180,12 +1558,13 @@ export default function SeriesOverview() {
       {/* ============================================================ */}
       <ScrollView
         showsVerticalScrollIndicator={false}
+        overScrollMode="never"
         contentContainerStyle={[
           styles.scrollContent,
-          { paddingBottom: isJoined ? insets.bottom + 60 : insets.bottom + 100 },
+          { paddingBottom: isJoined ? insets.bottom + 60 : insets.bottom + 104 },
         ]}
       >
-        {/* 1. HERO COVER: Full-width edge-to-edge, NO box container, NO border radius */}
+        {/* 1. HERO COVER: Edge-to-edge, smooth fade into unified matte bg */}
         <View style={styles.heroCoverWrapper}>
           <CachedImage
             uri={
@@ -1199,8 +1578,8 @@ export default function SeriesOverview() {
             priority="high"
           />
           <LinearGradient
-            colors={["transparent", "rgba(9, 3, 20, 0.4)", "#090314"]}
-            locations={[0, 0.55, 1]}
+            colors={["rgba(0, 0, 0, 0.08)", "rgba(9, 11, 16, 0.45)", SURFACE_BG]}
+            locations={[0, 0.52, 1]}
             style={styles.heroGradientOverlay}
           />
 
@@ -1208,16 +1587,15 @@ export default function SeriesOverview() {
             <Text style={styles.heroSeriesTitle} numberOfLines={2}>
               {seriesData?.title}
             </Text>
-            <Text style={styles.heroAuthorText}>
+            <Text style={styles.heroAuthorText} numberOfLines={1}>
               {seriesData?.author || "READAPT"}
             </Text>
           </View>
         </View>
 
-        {/* 2. STATS & BADGE ROW (Matches Image 1 - NO star rating!) */}
+        {/* 2. STATS & BADGE ROW */}
         <View style={styles.statsRowContainer}>
           <View style={styles.statsInfoLeft}>
-            {/* Chapters / Levels Pill */}
             <View style={styles.statPill}>
               <BookIcon color="#94a3b8" />
               <Text style={styles.statPillText}>
@@ -1225,28 +1603,28 @@ export default function SeriesOverview() {
               </Text>
             </View>
 
-            {/* Joined Count Pill: Clickable ONLY if user has joined this series */}
             <TouchableOpacity
-              style={[styles.statPill, !isJoined && styles.joinedBadgeDisabled]}
+              style={[
+                styles.statPill,
+                isJoined && {
+                  backgroundColor: `${accentColor}14`,
+                  borderColor: `${accentColor}30`,
+                },
+                !isJoined && styles.joinedBadgeDisabled,
+              ]}
               activeOpacity={isJoined ? 0.7 : 1}
               onPress={isJoined ? openMembersSheet : undefined}
               disabled={!isJoined}
             >
               <UsersIcon color={isJoined ? accentColor : "#94a3b8"} />
-              <Text
-                style={[
-                  styles.statPillText,
-                  isJoined && { color: accentColor },
-                ]}
-              >
+              <Text style={[styles.statPillText, isJoined && { color: accentColor }]}>
                 {formatCompactNumber(totalJoinedCount)} joined
               </Text>
             </TouchableOpacity>
           </View>
 
-          {/* Type Badge (Right) */}
           {isFramework ? (
-            <View style={styles.frameworkPurpleBadge}>
+            <View style={styles.frameworkBlueBadge}>
               <Text style={styles.frameworkBadgeText}>Framework</Text>
             </View>
           ) : (
@@ -1256,7 +1634,7 @@ export default function SeriesOverview() {
           )}
         </View>
 
-        {/* 3. IF NOT JOINED: ABOUT CARD WITH LOCKED NOTICE (Matches Image 1) */}
+        {/* 3. IF NOT JOINED: ABOUT CARD WITH LOCKED NOTICE */}
         {!isJoined && (
           <View style={styles.aboutCardContainer}>
             <Text style={styles.aboutCardTitle}>
@@ -1268,7 +1646,6 @@ export default function SeriesOverview() {
 
             <View style={styles.cardDivider} />
 
-            {/* Locked Notice Box */}
             <View style={styles.lockedNoticeBox}>
               <LockSmallIcon />
               <Text style={styles.lockedNoticeText}>
@@ -1282,22 +1659,16 @@ export default function SeriesOverview() {
         {isJoined && (
           <>
             {completeChapters === 0 ? (
-              /* Fresh User (0 completed): NO progress bar UI, NO play icon. Clean heading & chapter row */
               <TouchableOpacity
                 style={[
                   styles.freshStartCard,
-                  { borderColor: isFramework ? "rgba(56, 189, 248, 0.25)" : "rgba(45, 212, 191, 0.25)" },
+                  { borderColor: `${accentColor}38` },
                 ]}
-                activeOpacity={0.8}
+                activeOpacity={0.78}
                 onPress={() => handleStartChapter(firstChapter)}
               >
                 <View style={styles.freshStartLeft}>
-                  <Text
-                    style={[
-                      styles.freshHeadingText,
-                      { color: accentColor },
-                    ]}
-                  >
+                  <Text style={[styles.freshHeadingText, { color: accentColor }]}>
                     {isFramework ? "Level 1" : "Chapter 1"}
                   </Text>
                   <Text style={styles.freshChapterNameText} numberOfLines={1}>
@@ -1307,18 +1678,12 @@ export default function SeriesOverview() {
                 <ChevronRightIcon color={accentColor} size={20} />
               </TouchableOpacity>
             ) : (
-              /* Started Progress Card: Clean crisp border radius, expanded bottom with level name, Q&A ratio, chevron */
               <View
                 style={[
                   styles.progressCardContainer,
-                  {
-                    borderColor: isFramework
-                      ? "rgba(56, 189, 248, 0.2)"
-                      : "rgba(45, 212, 191, 0.2)",
-                  },
+                  { borderColor: `${accentColor}30` },
                 ]}
               >
-                {/* Top Progress Info */}
                 <View style={styles.progressTextRow}>
                   <Text style={styles.progressRatioText}>
                     {completeChapters} of {totalChapters}{" "}
@@ -1332,7 +1697,6 @@ export default function SeriesOverview() {
                   </Text>
                 </View>
 
-                {/* Crisp Progress Bar Track (no sloppy curvy borders) */}
                 <View style={styles.progressBarTrack}>
                   <View
                     style={[
@@ -1345,18 +1709,21 @@ export default function SeriesOverview() {
                   />
                 </View>
 
-                {/* Expanded Bottom Row: Current Level Name, Q&A status, Chevron */}
                 <TouchableOpacity
                   style={styles.progressExpandedBottom}
-                  activeOpacity={0.7}
+                  activeOpacity={0.72}
                   onPress={() => handleStartChapter(currentActiveChapter)}
                 >
                   <View style={styles.expandedBottomLeft}>
                     <View style={styles.progressTagRow}>
                       <Text style={[styles.expandedLevelTag, { color: accentColor }]}>
                         {isSeriesFullyCompleted
-                          ? (isFramework ? `Level ${totalChapters}` : `Chapter ${totalChapters}`)
-                          : (isFramework ? `Level ${currentActiveIdx + 1}` : `Chapter ${currentActiveIdx + 1}`)}
+                          ? isFramework
+                            ? `Level ${totalChapters}`
+                            : `Chapter ${totalChapters}`
+                          : isFramework
+                          ? `Level ${currentActiveIdx + 1}`
+                          : `Chapter ${currentActiveIdx + 1}`}
                       </Text>
                       {(isCurrentActiveCompleted || isSeriesFullyCompleted) && (
                         <View style={styles.progressCompletedBadge}>
@@ -1390,11 +1757,12 @@ export default function SeriesOverview() {
               </View>
             )}
 
-            {/* TABS NAVIGATION */}
+            {/* TABS NAVIGATION WITH SMOOTH SLIDING INDICATOR */}
             <View style={styles.tabsRow}>
               <TouchableOpacity
-                style={[styles.tabBtn, activeTab === "chapters" && styles.tabBtnActive]}
+                style={styles.tabBtn}
                 activeOpacity={0.7}
+                onLayout={handleTabLayout("chapters")}
                 onPress={() => setActiveTab("chapters")}
               >
                 <Text
@@ -1405,14 +1773,12 @@ export default function SeriesOverview() {
                 >
                   {isFramework ? "Levels" : "Chapters"}
                 </Text>
-                {activeTab === "chapters" && (
-                  <View style={[styles.tabIndicator, { backgroundColor: accentColor }]} />
-                )}
               </TouchableOpacity>
 
               <TouchableOpacity
-                style={[styles.tabBtn, activeTab === "about" && styles.tabBtnActive]}
+                style={styles.tabBtn}
                 activeOpacity={0.7}
+                onLayout={handleTabLayout("about")}
                 onPress={() => setActiveTab("about")}
               >
                 <Text
@@ -1423,59 +1789,51 @@ export default function SeriesOverview() {
                 >
                   About
                 </Text>
-                {activeTab === "about" && (
-                  <View style={[styles.tabIndicator, { backgroundColor: accentColor }]} />
-                )}
               </TouchableOpacity>
+
+              <Animated.View
+                style={[
+                  styles.slidingTabIndicator,
+                  { backgroundColor: accentColor },
+                  tabIndicatorAnimatedStyle,
+                ]}
+              />
             </View>
 
             {/* TAB 1: 2-COLUMNS GRID FOR CHAPTERS / LEVELS */}
             {activeTab === "chapters" && (
               <>
                 <View style={styles.chaptersGridContainer}>
-                  {chapterItems.map((item, index) => {
-                    const raw = item?.content;
-                    const chapterData: any = typeof raw === "object" ? raw : item;
-                    const prevItem = index > 0 ? chapterItems[index - 1] : null;
-                    const prevRaw = prevItem?.content;
-                    const prevId = String(
-                      (typeof prevRaw === "object" ? (prevRaw as any)?._id || (prevRaw as any)?.id : prevRaw) || ""
-                    );
-                    // Sequential level locking: Level 1 always unlocked. Level N locked until Level N-1 is completed!
-                    const isLocked = isFramework && index > 0 && (!prevId || !completedChapterIds.includes(prevId));
-                    const isCompleted = completedChapterIds.includes(
-                      String(chapterData?._id || chapterData?.id || "")
-                    );
-
-                    return (
-                      <ContentCard
-                        key={chapterData?._id || index}
-                        book={{
-                          ...chapterData,
-                          series: seriesData?._id || seriesData,
-                        }}
-                        index={index}
-                        seriesType={isFramework ? "framework" : "normal"}
-                        isFramework={isFramework}
-                        isLocked={isLocked}
-                        isCompleted={isCompleted}
-                      />
-                    );
-                  })}
+                  {preparedChapters.map((item) => (
+                    <ContentCard
+                      key={item.key}
+                      book={item.book}
+                      index={item.index}
+                      seriesType={isFramework ? "framework" : "normal"}
+                      isFramework={isFramework}
+                      isLocked={item.isLocked}
+                      isCompleted={item.isCompleted}
+                    />
+                  ))}
                 </View>
 
                 {/* RECOMMENDATION CARD AT BOTTOM WHEN ALL LEVELS COMPLETED */}
-                {completeChapters >= chapterItems.length && chapterItems.length > 0 && (
+                {isSeriesFullyCompleted && (
                   <View style={styles.recommendationSection}>
                     <View style={styles.recommendationHeader}>
-                      <View style={[styles.recommendationBadge, { backgroundColor: `${accentColor}18` }]}>
-                        <Text style={[styles.recommendationBadgeText, { color: accentColor }]}>
+                      <View
+                        style={[
+                          styles.recommendationBadge,
+                          { backgroundColor: `${accentColor}18` },
+                        ]}
+                      >
+                        <Text
+                          style={[styles.recommendationBadgeText, { color: accentColor }]}
+                        >
                           Curriculum Mastered
                         </Text>
                       </View>
-                      <Text style={styles.recommendationTitle}>
-                        Recommended Next Read
-                      </Text>
+                      <Text style={styles.recommendationTitle}>Recommended Next Read</Text>
                       <Text style={styles.recommendationSubtitle}>
                         {seriesData?.recommendationText ||
                           `You've mastered all ${chapterItems.length} levels! Continue growing with this curated recommendation.`}
@@ -1485,7 +1843,9 @@ export default function SeriesOverview() {
                     {loadingRecommendedBook ? (
                       <View style={styles.recBookCardLoading}>
                         <ActivityIndicator size="small" color={accentColor} />
-                        <Text style={styles.recLoadingText}>Finding next recommendation...</Text>
+                        <Text style={styles.recLoadingText}>
+                          Finding next recommendation...
+                        </Text>
                       </View>
                     ) : recommendedBook ? (
                       <View style={styles.recommendedBookCard}>
@@ -1518,9 +1878,11 @@ export default function SeriesOverview() {
                             onPress={() => handleStartChapter(recommendedBook)}
                           >
                             <Text style={styles.recStartButtonText}>
-                              {recommendedBook.type === "audio" ? "Start Listening" : "Read Book"}
+                              {recommendedBook.type === "audio"
+                                ? "Start Listening"
+                                : "Read Book"}
                             </Text>
-                            <ChevronRightIcon color="#090314" size={16} />
+                            <ChevronRightIcon color="#090c14" size={16} />
                           </TouchableOpacity>
                         </View>
                       </View>
@@ -1547,10 +1909,15 @@ export default function SeriesOverview() {
       </ScrollView>
 
       {/* ============================================================ */}
-      {/* 5. FIXED BOTTOM JOIN BUTTON (When NOT joined, matches Image 1) */}
+      {/* 5. FIXED BOTTOM JOIN BUTTON (When NOT joined)                */}
       {/* ============================================================ */}
       {!isJoined && (
-        <View style={[styles.bottomBarFixed, { paddingBottom: Math.max(insets.bottom + 8, 18) }]}>
+        <View
+          style={[
+            styles.bottomBarFixed,
+            { paddingBottom: Math.max(insets.bottom + 10, 18) },
+          ]}
+        >
           <TouchableOpacity
             style={[
               styles.bottomJoinBtn,
@@ -1567,11 +1934,13 @@ export default function SeriesOverview() {
       )}
 
       {/* ============================================================ */}
-      {/* 6. SWITCH SERIES BOTTOM SHEET (Clean Black Theme, Draggable) */}
+      {/* 6. SWITCH SERIES BOTTOM SHEET                                */}
       {/* ============================================================ */}
       {isSwitchSheetVisible && (
         <View style={StyleSheet.absoluteFillObject} pointerEvents="box-none">
-          <Pressable style={styles.sheetBackdrop} onPress={closeSwitchSheet} />
+          <Animated.View style={[styles.sheetBackdrop, switchBackdropAnimatedStyle]}>
+            <Pressable style={StyleSheet.absoluteFillObject} onPress={closeSwitchSheet} />
+          </Animated.View>
           <GestureDetector gesture={switchSheetGesture}>
             <Animated.View
               style={[
@@ -1602,7 +1971,7 @@ export default function SeriesOverview() {
               <View style={styles.sheetActionsRow}>
                 <TouchableOpacity
                   style={styles.sheetDismissBtn}
-                  activeOpacity={0.7}
+                  activeOpacity={0.72}
                   onPress={closeSwitchSheet}
                 >
                   <Text style={styles.sheetDismissBtnText}>Dismiss</Text>
@@ -1610,7 +1979,7 @@ export default function SeriesOverview() {
 
                 <TouchableOpacity
                   style={[styles.sheetContinueBtn, { backgroundColor: accentColor }]}
-                  activeOpacity={0.8}
+                  activeOpacity={0.82}
                   onPress={() => {
                     closeSwitchSheet();
                     executeJoinSeries();
@@ -1625,11 +1994,13 @@ export default function SeriesOverview() {
       )}
 
       {/* ============================================================ */}
-      {/* 7. EXIT SERIES CONFIRMATION SHEET (Clean Black Theme, Draggable) */}
+      {/* 7. EXIT SERIES CONFIRMATION SHEET                            */}
       {/* ============================================================ */}
       {isExitSheetVisible && (
         <View style={StyleSheet.absoluteFillObject} pointerEvents="box-none">
-          <Pressable style={styles.sheetBackdrop} onPress={closeExitSheet} />
+          <Animated.View style={[styles.sheetBackdrop, exitBackdropAnimatedStyle]}>
+            <Pressable style={StyleSheet.absoluteFillObject} onPress={closeExitSheet} />
+          </Animated.View>
           <GestureDetector gesture={exitSheetGesture}>
             <Animated.View
               style={[
@@ -1640,7 +2011,12 @@ export default function SeriesOverview() {
             >
               <View style={styles.sheetDragHandle} />
 
-              <View style={[styles.sheetHeaderIconWrap, { backgroundColor: "rgba(239, 68, 68, 0.12)" }]}>
+              <View
+                style={[
+                  styles.sheetHeaderIconWrap,
+                  { backgroundColor: "rgba(239, 68, 68, 0.12)" },
+                ]}
+              >
                 <ExitDoorIcon />
               </View>
 
@@ -1656,7 +2032,7 @@ export default function SeriesOverview() {
               <View style={styles.sheetActionsRow}>
                 <TouchableOpacity
                   style={styles.sheetDismissBtn}
-                  activeOpacity={0.7}
+                  activeOpacity={0.72}
                   onPress={closeExitSheet}
                 >
                   <Text style={styles.sheetDismissBtnText}>Dismiss</Text>
@@ -1664,10 +2040,12 @@ export default function SeriesOverview() {
 
                 <TouchableOpacity
                   style={[styles.sheetContinueBtn, { backgroundColor: "#ef4444" }]}
-                  activeOpacity={0.8}
+                  activeOpacity={0.82}
                   onPress={executeExitSeries}
                 >
-                  <Text style={[styles.sheetContinueBtnText, { color: "#ffffff" }]}>Exit Series</Text>
+                  <Text style={[styles.sheetContinueBtnText, { color: "#ffffff" }]}>
+                    Exit Series
+                  </Text>
                 </TouchableOpacity>
               </View>
             </Animated.View>
@@ -1676,13 +2054,16 @@ export default function SeriesOverview() {
       )}
 
       {/* ============================================================ */}
-      {/* 8. JOINED MEMBERS BOTTOM SHEET (Clean Flat Rows, No Cards)   */}
+      {/* 8. JOINED MEMBERS BOTTOM SHEET (Virtualized FlatList)        */}
       {/* ============================================================ */}
       {isMembersSheetVisible && (
         <View style={StyleSheet.absoluteFillObject} pointerEvents="box-none">
-          <Pressable style={styles.sheetBackdrop} onPress={closeMembersSheet} />
-          <Animated.View style={[styles.membersBottomSheetPanel, membersSheetAnimatedStyle]}>
-            {/* Top Draggable Area (Handle + Header, No close icon) */}
+          <Animated.View style={[styles.sheetBackdrop, membersBackdropAnimatedStyle]}>
+            <Pressable style={StyleSheet.absoluteFillObject} onPress={closeMembersSheet} />
+          </Animated.View>
+          <Animated.View
+            style={[styles.membersBottomSheetPanel, membersSheetAnimatedStyle]}
+          >
             <GestureDetector gesture={membersSheetGesture}>
               <View style={styles.sheetTopDragArea}>
                 <View style={styles.sheetHandleContainer}>
@@ -1692,7 +2073,12 @@ export default function SeriesOverview() {
                 <View style={styles.membersSheetHeader}>
                   <View style={styles.membersSheetHeaderLeft}>
                     <Text style={styles.membersSheetTitle}>Joined Members</Text>
-                    <View style={[styles.membersTotalPill, { backgroundColor: `${accentColor}18` }]}>
+                    <View
+                      style={[
+                        styles.membersTotalPill,
+                        { backgroundColor: `${accentColor}18` },
+                      ]}
+                    >
                       <Text style={[styles.membersTotalText, { color: accentColor }]}>
                         {formatCompactNumber(totalJoinedCount)} Members
                       </Text>
@@ -1702,107 +2088,31 @@ export default function SeriesOverview() {
               </View>
             </GestureDetector>
 
-            {/* Members Flat Row List (No cards, no colored borders) */}
-            <ScrollView
+            <FlatList
+              data={flatMembersData}
+              renderItem={renderMemberItem}
+              keyExtractor={memberKeyExtractor}
               showsVerticalScrollIndicator={false}
+              overScrollMode="never"
+              initialNumToRender={12}
+              maxToRenderPerBatch={10}
+              windowSize={5}
+              removeClippedSubviews={Platform.OS === "android"}
               contentContainerStyle={[
                 styles.membersVerticalListContent,
                 { paddingBottom: Math.max(insets.bottom + 20, 36) },
               ]}
-            >
-              {/* Top "You" Row: Pure flat row with pp, name, username, and YOU tag */}
-              {currentUserData && (
-                <View style={styles.memberRowItem}>
-                  <View style={styles.avatarWrap}>
-                    <CachedImage
-                      uri={currentUserData.image}
-                      label={currentUserData.name}
-                      style={styles.memberAvatarImg}
-                      letterSize={15}
-                      transition={0}
-                      placeholder={
-                        <View
-                          style={[
-                            styles.memberAvatarFallback,
-                            { backgroundColor: `${accentColor}25` },
-                          ]}
-                        >
-                          <Text style={[styles.avatarInitialText, { color: accentColor }]}>
-                            {getInitials(currentUserData.name)}
-                          </Text>
-                        </View>
-                      }
-                    />
-                  </View>
-
-                  <View style={styles.memberInfoCol}>
-                    <View style={styles.memberNameRow}>
-                      <Text style={styles.memberNameText} numberOfLines={1}>
-                        {currentUserData.name}
-                      </Text>
-                      <View
-                        style={[
-                          styles.youBadgePill,
-                          { backgroundColor: `${accentColor}20` },
-                        ]}
-                      >
-                        <Text style={[styles.youBadgeText, { color: accentColor }]}>
-                          YOU
-                        </Text>
-                      </View>
-                    </View>
-                    <Text
-                      style={[styles.memberUsernameText, { color: accentColor }]}
-                      numberOfLines={1}
-                    >
-                      @{currentUserData.username.replace(/^@/, "")}
-                    </Text>
-                  </View>
-                </View>
-              )}
-
-              {/* Other Members Flat Rows: Pure flat row with pp, name, username */}
-              {otherMembers.map((m) => (
-                <View key={m.id} style={styles.memberRowItem}>
-                  <View style={styles.avatarWrap}>
-                    <CachedImage
-                      uri={m.image}
-                      label={m.name}
-                      style={styles.memberAvatarImg}
-                      letterSize={15}
-                      transition={0}
-                      placeholder={
-                        <View style={styles.memberAvatarFallback}>
-                          <Text style={styles.avatarInitialText}>
-                            {getInitials(m.name)}
-                          </Text>
-                        </View>
-                      }
-                    />
-                  </View>
-
-                  <View style={styles.memberInfoCol}>
-                    <Text style={styles.memberNameText} numberOfLines={1}>
-                      {m.name}
-                    </Text>
-                    <Text style={styles.memberUsernameText} numberOfLines={1}>
-                      @{m.username.replace(/^@/, "")}
-                    </Text>
-                  </View>
-                </View>
-              ))}
-
-              {/* Empty State */}
-              {otherMembers.length === 0 && !currentUserData && (
+              ListEmptyComponent={
                 <View style={styles.emptyMembersWrap}>
                   <UsersIcon color="#64748b" />
                   <Text style={styles.emptyMembersTitle}>No learners joined yet</Text>
                   <Text style={styles.emptyMembersSubtitle}>
-                    Be the first to join this {isFramework ? "framework" : "series"} and start learning!
+                    Be the first to join this {isFramework ? "framework" : "series"} and
+                    start learning!
                   </Text>
                 </View>
-              )}
-            </ScrollView>
+              }
+            />
           </Animated.View>
         </View>
       )}
@@ -1813,15 +2123,63 @@ export default function SeriesOverview() {
 const styles = StyleSheet.create({
   body: {
     flex: 1,
-    backgroundColor: pallete.bgmain,
+    backgroundColor: SURFACE_BG,
   },
+  centerState: {
+    justifyContent: "center",
+    alignItems: "center",
+  },
+  errorTitle: {
+    color: "#ffffff",
+    fontSize: 18,
+    fontWeight: "700",
+    marginTop: 14,
+    textAlign: "center",
+  },
+  errorSubtitle: {
+    color: "#94a3b8",
+    fontSize: 13,
+    marginTop: 8,
+    textAlign: "center",
+    lineHeight: 20,
+  },
+  errorActionsRow: {
+    flexDirection: "row",
+    gap: 12,
+    marginTop: 22,
+  },
+  errorBackBtn: {
+    paddingHorizontal: 20,
+    paddingVertical: 11,
+    borderRadius: 12,
+    backgroundColor: SURFACE_SUBTLE,
+    borderWidth: 1,
+    borderColor: BORDER_SUBTLE,
+  },
+  errorBackBtnText: {
+    color: "#ffffff",
+    fontWeight: "600",
+    fontSize: 14,
+  },
+  errorRetryBtn: {
+    paddingHorizontal: 20,
+    paddingVertical: 11,
+    borderRadius: 12,
+  },
+  errorRetryBtnText: {
+    color: "#090c14",
+    fontWeight: "700",
+    fontSize: 14,
+  },
+
+  // Top Header
   topHeader: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    paddingHorizontal: 16,
+    paddingHorizontal: GUTTER - 2,
     paddingBottom: 10,
-    backgroundColor: "#090314",
+    backgroundColor: SURFACE_BG,
     zIndex: 20,
   },
   headerIconBtn: {
@@ -1830,12 +2188,13 @@ const styles = StyleSheet.create({
     borderRadius: 19,
     alignItems: "center",
     justifyContent: "center",
+    backgroundColor: "rgba(255, 255, 255, 0.04)",
   },
   headerTitleText: {
-    fontSize: 17,
+    fontSize: 16.5,
     fontWeight: "700",
     color: "#ffffff",
-    letterSpacing: 0.1,
+    letterSpacing: 0.15,
   },
   headerRightActions: {
     flexDirection: "row",
@@ -1846,12 +2205,12 @@ const styles = StyleSheet.create({
     paddingBottom: 60,
   },
 
-  // 1. Hero Cover (Edge to edge, no side margins, no box container, no border radius)
+  // 1. Hero Cover
   heroCoverWrapper: {
     width: SCREEN_WIDTH,
     height: 240,
     position: "relative",
-    backgroundColor: "#131927",
+    backgroundColor: SURFACE_CARD,
   },
   heroCoverImage: {
     width: "100%",
@@ -1862,31 +2221,32 @@ const styles = StyleSheet.create({
   },
   heroFloatingDetails: {
     position: "absolute",
-    bottom: 16,
-    left: 18,
-    right: 18,
+    bottom: 14,
+    left: GUTTER,
+    right: GUTTER,
   },
   heroSeriesTitle: {
     fontSize: 24,
     fontWeight: "800",
     color: "#ffffff",
     lineHeight: 30,
-    letterSpacing: 0.2,
+    letterSpacing: -0.2,
   },
   heroAuthorText: {
     fontSize: 13,
     color: "#94a3b8",
     marginTop: 4,
     fontWeight: "500",
+    letterSpacing: 0.2,
   },
 
-  // 2. Stats & Badge Row (Matches Image 1)
+  // 2. Stats & Badge Row
   statsRowContainer: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
     marginTop: 14,
-    paddingHorizontal: 18,
+    paddingHorizontal: GUTTER,
   },
   statsInfoLeft: {
     flexDirection: "row",
@@ -1897,60 +2257,65 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
-    backgroundColor: "rgba(255, 255, 255, 0.05)",
+    backgroundColor: SURFACE_SUBTLE,
+    borderWidth: 1,
+    borderColor: BORDER_HAIRLINE,
     paddingHorizontal: 10,
-    paddingVertical: 5,
+    paddingVertical: 5.5,
     borderRadius: 14,
   },
   statPillText: {
     fontSize: 12.5,
-    fontWeight: "500",
+    fontWeight: "600",
     color: "#94a3b8",
   },
   joinedBadgeDisabled: {
-    opacity: 0.8,
+    opacity: 0.85,
   },
-  frameworkPurpleBadge: {
-    backgroundColor: "#7c3aed",
+  frameworkBlueBadge: {
+    backgroundColor: "rgba(56, 189, 248, 0.15)",
     paddingHorizontal: 10,
-    paddingVertical: 4.5,
+    paddingVertical: 5,
     borderRadius: 8,
+    borderWidth: 1,
+    borderColor: "rgba(56, 189, 248, 0.35)",
   },
   frameworkBadgeText: {
-    color: "#ffffff",
+    color: "#38bdf8",
     fontSize: 11,
     fontWeight: "700",
     letterSpacing: 0.3,
   },
   seriesGreenBadge: {
-    backgroundColor: "rgba(16, 185, 129, 0.2)",
+    backgroundColor: "rgba(45, 212, 191, 0.14)",
     paddingHorizontal: 10,
-    paddingVertical: 4.5,
+    paddingVertical: 5,
     borderRadius: 8,
     borderWidth: 1,
-    borderColor: "rgba(16, 185, 129, 0.3)",
+    borderColor: "rgba(45, 212, 191, 0.32)",
   },
   seriesBadgeText: {
-    color: "#10b981",
+    color: "#2dd4bf",
     fontSize: 11,
     fontWeight: "700",
+    letterSpacing: 0.3,
   },
 
-  // 3. About Card (Matches Image 1 when NOT joined)
+  // 3. About Card (When NOT joined)
   aboutCardContainer: {
-    backgroundColor: "#111625",
+    backgroundColor: SURFACE_CARD,
     borderRadius: 16,
     borderWidth: 1,
-    borderColor: "rgba(255, 255, 255, 0.08)",
+    borderColor: BORDER_SUBTLE,
     padding: 18,
-    marginHorizontal: 18,
+    marginHorizontal: GUTTER,
     marginTop: 16,
   },
   aboutCardTitle: {
     fontSize: 16,
     fontWeight: "700",
     color: "#ffffff",
-    marginBottom: 6,
+    marginBottom: 8,
   },
   aboutCardDescription: {
     fontSize: 14,
@@ -1959,20 +2324,20 @@ const styles = StyleSheet.create({
   },
   cardDivider: {
     height: 1,
-    backgroundColor: "rgba(255, 255, 255, 0.07)",
+    backgroundColor: BORDER_HAIRLINE,
     marginVertical: 16,
   },
   lockedNoticeBox: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
-    backgroundColor: "rgba(255, 255, 255, 0.02)",
+    backgroundColor: "rgba(255, 255, 255, 0.025)",
     borderWidth: 1,
     borderStyle: "dashed",
-    borderColor: "rgba(255, 255, 255, 0.12)",
+    borderColor: "rgba(255, 255, 255, 0.14)",
     borderRadius: 12,
-    paddingVertical: 14,
-    paddingHorizontal: 16,
+    paddingVertical: 13,
+    paddingHorizontal: 14,
     gap: 8,
   },
   lockedNoticeText: {
@@ -1983,17 +2348,17 @@ const styles = StyleSheet.create({
     textAlign: "center",
   },
 
-  // Fixed Bottom Bar & Join Button (Matches Image 1)
+  // Fixed Bottom Bar & Join Button
   bottomBarFixed: {
     position: "absolute",
     bottom: 0,
     left: 0,
     right: 0,
-    backgroundColor: "#090314",
-    paddingHorizontal: 18,
+    backgroundColor: SURFACE_BG,
+    paddingHorizontal: GUTTER,
     paddingTop: 12,
     borderTopWidth: 1,
-    borderTopColor: "rgba(255, 255, 255, 0.06)",
+    borderTopColor: BORDER_HAIRLINE,
     zIndex: 30,
   },
   bottomJoinBtn: {
@@ -2001,24 +2366,24 @@ const styles = StyleSheet.create({
     borderRadius: 14,
     alignItems: "center",
     justifyContent: "center",
-    elevation: 4,
   },
   bottomJoinBtnText: {
-    color: "#090314",
-    fontSize: 15.5,
+    color: "#090c14",
+    fontSize: 15,
     fontWeight: "700",
+    letterSpacing: 0.1,
   },
 
-  // Fresh Start Card (Clean modern border radius, no play icon, heading text)
+  // Fresh Start Card
   freshStartCard: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    backgroundColor: "#111625",
-    borderRadius: 12,
+    backgroundColor: SURFACE_CARD,
+    borderRadius: 14,
     paddingHorizontal: 16,
     paddingVertical: 14,
-    marginHorizontal: 18,
+    marginHorizontal: GUTTER,
     marginTop: 18,
     borderWidth: 1,
   },
@@ -2031,7 +2396,7 @@ const styles = StyleSheet.create({
     fontWeight: "700",
     textTransform: "uppercase",
     letterSpacing: 0.5,
-    marginBottom: 2,
+    marginBottom: 3,
   },
   freshChapterNameText: {
     fontSize: 14.5,
@@ -2039,12 +2404,12 @@ const styles = StyleSheet.create({
     color: "#ffffff",
   },
 
-  // Progress Card Container (Crisp modern border radius)
+  // Progress Card Container
   progressCardContainer: {
-    backgroundColor: "#111625",
-    borderRadius: 12,
+    backgroundColor: SURFACE_CARD,
+    borderRadius: 14,
     padding: 16,
-    marginHorizontal: 18,
+    marginHorizontal: GUTTER,
     marginTop: 18,
     borderWidth: 1,
   },
@@ -2081,7 +2446,7 @@ const styles = StyleSheet.create({
     marginTop: 14,
     paddingTop: 12,
     borderTopWidth: 1,
-    borderTopColor: "rgba(255, 255, 255, 0.06)",
+    borderTopColor: BORDER_HAIRLINE,
   },
   expandedBottomLeft: {
     flex: 1,
@@ -2114,43 +2479,41 @@ const styles = StyleSheet.create({
     letterSpacing: 0.4,
   },
   expandedLevelTitle: {
-    fontSize: 13.5,
+    fontSize: 14,
     fontWeight: "600",
     color: "#ffffff",
     marginTop: 1,
   },
   expandedQnaText: {
-    fontSize: 11.5,
+    fontSize: 12,
     color: "#94a3b8",
     marginTop: 2,
     fontWeight: "500",
   },
 
-  // Tabs Row
+  // Tabs Row with Sliding Indicator
   tabsRow: {
     flexDirection: "row",
     alignItems: "center",
     marginTop: 22,
-    paddingHorizontal: 18,
+    paddingHorizontal: GUTTER,
     borderBottomWidth: 1,
-    borderBottomColor: "rgba(255, 255, 255, 0.08)",
+    borderBottomColor: BORDER_SUBTLE,
+    position: "relative",
   },
   tabBtn: {
     paddingVertical: 12,
     marginRight: 28,
-    position: "relative",
   },
-  tabBtnActive: {},
   tabBtnText: {
     fontSize: 15,
     fontWeight: "600",
     color: "#64748b",
   },
-  tabIndicator: {
+  slidingTabIndicator: {
     position: "absolute",
     bottom: -1,
     left: 0,
-    right: 0,
     height: 2.5,
     borderRadius: 2,
   },
@@ -2160,13 +2523,13 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     flexWrap: "wrap",
     justifyContent: "space-between",
-    paddingHorizontal: 20,
+    paddingHorizontal: GUTTER,
     paddingTop: 16,
   },
 
   // About Tab Content (When Joined)
   aboutTabWrapper: {
-    paddingHorizontal: 18,
+    paddingHorizontal: GUTTER,
     paddingTop: 18,
   },
   aboutSectionHeading: {
@@ -2182,7 +2545,7 @@ const styles = StyleSheet.create({
     letterSpacing: 0.1,
   },
 
-  // Bottom Sheets (Pure dark black aesthetic, smooth timing)
+  // Bottom Sheets (Unified Matte Dark Surface)
   sheetBackdrop: {
     ...StyleSheet.absoluteFillObject,
     backgroundColor: "rgba(0, 0, 0, 0.72)",
@@ -2192,11 +2555,13 @@ const styles = StyleSheet.create({
     bottom: 0,
     left: 0,
     right: 0,
-    backgroundColor: "#0d0718",
+    backgroundColor: SURFACE_SHEET,
     borderTopLeftRadius: 22,
     borderTopRightRadius: 22,
-    borderWidth: 1,
-    borderColor: "rgba(255, 255, 255, 0.08)",
+    borderTopWidth: 1,
+    borderLeftWidth: 1,
+    borderRightWidth: 1,
+    borderColor: BORDER_SUBTLE,
     paddingHorizontal: 22,
     paddingTop: 12,
     paddingBottom: Platform.OS === "ios" ? 38 : 24,
@@ -2207,7 +2572,7 @@ const styles = StyleSheet.create({
     width: 38,
     height: 4,
     borderRadius: 2,
-    backgroundColor: "rgba(255, 255, 255, 0.25)",
+    backgroundColor: "rgba(255, 255, 255, 0.24)",
     marginBottom: 18,
   },
   sheetHeaderIconWrap: {
@@ -2243,11 +2608,11 @@ const styles = StyleSheet.create({
     flex: 1,
     height: 46,
     borderRadius: 12,
-    backgroundColor: "rgba(255, 255, 255, 0.06)",
+    backgroundColor: SURFACE_SUBTLE,
     alignItems: "center",
     justifyContent: "center",
     borderWidth: 1,
-    borderColor: "rgba(255, 255, 255, 0.1)",
+    borderColor: BORDER_SUBTLE,
   },
   sheetDismissBtnText: {
     color: "#ffffff",
@@ -2262,7 +2627,7 @@ const styles = StyleSheet.create({
     justifyContent: "center",
   },
   sheetContinueBtnText: {
-    color: "#090314",
+    color: "#090c14",
     fontSize: 14.5,
     fontWeight: "700",
   },
@@ -2274,17 +2639,19 @@ const styles = StyleSheet.create({
     left: 0,
     right: 0,
     height: SCREEN_HEIGHT * 0.72,
-    backgroundColor: "#0d0718",
+    backgroundColor: SURFACE_SHEET,
     borderTopLeftRadius: 22,
     borderTopRightRadius: 22,
-    borderWidth: 1,
-    borderColor: "rgba(255, 255, 255, 0.08)",
+    borderTopWidth: 1,
+    borderLeftWidth: 1,
+    borderRightWidth: 1,
+    borderColor: BORDER_SUBTLE,
     zIndex: 100,
     overflow: "hidden",
   },
   sheetTopDragArea: {
     width: "100%",
-    backgroundColor: "#0d0718",
+    backgroundColor: SURFACE_SHEET,
   },
   sheetHandleContainer: {
     width: "100%",
@@ -2294,10 +2661,10 @@ const styles = StyleSheet.create({
     paddingBottom: 8,
   },
   membersSheetDragHandle: {
-    width: 42,
-    height: 4.5,
-    borderRadius: 3,
-    backgroundColor: "rgba(255, 255, 255, 0.3)",
+    width: 40,
+    height: 4,
+    borderRadius: 2,
+    backgroundColor: "rgba(255, 255, 255, 0.26)",
     alignSelf: "center",
   },
   membersSheetHeader: {
@@ -2307,7 +2674,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 20,
     paddingBottom: 14,
     borderBottomWidth: 1,
-    borderBottomColor: "rgba(255, 255, 255, 0.05)",
+    borderBottomColor: BORDER_HAIRLINE,
   },
   membersSheetHeaderLeft: {
     flexDirection: "row",
@@ -2315,7 +2682,7 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   membersSheetTitle: {
-    fontSize: 18,
+    fontSize: 17.5,
     fontWeight: "700",
     color: "#ffffff",
   },
@@ -2330,7 +2697,7 @@ const styles = StyleSheet.create({
   },
   membersVerticalListContent: {
     paddingHorizontal: 20,
-    paddingTop: 10,
+    paddingTop: 8,
   },
   memberRowItem: {
     flexDirection: "row",
@@ -2411,15 +2778,17 @@ const styles = StyleSheet.create({
     maxWidth: 240,
     lineHeight: 18,
   },
+
+  // Recommendation Section
   recommendationSection: {
-    marginTop: 28,
+    marginTop: 26,
     marginBottom: 20,
     paddingTop: 20,
     borderTopWidth: 1,
-    borderTopColor: "rgba(255, 255, 255, 0.08)",
+    borderTopColor: BORDER_SUBTLE,
   },
   recommendationHeader: {
-    paddingHorizontal: 20,
+    paddingHorizontal: GUTTER,
     marginBottom: 12,
   },
   recommendationBadge: {
@@ -2447,13 +2816,13 @@ const styles = StyleSheet.create({
   },
   recommendedBookCard: {
     flexDirection: "row",
-    backgroundColor: "#111625",
+    backgroundColor: SURFACE_CARD,
     borderRadius: 14,
     padding: 14,
-    marginHorizontal: 20,
+    marginHorizontal: GUTTER,
     marginTop: 10,
     borderWidth: 1,
-    borderColor: "rgba(255, 255, 255, 0.08)",
+    borderColor: BORDER_SUBTLE,
     alignItems: "center",
   },
   recommendedBookCover: {
@@ -2469,7 +2838,7 @@ const styles = StyleSheet.create({
   },
   recTypeBadge: {
     alignSelf: "flex-start",
-    backgroundColor: "rgba(255, 255, 255, 0.05)",
+    backgroundColor: SURFACE_SUBTLE,
     paddingHorizontal: 7,
     paddingVertical: 2,
     borderRadius: 4,
@@ -2504,7 +2873,7 @@ const styles = StyleSheet.create({
     gap: 4,
   },
   recStartButtonText: {
-    color: "#090314",
+    color: "#090c14",
     fontSize: 13,
     fontWeight: "700",
   },
@@ -2512,14 +2881,14 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
-    backgroundColor: "#111625",
+    backgroundColor: SURFACE_CARD,
     borderRadius: 14,
     paddingVertical: 28,
-    marginHorizontal: 20,
+    marginHorizontal: GUTTER,
     marginTop: 10,
     gap: 10,
     borderWidth: 1,
-    borderColor: "rgba(255, 255, 255, 0.08)",
+    borderColor: BORDER_SUBTLE,
   },
   recLoadingText: {
     color: "#94a3b8",

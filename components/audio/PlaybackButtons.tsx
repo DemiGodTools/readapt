@@ -30,10 +30,11 @@ interface PlaybackButtonsProps {
   skipBy: (amount: number) => void;
   canSeek: boolean;
   source: IChapter | null;
+  initialPositionSec?: number;
 }
 
 export const PlaybackButtons = memo(
-  ({ skipBy, canSeek, source }: PlaybackButtonsProps) => {
+  ({ skipBy, canSeek, source, initialPositionSec = 0 }: PlaybackButtonsProps) => {
     const sourceId = getTrackId(source);
     const currentTrackId = useAudioCurrentTrackId();
     const isPlaying = useAudioIsPlaying(sourceId);
@@ -66,7 +67,7 @@ export const PlaybackButtons = memo(
           togglePlay();
         }
       } else {
-        playTrack(source);
+        playTrack(source, initialPositionSec);
       }
     }, [
       source,
@@ -76,6 +77,7 @@ export const PlaybackButtons = memo(
       togglePlay,
       retryCurrentTrack,
       playTrack,
+      initialPositionSec,
       triggerRipple,
     ]);
 

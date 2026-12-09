@@ -8,6 +8,7 @@ import {
   Linking,
   BackHandler,
   Dimensions,
+  Platform,
 } from "react-native";
 import { Image as ExpoImage } from "expo-image";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -47,6 +48,7 @@ interface ForceUpdateModalProps {
   visible: boolean;
   versionInfo?: VersionInfo | null;
   isPreview?: boolean;
+  isOptional?: boolean;
   onClose?: () => void;
 }
 
@@ -218,16 +220,17 @@ export default function ForceUpdateModal({
   visible,
   versionInfo,
   isPreview = false,
+  isOptional = false,
   onClose,
 }: ForceUpdateModalProps) {
   const insets = useSafeAreaInsets();
 
-  // Lock hardware back press on Android when force update is active
+  // Lock hardware back press on Android only when force update is active
   useEffect(() => {
-    if (!visible || isPreview) return;
+    if (!visible || isPreview || isOptional) return;
     const sub = BackHandler.addEventListener("hardwareBackPress", () => true);
     return () => sub.remove();
-  }, [visible, isPreview]);
+  }, [visible, isPreview, isOptional]);
 
   if (!visible) return null;
 
@@ -270,7 +273,7 @@ export default function ForceUpdateModal({
       animationType="fade"
       statusBarTranslucent
       onRequestClose={() => {
-        if (isPreview && onClose) onClose();
+        if ((isPreview || isOptional) && onClose) onClose();
       }}
     >
       <View style={styles.container}>
@@ -318,10 +321,12 @@ export default function ForceUpdateModal({
           {/* Spacer framing the Rocket & Clouds inside update.png */}
           <View style={{ height: heroImageHeight - Math.max(insets.top + 8, 22) - 22 }} />
 
-          {/* Update Required Pill Badge */}
+          {/* Update Required / Available Pill Badge */}
           <View style={styles.requiredPill}>
             <SyncRefreshIcon size={15} color={THEME.tealPrimary} />
-            <Text style={styles.requiredPillText}>UPDATE REQUIRED</Text>
+            <Text style={styles.requiredPillText}>
+              {isOptional ? "NEW UPDATE AVAILABLE" : "UPDATE REQUIRED"}
+            </Text>
           </View>
 
           {/* Headline & Supporting Subtitle */}
@@ -352,15 +357,19 @@ export default function ForceUpdateModal({
             </View>
           </View>
 
-          {/* Required Info Banner Card */}
+          {/* Required / Optional Info Banner Card */}
           <View style={styles.infoBannerCard}>
             <InfoCircleOutlineIcon size={30} color={THEME.tealPrimary} />
             <View style={styles.infoBannerTextWrap}>
               <Text style={styles.infoBannerTitle}>
-                Update now to keep enjoying READAPT
+                {isOptional
+                  ? "A newer version of READAPT is ready"
+                  : "Update now to keep enjoying READAPT"}
               </Text>
               <Text style={styles.infoBannerSub}>
-                This update is required to continue using the app.
+                {isOptional
+                  ? "Update anytime to unlock the latest improvements."
+                  : "This update is required to continue using the app."}
               </Text>
             </View>
           </View>
@@ -378,18 +387,22 @@ export default function ForceUpdateModal({
               style={styles.primaryBtnGradient}
             >
               <GooglePlayTriangleIcon size={22} />
-              <Text style={styles.primaryBtnText}>Update on Play Store</Text>
+              <Text style={styles.primaryBtnText}>
+                {Platform.OS === "ios" ? "Update on App Store" : "Update on Play Store"}
+              </Text>
             </LinearGradient>
           </TouchableOpacity>
 
-          {/* Preview Mode Dismiss Link */}
-          {isPreview && onClose ? (
+          {/* Optional Update / Preview Mode Dismiss Link */}
+          {(isOptional || isPreview) && onClose ? (
             <TouchableOpacity
               style={styles.exitPreviewBtn}
               activeOpacity={0.7}
               onPress={onClose}
             >
-              <Text style={styles.exitPreviewText}>Exit Preview Mode</Text>
+              <Text style={styles.exitPreviewText}>
+                {isPreview ? "Exit Preview Mode" : "Maybe Later"}
+              </Text>
             </TouchableOpacity>
           ) : null}
         </View>

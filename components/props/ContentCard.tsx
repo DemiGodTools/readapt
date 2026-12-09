@@ -12,6 +12,7 @@ import { useUser } from "../../hooks/useUser";
 import { useToast } from "../../hooks/useToast";
 import { IUser } from "../../types/User";
 import { canUserAccessChapter } from "../../lib/entitlements";
+import { checkAndOpenSeriesGateIfBlocked } from "../../lib/seriesAccessGuard";
 import CachedImage from "./CachedImage";
 import { LikeManager } from "../../lib/likeManager";
 import { getChapterStats } from "../../lib/chapterStats";
@@ -103,6 +104,10 @@ const ContentCard = memo(
         showToast({
           title: accessCheck.reason || "Upgrade your subscription to access this content.",
         });
+        return;
+      }
+
+      if (checkAndOpenSeriesGateIfBlocked(finalBookData, user?.joinedSeries)) {
         return;
       }
 

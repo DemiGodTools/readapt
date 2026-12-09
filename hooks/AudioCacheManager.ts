@@ -33,10 +33,21 @@ const ensureCacheDir = async () => {
   } catch (_) {}
 };
 
+const normalizeCacheUrl = (url: string): string => {
+  if (!url) return "";
+  const clean = url.trim();
+  // Strip rotating HMAC query params (?exp=...&sig=...) so CDN signed URLs hit the same cache entry
+  if (clean.includes("exp=") && clean.includes("sig=")) {
+    return clean.split("?")[0];
+  }
+  return clean;
+};
+
 const getUrlHash = (str: string): string => {
+  const norm = normalizeCacheUrl(str);
   let h = 0;
-  for (let i = 0; i < str.length; i++) {
-    h = (Math.imul(31, h) + str.charCodeAt(i)) | 0;
+  for (let i = 0; i < norm.length; i++) {
+    h = (Math.imul(31, h) + norm.charCodeAt(i)) | 0;
   }
   return Math.abs(h).toString(36);
 };
@@ -44,8 +55,68 @@ const getUrlHash = (str: string): string => {
 const sanitizeFileName = (id: string, url: string): string => {
   const safeId = (id || "track").replace(/[^a-zA-Z0-9_-]/g, "_");
   const urlHash = getUrlHash(url || "");
-  const ext = url.includes(".m4a") ? ".m4a" : url.includes(".aac") ? ".aac" : ".mp3";
+  const cleanPath = (url || "").split("?")[0].toLowerCase();
+  const ext = cleanPath.endsWith(".m4a")
+    ? ".m4a"
+    : cleanPath.endsWith(".aac")
+    ? ".aac"
+    : cleanPath.endsWith(".opus")
+    ? ".opus"
+    : cleanPath.endsWith(".ogg")
+    ? ".ogg"
+    : cleanPath.endsWith(".wav")
+    ? ".wav"
+    : ".mp3";
   return `${safeId}_${urlHash}${ext}`;
+};
+
+const isInvalidContentType = (headers?: Record<string, any>): boolean => {
+  if (!headers || typeof headers !== "object") return false;
+  const ct = String(
+    headers["content-type"] || headers["Content-Type"] || ""
+  ).toLowerCase();
+  if (!ct) return false;
+  return (
+    ct.includes("text/html") ||
+    ct.includes("text/plain") ||
+    ct.includes("application/json") ||
+    ct.includes("application/xml")
+  );
+};
+
+export const verifyAudioFileIntegrity = async (
+  uri: string
+): Promise<{ valid: boolean; sizeBytes: number }> => {
+  try {
+    const info = await FileSystem.getInfoAsync(uri);
+    const sizeBytes = info.exists && "size" in info ? Number(info.size || 0) : 0;
+    if (!info.exists || sizeBytes <= 4096) {
+      return { valid: false, sizeBytes };
+    }
+    // Check first 64 bytes to reject cached HTML/JSON error pages
+    const b64Head = await FileSystem.readAsStringAsync(uri, {
+      encoding: FileSystem.EncodingType.Base64,
+      length: 48,
+      position: 0,
+    }).catch(() => "");
+    if (b64Head && typeof globalThis.atob === "function") {
+      try {
+        const headText = globalThis.atob(b64Head).trimStart().toLowerCase();
+        if (
+          headText.startsWith("<!doctype") ||
+          headText.startsWith("<html") ||
+          headText.startsWith("<xml") ||
+          headText.startsWith("{\"error") ||
+          headText.startsWith("{\"success\":false")
+        ) {
+          return { valid: false, sizeBytes };
+        }
+      } catch (_) {}
+    }
+    return { valid: true, sizeBytes };
+  } catch {
+    return { valid: false, sizeBytes: 0 };
+  }
 };
 
 const loadIndex = async () => {
@@ -111,36 +182,54 @@ export const AudioCacheManager = {
       }
 
       await loadIndex();
+      const normalizedRemote = normalizeCacheUrl(remoteUrl);
       const item = cacheIndex.get(trackId);
       if (item) {
-        if (item.url === remoteUrl) {
-          const itemInfo = await FileSystem.getInfoAsync(item.localPath);
-          if (itemInfo.exists && (itemInfo.size ?? 0) > 4096) {
+        if (normalizeCacheUrl(item.url) === normalizedRemote && item.isComplete) {
+          const check = await verifyAudioFileIntegrity(item.localPath);
+          if (check.valid) {
             item.lastUsedAt = Date.now();
             scheduleSaveIndex();
-            return { uri: item.localPath, isComplete: item.isComplete };
+            return { uri: item.localPath, isComplete: true };
           }
         }
+        // Stale URL or corrupted/missing file on disk: clean up both disk & index
+        await FileSystem.deleteAsync(item.localPath, { idempotent: true }).catch(() => {});
         cacheIndex.delete(trackId);
         scheduleSaveIndex();
-      }
-
-      const filePath = `${CACHE_DIR}${sanitizeFileName(trackId, remoteUrl)}`;
-      const fileInfo = await FileSystem.getInfoAsync(filePath);
-      if (fileInfo.exists && (fileInfo.size ?? 0) > 4096 && item?.isComplete) {
-        return { uri: filePath, isComplete: true };
       }
     } catch (_) {}
     return null;
   },
 
-  async cacheTrackInBackground(trackId: string, remoteUrl: string): Promise<void> {
-    if (!remoteUrl || !remoteUrl.startsWith("http")) return;
-    const downloadKey = `${trackId}_${getUrlHash(remoteUrl)}`;
-    if (activeDownloads.has(downloadKey)) return;
+  async evictTrack(trackId: string): Promise<void> {
+    try {
+      await loadIndex();
+      const item = cacheIndex.get(trackId);
+      if (item) {
+        await FileSystem.deleteAsync(item.localPath, { idempotent: true }).catch(() => {});
+        cacheIndex.delete(trackId);
+        await flushSaveIndex();
+      }
+    } catch (_) {}
+  },
+
+  async cacheTrackInBackground(trackId: string, remoteUrl: string): Promise<boolean> {
+    if (!remoteUrl || !remoteUrl.startsWith("http")) return false;
+    const lowerClean = remoteUrl.split("?")[0].toLowerCase();
+    if (lowerClean.endsWith(".m3u8") || lowerClean.endsWith(".mpd")) return false;
+
+    const normalizedRemote = normalizeCacheUrl(remoteUrl);
+    const downloadKey = `${trackId}_${getUrlHash(normalizedRemote)}`;
+    if (activeDownloads.has(downloadKey)) return false;
     await loadIndex();
     const existing = cacheIndex.get(trackId);
-    if (existing?.isComplete && existing.url === remoteUrl) return;
+    if (existing?.isComplete && normalizeCacheUrl(existing.url) === normalizedRemote) {
+      const check = await verifyAudioFileIntegrity(existing.localPath);
+      if (check.valid) return true;
+      await FileSystem.deleteAsync(existing.localPath, { idempotent: true }).catch(() => {});
+      cacheIndex.delete(trackId);
+    }
 
     const finalPath = `${CACHE_DIR}${sanitizeFileName(trackId, remoteUrl)}`;
     const tmpPath = `${finalPath}.tmp`;
@@ -157,28 +246,30 @@ export const AudioCacheManager = {
       activeDownloads.delete(downloadKey);
 
       const status = (result as any)?.status;
+      const headers = (result as any)?.headers;
       const isHttpOk = status === undefined || (status >= 200 && status < 300);
-      if (result?.uri && isHttpOk) {
-        const fileInfo = await FileSystem.getInfoAsync(result.uri);
-        const sizeBytes = fileInfo.exists ? fileInfo.size || 0 : 0;
-        const expectedLenHeader = (result as any)?.headers?.["content-length"] || (result as any)?.headers?.["Content-Length"];
+      if (result?.uri && isHttpOk && !isInvalidContentType(headers)) {
+        const integrity = await verifyAudioFileIntegrity(result.uri);
+        const expectedLenHeader = headers?.["content-length"] || headers?.["Content-Length"];
         const expectedBytes = expectedLenHeader ? Number(expectedLenHeader) : 0;
-        const isSizeValid = sizeBytes > 4096 && (!expectedBytes || sizeBytes >= expectedBytes * 0.98);
+        const isSizeValid =
+          integrity.valid &&
+          (!expectedBytes || integrity.sizeBytes >= expectedBytes * 0.98);
 
         if (isSizeValid) {
           await FileSystem.deleteAsync(finalPath, { idempotent: true }).catch(() => {});
           await FileSystem.moveAsync({ from: result.uri, to: finalPath });
           cacheIndex.set(trackId, {
             trackId,
-            url: remoteUrl,
+            url: normalizedRemote,
             localPath: finalPath,
-            sizeBytes,
+            sizeBytes: integrity.sizeBytes,
             lastUsedAt: Date.now(),
             isComplete: true,
           });
           await flushSaveIndex();
           void this.pruneCacheIfNeeded();
-          return;
+          return true;
         }
       }
       await FileSystem.deleteAsync(tmpPath, { idempotent: true }).catch(() => {});
@@ -186,6 +277,7 @@ export const AudioCacheManager = {
       activeDownloads.delete(downloadKey);
       await FileSystem.deleteAsync(tmpPath, { idempotent: true }).catch(() => {});
     }
+    return false;
   },
 
   async cancelAllBackgroundDownloads(keepTrackId?: string): Promise<void> {
@@ -203,8 +295,12 @@ export const AudioCacheManager = {
   },
 
   warmTrackMetadata(trackId: string, remoteUrl: string): void {
-    if (!trackId || !remoteUrl) return;
-    void this.getCachedTrackUri(trackId, remoteUrl);
+    if (!trackId || !remoteUrl || !remoteUrl.startsWith("http")) return;
+    void this.getCachedTrackUri(trackId, remoteUrl).then((hit) => {
+      if (!hit && activeDownloads.size === 0) {
+        void this.cacheTrackInBackground(trackId, remoteUrl);
+      }
+    });
   },
 
   async pruneCacheIfNeeded(): Promise<void> {

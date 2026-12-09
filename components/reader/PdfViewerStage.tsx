@@ -1,4 +1,4 @@
-import React, { memo, useRef, useCallback, useMemo } from "react";
+import React, { memo, useRef, useCallback, useMemo, useState } from "react";
 import {
   View,
   Text,
@@ -7,11 +7,15 @@ import {
   Animated,
   StyleSheet,
 } from "react-native";
-import Pdf, { PdfViewMatrix, Source } from "react-native-pdf";
+import Pdf, { Source } from "react-native-pdf";
 import Svg, { Polyline, Line } from "react-native-svg";
 import Feather from "react-native-vector-icons/Feather";
 import { Gesture, GestureDetector } from "react-native-gesture-handler";
-import { runOnJS } from "react-native-reanimated";
+import Reanimated, {
+  SharedValue,
+  runOnJS,
+  useAnimatedStyle,
+} from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import pallete from "../../lib/Colors";
 import {
@@ -19,7 +23,6 @@ import {
   CanvasTheme,
   CARD_RADIUS,
   IS_LOW_END_DEVICE,
-  PageViewMatrix,
   SCREEN_WIDTH,
 } from "../../types/Reader";
 import { AnnotationOverlay } from "./AnnotationOverlay";
@@ -30,12 +33,12 @@ interface MemoizedPdfCanvasProps {
   initialPage: number;
   maxScaleTuned: number;
   antialiasingTuned: boolean;
+  canvasBgColor: string;
   onPageChanged: (page: number, numberOfPages: number) => void;
   onLoadComplete: (numberOfPages: number) => void;
   onPageSingleTap: () => void;
   onScaleChanged: (scale: number) => void;
   onError: (error: any) => void;
-  onViewMatrixChange: (matrix: PdfViewMatrix) => void;
   onDeviceRam: (ramMb: number) => void;
   onScreenCaptureChange: (captured: boolean) => void;
   onLowMemory: () => void;
@@ -48,12 +51,12 @@ const MemoizedPdfCanvas = memo(
     initialPage,
     maxScaleTuned,
     antialiasingTuned,
+    canvasBgColor,
     onPageChanged,
     onLoadComplete,
     onPageSingleTap,
     onScaleChanged,
     onError,
-    onViewMatrixChange,
     onDeviceRam,
     onScreenCaptureChange,
     onLowMemory,
@@ -64,7 +67,6 @@ const MemoizedPdfCanvas = memo(
       onPageSingleTap,
       onScaleChanged,
       onError,
-      onViewMatrixChange,
       onDeviceRam,
       onScreenCaptureChange,
       onLowMemory,
@@ -76,7 +78,6 @@ const MemoizedPdfCanvas = memo(
       onPageSingleTap,
       onScaleChanged,
       onError,
-      onViewMatrixChange,
       onDeviceRam,
       onScreenCaptureChange,
       onLowMemory,
@@ -100,10 +101,6 @@ const MemoizedPdfCanvas = memo(
 
     const handleError = useCallback((err: any) => {
       callbacksRef.current.onError(err);
-    }, []);
-
-    const handleViewMatrix = useCallback((m: PdfViewMatrix) => {
-      callbacksRef.current.onViewMatrixChange(m);
     }, []);
 
     const handleDeviceRam = useCallback((ram: number) => {
@@ -139,17 +136,17 @@ const MemoizedPdfCanvas = memo(
         onPageSingleTap={handleSingleTap}
         onScaleChanged={handleScaleChanged}
         onError={handleError}
-        onViewMatrixChange={handleViewMatrix}
         onDeviceRam={handleDeviceRam}
         onScreenCaptureChange={handleScreenCapture}
         onLowMemory={handleLowMem}
-        style={styles.singlePdfView}
+        style={[styles.singlePdfView, { backgroundColor: canvasBgColor }]}
       />
     );
   },
   (prevProps, nextProps) =>
     prevProps.source.uri === nextProps.source.uri &&
-    prevProps.initialPage === nextProps.initialPage
+    prevProps.initialPage === nextProps.initialPage &&
+    prevProps.canvasBgColor === nextProps.canvasBgColor
 );
 
 interface PdfViewerStageProps {
@@ -159,6 +156,7 @@ interface PdfViewerStageProps {
   fullHeight: number;
   isLocked: boolean;
   canvasTheme: CanvasTheme;
+  dimOpacityShared: SharedValue<number>;
   deviceRamMb: number | null;
   isScreenCaptured: boolean;
   hideExpandBadge: boolean;
@@ -178,15 +176,14 @@ interface PdfViewerStageProps {
   onPageSingleTap: () => void;
   onScaleChanged: (scale: number) => void;
   onError: (err: any) => void;
-  onViewMatrixChange: (matrix: PageViewMatrix) => void;
   onDeviceRam: (ramMb: number) => void;
   onScreenCaptureChange: (captured: boolean) => void;
   onLowMemory: () => void;
   isAnnotating: boolean;
-  annotInteractionMode: "draw" | "pan";
-  panHandlers: any;
+  onDrawBegin: (x: number, y: number) => void;
+  onDrawMove: (x: number, y: number) => void;
+  onDrawEnd: () => void;
   currentPageStrokes: AnnotationStroke[];
-  activePageRect: PageViewMatrix;
   activeSvgPathRef: React.MutableRefObject<any>;
   selectedColor: string;
   currentToolSize: number;
@@ -201,6 +198,7 @@ export const PdfViewerStage = memo(
     fullHeight,
     isLocked,
     canvasTheme,
+    dimOpacityShared,
     deviceRamMb,
     isScreenCaptured,
     hideExpandBadge,
@@ -220,15 +218,14 @@ export const PdfViewerStage = memo(
     onPageSingleTap,
     onScaleChanged,
     onError,
-    onViewMatrixChange,
     onDeviceRam,
     onScreenCaptureChange,
     onLowMemory,
     isAnnotating,
-    annotInteractionMode,
-    panHandlers,
+    onDrawBegin,
+    onDrawMove,
+    onDrawEnd,
     currentPageStrokes,
-    activePageRect,
     activeSvgPathRef,
     selectedColor,
     currentToolSize,
@@ -238,27 +235,35 @@ export const PdfViewerStage = memo(
     const isLowRam = deviceRamMb !== null ? deviceRamMb < 3600 : IS_LOW_END_DEVICE;
     const maxScaleTuned = isLowRam ? 2.2 : 3.0;
     const antialiasingTuned = !isLowRam;
+    const [isZoomed, setIsZoomed] = useState(false);
 
-    // Interactive pull-to-collapse handle at top center when reading fullscreen
+    const handleScaleUpdate = useCallback(
+      (s: number) => {
+        setIsZoomed(s > 1.05);
+        onScaleChanged(s);
+      },
+      [onScaleChanged]
+    );
+
+    // Pull-to-collapse handle (disabled when zoomed in so vertical panning never collapses reader)
     const pullDownGesture = useMemo(
       () =>
         Gesture.Pan()
-          .activeOffsetY(14)
-          .failOffsetX([-20, 20])
+          .enabled(!isZoomed)
+          .activeOffsetY(18)
+          .failOffsetX([-16, 16])
           .onEnd((e) => {
             if (e.translationY > 55 || e.velocityY > 450) {
               runOnJS(onCollapseReader)();
             }
           }),
-      [onCollapseReader]
+      [isZoomed, onCollapseReader]
     );
 
-    const tintOverlayColor =
-      canvasTheme === "dark"
-        ? "rgba(8, 10, 18, 0.34)"
-        : canvasTheme === "dim"
-          ? "rgba(10, 12, 22, 0.24)"
-          : null;
+    const isDimOrDark = canvasTheme === "dim" || canvasTheme === "dark";
+    const tintAnimStyle = useAnimatedStyle(() => ({
+      opacity: isDimOrDark ? dimOpacityShared.value : 0,
+    }));
 
     return (
       <Animated.View
@@ -302,24 +307,25 @@ export const PdfViewerStage = memo(
                 initialPage={incomingPage}
                 maxScaleTuned={maxScaleTuned}
                 antialiasingTuned={antialiasingTuned}
+                canvasBgColor={currentBgColor}
                 onPageChanged={onPageChanged}
                 onLoadComplete={onLoadComplete}
                 onPageSingleTap={onPageSingleTap}
-                onScaleChanged={onScaleChanged}
+                onScaleChanged={handleScaleUpdate}
                 onError={onError}
-                onViewMatrixChange={onViewMatrixChange}
                 onDeviceRam={onDeviceRam}
                 onScreenCaptureChange={onScreenCaptureChange}
                 onLowMemory={onLowMemory}
               />
 
-              {/* Dim / Dark Eye-Comfort Tint (keeps diagrams/text natural without inversion) */}
-              {tintOverlayColor && (
-                <View
+              {/* Dim / Dark Eye-Comfort Tint (120fps Reanimated opacity; keeps diagrams natural) */}
+              {isDimOrDark && (
+                <Reanimated.View
                   pointerEvents="none"
                   style={[
                     StyleSheet.absoluteFillObject,
-                    { backgroundColor: tintOverlayColor },
+                    { backgroundColor: "#04060d" },
+                    tintAnimStyle,
                   ]}
                 />
               )}
@@ -327,14 +333,15 @@ export const PdfViewerStage = memo(
               <AnnotationOverlay
                 visible={!isLocked}
                 isAnnotating={isAnnotating}
-                annotInteractionMode={annotInteractionMode}
-                panHandlers={panHandlers}
+                onDrawBegin={onDrawBegin}
+                onDrawMove={onDrawMove}
+                onDrawEnd={onDrawEnd}
                 strokes={currentPageStrokes}
                 activeSvgPathRef={activeSvgPathRef}
                 selectedColor={selectedColor}
                 currentToolSize={currentToolSize}
                 currentToolOpacity={currentToolOpacity}
-                pageRect={activePageRect}
+                fullHeight={fullHeight}
               />
 
               {/* Fullscreen Pull-to-Collapse Handle */}

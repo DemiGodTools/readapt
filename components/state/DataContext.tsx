@@ -19,6 +19,7 @@ import {
   resetUserStorageCache,
   flushOfflineProgressQueue,
 } from "../../lib/userStorage";
+import { resetDownloadsMemoryCache } from "../../lib/downloadManager";
 import { useNetworkStatus } from "../../hooks/useNetwork";
 import { useGlobalAudioActions } from "../../hooks/useGlobalAudio";
 
@@ -262,6 +263,7 @@ export const DataProvider = ({ children }: { children: ReactNode }) => {
   const logout = useCallback(async () => {
     authEpochRef.current += 1;
     resetUserStorageCache();
+    resetDownloadsMemoryCache();
     try {
       const currentToken = token || (await resolveToken());
       const headers = currentToken

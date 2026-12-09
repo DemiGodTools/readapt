@@ -30,6 +30,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useNavigation } from "@react-navigation/native";
 import useAuth from "../../hooks/useAuth";
 import { IS_EARLY_ACCESS_FREE, canUserAccessChapter } from "../../lib/entitlements";
+import { checkAndOpenSeriesGateIfBlocked } from "../../lib/seriesAccessGuard";
 import ContentCard from "../../components/props/ContentCard";
 import CachedImage from "../../components/props/CachedImage";
 import { IChapter } from "../../types/Chapter";
@@ -40,6 +41,7 @@ import {
   useAudioDuration,
   useAudioCurrentTrack,
   useAudioCurrentTrackId,
+  useAudioError,
   getTrackId,
   parseAnyDurationToSec,
 } from "../../hooks/useGlobalAudio";
@@ -82,6 +84,7 @@ import { useNetworkStatus } from "../../hooks/useNetwork";
 import {
   checkIsDownloaded,
   getSingleDownloaded,
+  getSingleDownloadedSync,
   updateDownloadedChapterMetadata,
 } from "../../lib/downloadManager";
 import { ISeries } from "../../types/Series";
@@ -128,6 +131,7 @@ const {
     seekTo,
     preloadTrack,
     updateTrackMetadata,
+    removeAllTracks,
   } = useGlobalAudioActions();
   const currentTrack = useAudioCurrentTrack();
   const currentTrackId = useAudioCurrentTrackId();
@@ -161,6 +165,14 @@ const {
 
   const [book, setBook] = useState<IChapter | null>(() => {
     if (chapterId) {
+      const syncDl = getSingleDownloadedSync(chapterId);
+      if (syncDl) {
+        return {
+          ...(initialData && String(initialData._id) === String(chapterId) ? initialData : {}),
+          ...(syncDl as any),
+          media: syncDl.localUri || syncDl.media,
+        } as IChapter;
+      }
       if (initialData && String(initialData._id) === String(chapterId)) {
         return initialData as IChapter;
       }
@@ -171,7 +183,9 @@ const {
     return null;
   });
 
-  const [isLoading, setIsLoading] = useState(() => !isAlreadyActiveTrack);
+  const [isLoading, setIsLoading] = useState(
+    () => !isAlreadyActiveTrack && !getSingleDownloadedSync(chapterId)
+  );
   const [showFullscreen, setShowFullscreen] = useState(false);
   const [isFullscreenMounted, setIsFullscreenMounted] = useState(false);
   const [showLyrics, setShowLyrics] = useState(false);
@@ -192,7 +206,15 @@ const {
     if (chapterId) {
       if (!book || String(book._id) !== String(chapterId)) {
         lastAutoStartedBookIdRef.current = null;
-        if (initialData && String(initialData._id) === String(chapterId)) {
+        const syncDl = getSingleDownloadedSync(chapterId);
+        if (syncDl) {
+          setBook({
+            ...(initialData && String(initialData._id) === String(chapterId) ? initialData : {}),
+            ...(syncDl as any),
+            media: syncDl.localUri || syncDl.media,
+          } as IChapter);
+          setIsLoading(false);
+        } else if (initialData && String(initialData._id) === String(chapterId)) {
           setBook(initialData as IChapter);
           if (!initialData.media && !(initialData as any).content?.media) {
             setIsLoading(true);
@@ -204,53 +226,28 @@ const {
           setIsLoading(true);
         }
       }
-
-      getSingleDownloaded(chapterId)
-        .then((downloaded) => {
-          if (downloaded) {
-            const cachedStats = getChapterStats(chapterId);
-            setBook((prev) => {
-              const cleanPrev = prev && String(prev._id) === String(chapterId) ? prev : null;
-              const bestLikes =
-                cachedStats?.likes ??
-                (typeof cleanPrev?.likes === "number" ? cleanPrev.likes : undefined) ??
-                downloaded.likes ??
-                0;
-              const prevComments =
-                typeof (cleanPrev as any)?.commentsCount === "number"
-                  ? (cleanPrev as any).commentsCount
-                  : typeof (cleanPrev as any)?.comments === "number"
-                  ? (cleanPrev as any).comments
-                  : Array.isArray((cleanPrev as any)?.comments)
-                  ? (cleanPrev as any).comments.length
-                  : undefined;
-              const bestComments =
-                cachedStats?.commentsCount ??
-                prevComments ??
-                (downloaded as any).commentsCount ??
-                downloaded.comments ??
-                0;
-              return {
-                ...(cleanPrev || {}),
-                ...(downloaded as any),
-                media: downloaded.localUri || downloaded.media,
-                likes: bestLikes,
-                comments: bestComments,
-                commentsCount: bestComments,
-              };
-            });
-            if (Array.isArray(downloaded.questions) && downloaded.questions.length > 0) {
-              setQuestions((prev) => (prev && prev.length > 0 ? prev : downloaded.questions!));
-            }
-          }
-        })
-        .catch(() => {});
     }
   }, [chapterId, initialData]);
 
   const [questions, setQuestions] = useState<any[] | null>(null);
   const [solvedIds, setSolvedIds] = useState<Set<string>>(new Set());
   const { user, updateUser } = useUser();
+
+  const seriesGateTriggeredRef = useRef(false);
+  useEffect(() => {
+    seriesGateTriggeredRef.current = false;
+  }, [chapterId]);
+
+  useEffect(() => {
+    if (!book || seriesGateTriggeredRef.current) return;
+    if (checkAndOpenSeriesGateIfBlocked(book, user?.joinedSeries)) {
+      seriesGateTriggeredRef.current = true;
+      removeAllTracks();
+      if (navigation.canGoBack()) {
+        navigation.goBack();
+      }
+    }
+  }, [book, user?.joinedSeries, navigation, removeAllTracks]);
   const markChapterQnaCompleted = useCallback(async (cId?: string) => {
     if (!cId) return;
     try {
@@ -318,6 +315,7 @@ const {
   const isCurrentBookTrack = Boolean(activeBookId && currentTrackId === activeBookId);
   const isPlaying = useAudioIsPlaying(activeBookId);
   const liveTrackDuration = useAudioDuration(activeBookId);
+  const audioError = useAudioError(activeBookId);
 
   // Listening time tracking (streak is calculated in background & celebrated on exit/home)
   useReadingTracker({
@@ -667,6 +665,7 @@ const {
         if (Array.isArray(downloaded.questions) && downloaded.questions.length > 0) {
           setQuestions((prev) => (prev && prev.length > 0 ? prev : downloaded.questions!));
         }
+        setIsLoading(false);
       }
 
       let resolvedBook: IChapter | null = null;
@@ -812,10 +811,9 @@ const {
     async (customPageVal?: number, immediate = false) => {
       if (!book || !book._id) return;
       const targetBookId = String(book._id);
+      const rawCurrent = Math.max(0, Math.floor(currentTimeRef.current));
       const currentPageValue =
-        customPageVal !== undefined
-          ? customPageVal
-          : Math.max(0, Math.floor(currentTimeRef.current));
+        customPageVal !== undefined ? customPageVal : rawCurrent;
 
       const realTotalDuration = Math.max(
         0,
@@ -823,6 +821,29 @@ const {
       );
       try {
         const recentReads = await getRecentReads(user?._id || user?.userId);
+        const existingItem = (recentReads || []).find(
+          (item) => String(item.content?._id || (item.content as any)?.id || item.content) === targetBookId
+        );
+        const existingReadtill = existingItem ? parseInt(String(existingItem.readtill || "0"), 10) || 0 : 0;
+        const existingTotal = existingItem ? parseInt(String(existingItem.total || "0"), 10) || 0 : 0;
+
+        // Never overwrite valid saved progress with 0 if player exited before loading/playing
+        if (customPageVal === undefined && currentPageValue <= 0 && existingReadtill > 0) {
+          return;
+        }
+
+        const safeTotal = realTotalDuration > 0 ? realTotalDuration : existingTotal;
+        const rawMedia = String(book.media || "").trim();
+        const existingRemoteMedia = String((existingItem?.content as any)?.media || "").trim();
+        const initRemoteMedia = String(initialData?.media || "").trim();
+        const safeMedia = !rawMedia.startsWith("file://")
+          ? rawMedia
+          : existingRemoteMedia && !existingRemoteMedia.startsWith("file://")
+          ? existingRemoteMedia
+          : initRemoteMedia && !initRemoteMedia.startsWith("file://")
+          ? initRemoteMedia
+          : "";
+
         const newRecentReads = (recentReads || []).filter(
           (item) => String(item.content?._id || (item.content as any)?.id || item.content) !== targetBookId
         );
@@ -834,8 +855,8 @@ const {
             author: book.author || "",
             cover: book.cover || "",
             type: (book as any).type || "audio",
-            duration: (book as any).duration || realTotalDuration,
-            media: book.media || "",
+            duration: (book as any).duration || safeTotal,
+            media: safeMedia,
             likes: typeof book.likes === "number" ? book.likes : 0,
             comments:
               typeof book.comments === "number"
@@ -858,22 +879,35 @@ const {
                 : (book as any).series,
           } as any,
           readtill: String(currentPageValue),
-          total: String(realTotalDuration),
+          total: String(safeTotal),
           readAt: new Date().toISOString(),
         });
         await saveRecentReads(user?._id || user?.userId, newRecentReads, { immediateSync: immediate });
         lastSavedPlayRef.current = currentPageValue;
       } catch (_) {}
     },
-    [book, durationSec, fallbackDuration, user?._id, user?.userId]
+    [book, durationSec, fallbackDuration, initialData?.media, user?._id, user?.userId]
   );
 
   const seekTimeParam = (route?.params as any)?.seekTime;
   const lastSavedPlayRef = useRef<number | null>(null);
+  const lastHandledSeekKeyRef = useRef<string | null>(null);
   useEffect(() => {
     if (!book || !book._id) return;
     const targetBookId = String(book._id);
-    if (lastAutoStartedBookIdRef.current === targetBookId) return;
+    const incomingSeekNum =
+      typeof seekTimeParam === "number"
+        ? seekTimeParam
+        : parseFloat(String(seekTimeParam || "0"));
+    const hasExplicitSeek = !isNaN(incomingSeekNum) && incomingSeekNum > 0;
+    const seekKey = `${targetBookId}:${hasExplicitSeek ? Math.floor(incomingSeekNum) : "auto"}`;
+
+    if (
+      lastAutoStartedBookIdRef.current === targetBookId &&
+      (!hasExplicitSeek || lastHandledSeekKeyRef.current === seekKey)
+    ) {
+      return;
+    }
     let isCancelled = false;
 
     const startOrResumeAudio = async () => {
@@ -884,6 +918,7 @@ const {
         return;
       }
       lastAutoStartedBookIdRef.current = targetBookId;
+      lastHandledSeekKeyRef.current = seekKey;
 
       const rawContent = (book as any)?.content;
       const targetBook: IChapter = {
@@ -897,14 +932,20 @@ const {
         series: book.series || rawContent?.series || seriesData || undefined,
       };
 
-      // If already playing this exact track on player, don't restart
-      if (currentTrack && getTrackId(currentTrack) === targetBookId) return;
+      // If this exact track is already active: only skip restart if no explicit seekTime was passed
+      if (currentTrack && getTrackId(currentTrack) === targetBookId) {
+        if (hasExplicitSeek) {
+          const seekTarget = Math.floor(incomingSeekNum);
+          lastSavedPlayRef.current = seekTarget;
+          void playTrack(targetBook, seekTarget);
+        }
+        return;
+      }
 
       let resumeSec = 0;
       // 1. Check seekTime from params (e.g. from Continue Reading or Downloads)
-      const incomingSeek = typeof seekTimeParam === "number" ? seekTimeParam : parseFloat(String(seekTimeParam || "0"));
-      if (!isNaN(incomingSeek) && incomingSeek > 0) {
-        resumeSec = Math.floor(incomingSeek);
+      if (hasExplicitSeek) {
+        resumeSec = Math.floor(incomingSeekNum);
         lastSavedPlayRef.current = resumeSec;
       } else {
         // 2. Check user's recent reads
@@ -925,14 +966,16 @@ const {
 
       if (isCancelled) return;
       void playTrack(targetBook, resumeSec);
-      void updateRecentReads(resumeSec);
+      if (resumeSec > 0 || durationSec > 0 || fallbackDuration > 0) {
+        void updateRecentReads(resumeSec);
+      }
     };
 
     startOrResumeAudio();
     return () => {
       isCancelled = true;
     };
-  }, [book?._id, book?.media, currentTrack, playTrack, seekTimeParam, updateRecentReads, isLoading]);
+  }, [book?._id, book?.media, currentTrack, playTrack, seekTimeParam, updateRecentReads, isLoading, durationSec, fallbackDuration]);
 
   // Periodic progress tracker: auto-saves listening position every 15s so it's NEVER lost
   useEffect(() => {
@@ -965,7 +1008,9 @@ const {
   const resetInfo = () => {
     setIsLiked(false);
     setIsLoading(true);
+    currentTimeRef.current = 0;
     lastAutoStartedBookIdRef.current = null;
+    lastHandledSeekKeyRef.current = null;
   };
 
   useEffect(() => {
@@ -1423,7 +1468,22 @@ const {
                 skipBy={skipBy}
                 source={book}
                 canSeek={canSeek}
+                initialPositionSec={lastSavedPlayRef.current ?? 0}
               />
+              {Boolean(audioError) && (
+                <Text
+                  style={{
+                    color: "#fca5a5",
+                    fontSize: 11,
+                    fontWeight: "600",
+                    textAlign: "center",
+                    marginTop: 8,
+                  }}
+                  numberOfLines={1}
+                >
+                  {audioError}
+                </Text>
+              )}
             </View>
           </View>
 

@@ -117,7 +117,15 @@ export default function EarlyBadgeUnlockModal({
   if (!visible) return null;
 
   return (
-    <Modal visible={visible} transparent animationType="none" onRequestClose={onClaim} statusBarTranslucent>
+    <Modal
+      visible={visible}
+      transparent
+      animationType="none"
+      onRequestClose={() => {
+        if (!loading) onClaim();
+      }}
+      statusBarTranslucent
+    >
       <View style={styles.overlay}>
         {/* Dark Backdrop */}
         <Animated.View style={[styles.backdrop, { opacity: opacityAnim }]} />

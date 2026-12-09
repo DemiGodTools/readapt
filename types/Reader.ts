@@ -26,15 +26,6 @@ export const IS_LOW_END_DEVICE =
 
 export type CanvasTheme = "light" | "dim" | "dark";
 
-export type PageViewMatrix = {
-  page: number;
-  zoom: number;
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-};
-
 export type BookmarkItem = {
   page: number;
   createdAt: number;

@@ -93,6 +93,27 @@ export const checkIsDownloaded = async (chapterId: string, targetUserId?: string
   }
 };
 
+// Synchronous RAM lookups for instant 0ms mount on already-loaded user sessions
+export const getActiveUserIdSync = (): string | null => cachedActiveUserId;
+
+export const getSingleDownloadedSync = (
+  chapterId: string,
+  targetUserId?: string
+): DownloadedChapter | undefined => {
+  if (!chapterId || chapterId === "undefined" || chapterId === "null") return undefined;
+  const uid = targetUserId || cachedActiveUserId;
+  if (uid) {
+    const list = ramDownloadsCache.get(`@downloaded_chapters_${uid}`);
+    const match = list?.find((item) => String(item._id || (item as any).id) === String(chapterId));
+    if (match) return match;
+  }
+  for (const list of ramDownloadsCache.values()) {
+    const match = list.find((item) => String(item._id || (item as any).id) === String(chapterId));
+    if (match) return match;
+  }
+  return undefined;
+};
+
 // Get single downloaded chapter for active user
 export const getSingleDownloaded = async (chapterId: string, targetUserId?: string): Promise<DownloadedChapter | undefined> => {
   if (!chapterId || chapterId === "undefined" || chapterId === "null") return undefined;

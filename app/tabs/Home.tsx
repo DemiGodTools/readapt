@@ -52,6 +52,7 @@ import { useNetworkStatus } from "../../hooks/useNetwork";
 import Offline from "../../components/state/Offline";
 import { useStreak, consumePendingStreakCelebration } from "../../hooks/useStreak";
 import StreakCelebrationModal, { preloadStreakCelebrationAssets } from "../../components/props/StreakCelebrationModal";
+import HomeCountdownPill from "../../components/props/HomeCountdownPill";
 
 // UIManager.setLayoutAnimationEnabledExperimental disabled to prevent full-tree native layout freeze on Android
 
@@ -191,14 +192,42 @@ function SkellyCrousel() {
 const HeroGradientTitle = ({ text }: { text: string }) => {
   const { width: winWidth } = useWindowDimensions();
   const isCompact = winWidth < 360;
-  const fontSize = isCompact ? 28 : 32;
-  const lineHeight = Math.round(fontSize * 1.22);
-  // Compute character budget dynamically from available width (hero paddingHorizontal: 24 * 2 = 48)
-  const availableWidth = Math.max(220, winWidth - 48);
-  const maxCharsPerLine = Math.max(12, Math.floor(availableWidth / (fontSize * 0.54)));
+  const fontSize = isCompact ? 22 : 25;
+  const lineHeight = isCompact ? 30 : 34;
+  const availableWidth = Math.max(220, winWidth - 52);
+  const maxCharsPerLine = Math.max(14, Math.floor(availableWidth / (fontSize * 0.52)));
 
-  const upper = (text || "Good to see you again.").toUpperCase().trim();
-  const words = upper.split(/\s+/);
+  const displayText = (text || "Good to see you again.").trim();
+  const hasIndic = /[\u0900-\u097F]/.test(displayText);
+
+  const fontFamily = Platform.select({
+    ios: "System",
+    android: "sans-serif-medium",
+    default: "System",
+  });
+
+  if (hasIndic) {
+    return (
+      <View style={{ width: "100%", paddingTop: 4 }}>
+        <Text
+          style={{
+            fontFamily,
+            fontSize,
+            lineHeight: Math.round(fontSize * 1.48),
+            fontWeight: "600",
+            color: "#E2E8F0",
+            textShadowColor: "rgba(148, 163, 184, 0.35)",
+            textShadowOffset: { width: 0, height: 1 },
+            textShadowRadius: 4,
+          }}
+        >
+          {displayText}
+        </Text>
+      </View>
+    );
+  }
+
+  const words = displayText.split(/\s+/);
   const lines: string[] = [];
   let cur = "";
 
@@ -214,24 +243,17 @@ const HeroGradientTitle = ({ text }: { text: string }) => {
   }
   if (cur) lines.push(cur);
 
-  const svgHeight = lines.length * lineHeight + 12;
-  const fontFamily = Platform.select({
-    ios: "Bebas Neue",
-    android: "sans-serif-condensed",
-    default: "Bebas Neue",
-  });
+  const svgHeight = lines.length * lineHeight + 8;
 
   return (
-    <View style={{ width: "100%", minHeight: svgHeight, overflow: "visible" }}>
+    <View style={{ width: "100%", minHeight: svgHeight }}>
       <Svg height={svgHeight} width="100%">
         <Defs>
           <SvgGradient id="thoughtTitleGrad" x1="0%" y1="0%" x2="0%" y2="100%">
             <Stop offset="0%" stopColor="#FFFFFF" stopOpacity={1} />
-            <Stop offset="20%" stopColor="#D8DCE3" stopOpacity={1} />
-            <Stop offset="45%" stopColor="#8C939D" stopOpacity={1} />
-            <Stop offset="50%" stopColor="#FFFFFF" stopOpacity={1} />
-            <Stop offset="80%" stopColor="#6C7581" stopOpacity={1} />
-            <Stop offset="100%" stopColor="#C3C9D1" stopOpacity={1} />
+            <Stop offset="35%" stopColor="#E2E8F0" stopOpacity={1} />
+            <Stop offset="68%" stopColor="#CBD5E1" stopOpacity={1} />
+            <Stop offset="100%" stopColor="#94A3B8" stopOpacity={1} />
           </SvgGradient>
         </Defs>
         {lines.map((line, idx) => (
@@ -240,9 +262,10 @@ const HeroGradientTitle = ({ text }: { text: string }) => {
             fill="url(#thoughtTitleGrad)"
             fontFamily={fontFamily}
             fontSize={fontSize}
-            fontWeight="bold"
-            x="0"
-            y={lineHeight * (idx + 1) - 4}
+            fontWeight="600"
+            letterSpacing={-0.3}
+            x="1"
+            y={lineHeight * idx + fontSize + 2}
           >
             {line}
           </SvgText>
@@ -846,6 +869,8 @@ const HomeScreen = () => {
           paddingBottom: 110,
         }}
       >
+        <HomeCountdownPill />
+
         <View style={styles.hero}>
           <View style={styles.heroTopRow}>
             <HeroGradientTitle
@@ -953,6 +978,7 @@ const HomeScreen = () => {
                 author={item.content.author}
                 media={item.content.media}
                 learWidth={(width / 100) * 85}
+                series={(item.content as any)?.series}
               />
             ))}
           </View>

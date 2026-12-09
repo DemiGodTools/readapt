@@ -28,6 +28,7 @@ import {
 import AsyncStorage from "@react-native-async-storage/async-storage";
 
 import pallete from "../../lib/Colors";
+import { checkAndOpenSeriesGateIfBlocked } from "../../lib/seriesAccessGuard";
 import {
   getCachedRelatedBooks,
   resolveRelatedStandaloneBooks,
@@ -73,9 +74,7 @@ import {
   CARD_HEIGHT,
   CARD_SCALE,
   CONTAINER_PADDING_TOP,
-  INITIAL_CONTENT_OFFSET,
   MORPH_DISTANCE,
-  PageViewMatrix,
   PDF_FRAME_MARGIN_TOP,
   PLAYER_CONTAINER_PADDING,
   SCREEN_HEIGHT,
@@ -109,6 +108,10 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
   const currentScrollYRef = useRef(MORPH_DISTANCE);
   const scrollDirectionRef = useRef<"up" | "down" | null>(null);
   const isSnappingRef = useRef(false);
+  const snapTargetRef = useRef<0 | typeof MORPH_DISTANCE | null>(null);
+  const isDraggingScrollRef = useRef(false);
+  const snapFallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const didInitScrollRef = useRef(false);
   const pdfRef = useRef<any>(null);
 
   const activeChapterId = String(route.params?.bookId || "").trim();
@@ -141,8 +144,10 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
   const [showComments, setShowComments] = useState(false);
   const [showDetailsPanel, setShowDetailsPanel] = useState(false);
   const [isTocOpen, setIsTocOpen] = useState(false);
-  const [canvasTheme, setCanvasTheme] = useState<CanvasTheme>("light");
-  const [pageMatrix, setPageMatrix] = useState<PageViewMatrix | null>(null);
+  const [canvasTheme, setCanvasTheme] = useState<CanvasTheme>(() =>
+    PdfCacheManager.getCachedThemeSync()
+  );
+  const dimOpacityShared = useSharedValue(PdfCacheManager.getCachedDimOpacitySync());
   const [isScreenCaptured, setIsScreenCaptured] = useState(false);
 
   // Download UI state
@@ -226,15 +231,22 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
     }
   }, [currentBookDownloadStatus]);
 
-  // Restore 3-mode theme preference ("light" | "dim" | "dark")
+  // Restore 3-mode theme & dim intensity preferences without white flash
   useEffect(() => {
-    AsyncStorage.getItem("pdf_canvas_theme")
+    PdfCacheManager.loadCachedTheme()
       .then((saved) => {
-        if (saved === "light" || saved === "dim" || saved === "dark") {
-          setCanvasTheme(saved);
-        }
+        setCanvasTheme(saved);
       })
       .catch(() => {});
+    PdfCacheManager.loadCachedDimOpacity()
+      .then((op) => {
+        dimOpacityShared.value = op;
+      })
+      .catch(() => {});
+  }, [dimOpacityShared]);
+
+  const handleCommitDimOpacity = useCallback((val: number) => {
+    PdfCacheManager.setCachedDimOpacity(val);
   }, []);
 
   useEffect(() => {
@@ -291,6 +303,21 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
   });
 
   const relatedBookRef = useRef<any>(book);
+
+  const seriesGateTriggeredRef = useRef(false);
+  useEffect(() => {
+    seriesGateTriggeredRef.current = false;
+  }, [activeChapterId]);
+
+  useEffect(() => {
+    if (!book || seriesGateTriggeredRef.current) return;
+    if (checkAndOpenSeriesGateIfBlocked(book, user?.joinedSeries)) {
+      seriesGateTriggeredRef.current = true;
+      if (navigation.canGoBack()) {
+        navigation.goBack();
+      }
+    }
+  }, [book, user?.joinedSeries, navigation]);
   relatedBookRef.current = book;
 
   // 2. Entitlements & DRM Hook
@@ -375,13 +402,11 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
     removeBookmark,
   } = useReaderBookmarks(resolvedUserId, activeChapterId, currentPage);
 
-  // 6. Page-Anchored Annotations Hook (per-page storage, auto-save, Undo + Redo, Draw/Pan toggle)
+  // 6. Floating Page Annotations Hook (per-page storage, auto-save, Undo + Redo, live Bezier)
   const {
     isAnnotating,
     setIsAnnotating,
     enterAnnotationMode,
-    annotInteractionMode,
-    setAnnotInteractionMode,
     selectedTool,
     setSelectedTool,
     selectedColor,
@@ -391,12 +416,13 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
     showSizeSlider,
     setShowSizeSlider,
     currentPageStrokes,
-    activeRect,
     canUndo,
     canRedo,
     isSavedRecently,
     activeSvgPathRef,
-    panHandlers,
+    onDrawBegin,
+    onDrawMove,
+    onDrawEnd,
     handleSizeChange,
     saveAnnotations,
     handleUndo,
@@ -410,7 +436,6 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
     isLocked,
     userId: resolvedUserId,
     fullHeight,
-    pageMatrix,
     onRequestConfirmClear: (confirmAction) => {
       setCustomModal({
         visible: true,
@@ -442,7 +467,6 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
 
     resetProgressForChapter(incomingPage, activeChapterId);
     resetForNewChapter();
-    setPageMatrix(null);
 
     setShowQnaPanel(false);
     setSolvedIds(new Set());
@@ -471,11 +495,19 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
       })
       .catch(() => {});
 
+    if (snapFallbackTimerRef.current) {
+      clearTimeout(snapFallbackTimerRef.current);
+      snapFallbackTimerRef.current = null;
+    }
+    snapTargetRef.current = null;
+    isSnappingRef.current = false;
+    isDraggingScrollRef.current = false;
     setIsLocked(true);
     setShowDetailsPanel(false);
     setIsTocOpen(false);
     currentScrollYRef.current = MORPH_DISTANCE;
     scrollY.setValue(MORPH_DISTANCE);
+    scrollRef.current?.scrollTo({ y: MORPH_DISTANCE, animated: false });
 
     const cleanupSession = startSessionLoad();
     return () => {
@@ -638,7 +670,29 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
     [isAnnotating, onUserActivity]
   );
 
-  // Pure Native-Driver Scroll Morph
+  // Pure Native-Driver Flicker-Free Scroll Morph
+  const finalizeSnap = useCallback(
+    (target: 0 | typeof MORPH_DISTANCE) => {
+      if (snapFallbackTimerRef.current) {
+        clearTimeout(snapFallbackTimerRef.current);
+        snapFallbackTimerRef.current = null;
+      }
+      snapTargetRef.current = null;
+      isSnappingRef.current = false;
+      currentScrollYRef.current = target;
+      if (target === 0) {
+        setIsLocked(false);
+      } else {
+        setIsLocked(true);
+        if (isAnnotating) {
+          setIsAnnotating(false);
+          setShowSizeSlider(false);
+        }
+      }
+    },
+    [isAnnotating, setIsAnnotating, setShowSizeSlider]
+  );
+
   const handleScroll = useMemo(
     () =>
       Animated.event([{ nativeEvent: { contentOffset: { y: scrollY } } }], {
@@ -651,90 +705,156 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
           }
           currentScrollYRef.current = y;
 
-          if (isSnappingRef.current) {
-            if (y <= 2 || y >= MORPH_DISTANCE - 2) {
-              isSnappingRef.current = false;
+          if (snapTargetRef.current === 0) {
+            if (y <= 1.5) {
+              finalizeSnap(0);
+            }
+            return;
+          }
+          if (snapTargetRef.current === MORPH_DISTANCE) {
+            if (y >= MORPH_DISTANCE - 1.5) {
+              finalizeSnap(MORPH_DISTANCE);
             }
             return;
           }
 
-          if (y >= MORPH_DISTANCE - 10 && !isLockedRef.current) {
-            setIsLocked(true);
-            if (isAnnotating) {
-              setIsAnnotating(false);
-              setShowSizeSlider(false);
-            }
-          } else if (y < 20 && isLockedRef.current) {
-            setIsLocked(false);
+          // Never mutate isLocked while finger is still dragging
+          if (isDraggingScrollRef.current || isSnappingRef.current) {
+            return;
+          }
+
+          if (y >= MORPH_DISTANCE - 2 && !isLockedRef.current) {
+            finalizeSnap(MORPH_DISTANCE);
+          } else if (y <= 2 && isLockedRef.current) {
+            finalizeSnap(0);
           }
         },
       }),
-    [scrollY, isAnnotating, setIsAnnotating, setShowSizeSlider]
+    [scrollY, finalizeSnap]
   );
 
   const snapTo = useCallback(
-    (target: number) => {
-      if (isSnappingRef.current) return;
-      isSnappingRef.current = true;
-      scrollDirectionRef.current = target === MORPH_DISTANCE ? "down" : "up";
-      if (target === 0) {
-        setIsLocked(false);
-      } else if (target === MORPH_DISTANCE) {
-        setIsLocked(true);
-        if (isAnnotating) {
-          setIsAnnotating(false);
-          setShowSizeSlider(false);
-        }
+    (target: 0 | typeof MORPH_DISTANCE) => {
+      if (snapTargetRef.current === target && isSnappingRef.current) return;
+      if (snapFallbackTimerRef.current) {
+        clearTimeout(snapFallbackTimerRef.current);
+        snapFallbackTimerRef.current = null;
       }
+      const curY = currentScrollYRef.current;
+      if (
+        (target === 0 && curY <= 1.5) ||
+        (target === MORPH_DISTANCE && curY >= MORPH_DISTANCE - 1.5)
+      ) {
+        finalizeSnap(target);
+        return;
+      }
+      isSnappingRef.current = true;
+      snapTargetRef.current = target;
+      scrollDirectionRef.current = target === MORPH_DISTANCE ? "down" : "up";
       scrollRef.current?.scrollTo({ y: target, animated: true });
+      // Fallback finalizer in case native ScrollView completes without crossing 1.5px threshold
+      snapFallbackTimerRef.current = setTimeout(() => {
+        if (snapTargetRef.current === target) {
+          finalizeSnap(target);
+        }
+      }, 280);
     },
-    [isAnnotating, setIsAnnotating, setShowSizeSlider]
+    [finalizeSnap]
   );
 
   const handleScrollBeginDrag = useCallback(() => {
+    isDraggingScrollRef.current = true;
     isSnappingRef.current = false;
+    snapTargetRef.current = null;
+    if (snapFallbackTimerRef.current) {
+      clearTimeout(snapFallbackTimerRef.current);
+      snapFallbackTimerRef.current = null;
+    }
   }, []);
 
   const snapToNearestState = useCallback(
-    (y: number) => {
-      if (y <= 0 || y >= MORPH_DISTANCE) {
-        isSnappingRef.current = false;
+    (y: number, velocityY: number = 0) => {
+      if (y <= 1.5) {
+        finalizeSnap(0);
         return;
       }
-      if (scrollDirectionRef.current === "up") snapTo(0);
-      else snapTo(MORPH_DISTANCE);
+      if (y >= MORPH_DISTANCE - 1.5) {
+        finalizeSnap(MORPH_DISTANCE);
+        return;
+      }
+      if (velocityY < -0.25) {
+        snapTo(0);
+      } else if (velocityY > 0.25) {
+        snapTo(MORPH_DISTANCE);
+      } else if (scrollDirectionRef.current === "up" && y < MORPH_DISTANCE * 0.65) {
+        snapTo(0);
+      } else if (scrollDirectionRef.current === "down" && y > MORPH_DISTANCE * 0.35) {
+        snapTo(MORPH_DISTANCE);
+      } else {
+        snapTo(y < MORPH_DISTANCE * 0.5 ? 0 : MORPH_DISTANCE);
+      }
     },
-    [snapTo]
+    [finalizeSnap, snapTo]
   );
 
   const handleScrollEndDrag = useCallback(
-    (e: any) => snapToNearestState(e.nativeEvent.contentOffset.y),
+    (e: any) => {
+      isDraggingScrollRef.current = false;
+      const y = e.nativeEvent.contentOffset.y;
+      const vy = e.nativeEvent.velocity?.y ?? 0;
+      snapToNearestState(y, vy);
+    },
     [snapToNearestState]
   );
 
   const handleMomentumScrollEnd = useCallback(
     (e: any) => {
-      if (isSnappingRef.current) {
-        isSnappingRef.current = false;
+      isDraggingScrollRef.current = false;
+      const y = e.nativeEvent.contentOffset.y;
+      if (snapTargetRef.current !== null) {
+        const t = snapTargetRef.current;
+        if (
+          (t === 0 && y <= 4) ||
+          (t === MORPH_DISTANCE && y >= MORPH_DISTANCE - 4)
+        ) {
+          finalizeSnap(t);
+        } else {
+          scrollRef.current?.scrollTo({ y: t, animated: true });
+        }
         return;
       }
-      snapToNearestState(e.nativeEvent.contentOffset.y);
+      snapToNearestState(y, 0);
     },
-    [snapToNearestState]
+    [finalizeSnap, snapToNearestState]
   );
 
   const handleExpandToRead = useCallback(() => {
-    isSnappingRef.current = true;
-    scrollDirectionRef.current = "up";
-    setIsLocked(false);
-    scrollRef.current?.scrollTo({ y: 0, animated: true });
-  }, []);
+    isDraggingScrollRef.current = false;
+    snapTo(0);
+  }, [snapTo]);
 
   const handleCollapseReader = useCallback(() => {
-    isSnappingRef.current = true;
-    scrollDirectionRef.current = "down";
+    isDraggingScrollRef.current = false;
     setIsLocked(true);
-    scrollRef.current?.scrollTo({ y: MORPH_DISTANCE, animated: true });
+    requestAnimationFrame(() => {
+      snapTo(MORPH_DISTANCE);
+    });
+  }, [snapTo]);
+
+  const handleScrollLayout = useCallback(() => {
+    if (!didInitScrollRef.current) {
+      didInitScrollRef.current = true;
+      scrollRef.current?.scrollTo({ y: MORPH_DISTANCE, animated: false });
+      scrollY.setValue(MORPH_DISTANCE);
+    }
+  }, [scrollY]);
+
+  useEffect(() => {
+    return () => {
+      if (snapFallbackTimerRef.current) {
+        clearTimeout(snapFallbackTimerRef.current);
+      }
+    };
   }, []);
 
   // Hardware Back Handler
@@ -819,10 +939,40 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
     setCanvasTheme((prev) => {
       const idx = THEME_CYCLE.indexOf(prev);
       const nextTheme = THEME_CYCLE[(idx + 1) % THEME_CYCLE.length];
-      AsyncStorage.setItem("pdf_canvas_theme", nextTheme).catch(() => {});
+      PdfCacheManager.setCachedTheme(nextTheme);
       return nextTheme;
     });
   }, []);
+
+  const handleToggleCurrentBookmark = useCallback(() => {
+    toggleBookmark(currentPageRef.current);
+  }, [toggleBookmark, currentPageRef]);
+
+  const handlePressAnnotate = useCallback(() => {
+    const ent = getEntitlementState(user, Date.now());
+    if (!ent.canAnnotate) {
+      showToast({
+        title: ent.isExpired
+          ? `Your ${ent.rawPlanName} plan expired. Renew to use annotations.`
+          : "Upgrade to Basic, Standard, or Pro to use annotations.",
+      });
+    } else {
+      enterAnnotationMode();
+    }
+  }, [user, showToast, enterAnnotationMode]);
+
+  const handleOpenToc = useCallback(() => setIsTocOpen(true), []);
+  const handleCloseToc = useCallback(() => setIsTocOpen(false), []);
+  const handleOpenComments = useCallback(() => setShowComments(true), []);
+  const handleOpenDetails = useCallback(() => setShowDetailsPanel(true), []);
+  const handleToggleSizeSlider = useCallback(
+    () => setShowSizeSlider((prev) => !prev),
+    [setShowSizeSlider]
+  );
+  const handleAcceptResume = useCallback(() => {
+    goToPage(resumeBanner.page);
+    dismissResumeBanner();
+  }, [goToPage, resumeBanner.page, dismissResumeBanner]);
 
   const handleLike = useCallback(async () => {
     if (!book) return;
@@ -1225,10 +1375,10 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
 
   // Derived 3-mode visual & animation values:
   // "light": no PDF tint, light outside bg (#f4f4f6)
-  // "dim": dark eye-comfort PDF tint, outside bg stays light (#f4f4f6)
-  // "dark": dark eye-comfort PDF tint + dark black outside bg (#090a10)
+  // "dim": adjustable dark eye-comfort PDF tint, outside bg stays light (#f4f4f6)
+  // "dark": adjustable dark eye-comfort PDF tint + pure black outside bg (#000000)
   const isFullDark = canvasTheme === "dark";
-  const currentBgColor = isFullDark ? "#090a10" : "#f4f4f6";
+  const currentBgColor = isFullDark ? "#000000" : "#f4f4f6";
   const currentBorderColor = isFullDark
     ? "rgba(255,255,255,0.08)"
     : "rgba(0,0,0,0.12)";
@@ -1255,6 +1405,16 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
     extrapolateLeft: "clamp",
     extrapolateRight: "extend",
   });
+
+  // Capture mount/remount target page (preserves current page if source URI upgrades mid-session)
+  const lastChapterForMountPageRef = useRef(activeChapterId);
+  const pdfInitialPage = useMemo(() => {
+    if (lastChapterForMountPageRef.current !== activeChapterId) {
+      lastChapterForMountPageRef.current = activeChapterId;
+      return incomingPage;
+    }
+    return Math.max(1, currentPageRef.current || incomingPage);
+  }, [activeChapterId, pdfSource?.uri, incomingPage, currentPageRef]);
 
   const totalCountResolved =
     totalPages > 0
@@ -1288,10 +1448,11 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
           <PdfViewerStage
             pdfRef={pdfRef}
             pdfSource={pdfSource}
-            incomingPage={incomingPage}
+            incomingPage={pdfInitialPage}
             fullHeight={fullHeight}
             isLocked={isLocked}
             canvasTheme={canvasTheme}
+            dimOpacityShared={dimOpacityShared}
             deviceRamMb={deviceRamMb}
             isScreenCaptured={isScreenCaptured}
             hideExpandBadge={showComments || showDetailsPanel || isTocOpen}
@@ -1311,15 +1472,14 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
             onPageSingleTap={onPdfPageSingleTap}
             onScaleChanged={onPdfScaleChanged}
             onError={handlePdfError}
-            onViewMatrixChange={setPageMatrix}
             onDeviceRam={setDeviceRamMb}
             onScreenCaptureChange={setIsScreenCaptured}
             onLowMemory={handleLowMemoryWarning}
             isAnnotating={isAnnotating}
-            annotInteractionMode={annotInteractionMode}
-            panHandlers={panHandlers}
+            onDrawBegin={onDrawBegin}
+            onDrawMove={onDrawMove}
+            onDrawEnd={onDrawEnd}
             currentPageStrokes={currentPageStrokes}
-            activePageRect={activeRect}
             activeSvgPathRef={activeSvgPathRef}
             selectedColor={selectedColor}
             currentToolSize={currentToolSize}
@@ -1328,7 +1488,11 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
 
           <Animated.ScrollView
             ref={scrollRef}
-            contentOffset={INITIAL_CONTENT_OFFSET}
+            onLayout={handleScrollLayout}
+            scrollEnabled={isLocked}
+            overScrollMode="never"
+            bounces={false}
+            decelerationRate="fast"
             onScroll={handleScroll}
             onScrollBeginDrag={handleScrollBeginDrag}
             onScrollEndDrag={handleScrollEndDrag}
@@ -1352,13 +1516,13 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
               heartScale={heartScale}
               particleAnim={particleAnim}
               onLike={handleLike}
-              onOpenComments={() => setShowComments(true)}
+              onOpenComments={handleOpenComments}
               onShare={handleShare}
               onDownload={handleDownload}
               isDownloading={isDownloading}
               downloadProgress={downloadProgress}
               isDownloadedRecently={isDownloadedRecently}
-              onOpenDetails={() => setShowDetailsPanel(true)}
+              onOpenDetails={handleOpenDetails}
               onOpenQna={handleOpenQnaModal}
               questions={questions}
               isFrameworkSeries={isFrameworkSeries}
@@ -1381,6 +1545,8 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
             }
             overlayControlsOpacity={overlayControlsOpacity}
             canvasTheme={canvasTheme}
+            dimOpacityShared={dimOpacityShared}
+            onCommitDimOpacity={handleCommitDimOpacity}
             onCycleTheme={cycleCanvasTheme}
             onCollapseReader={handleCollapseReader}
             currentPage={currentPage}
@@ -1388,26 +1554,12 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
             pageCountLabel={pageCountLabel}
             onJumpToPage={goToPage}
             isBookmarked={isCurrentPageBookmarked}
-            onToggleBookmark={() => toggleBookmark(currentPage)}
+            onToggleBookmark={handleToggleCurrentBookmark}
             canAnnotate={currentEntitlement.canAnnotate}
-            onPressAnnotate={() => {
-              const ent = getEntitlementState(user, Date.now());
-              if (!ent.canAnnotate) {
-                showToast({
-                  title: ent.isExpired
-                    ? `Your ${ent.rawPlanName} plan expired. Renew to use annotations.`
-                    : "Upgrade to Basic, Standard, or Pro to use annotations.",
-                });
-              } else {
-                enterAnnotationMode();
-              }
-            }}
-            onOpenToc={() => setIsTocOpen(true)}
+            onPressAnnotate={handlePressAnnotate}
+            onOpenToc={handleOpenToc}
             resumeBanner={resumeBanner}
-            onAcceptResume={() => {
-              goToPage(resumeBanner.page);
-              dismissResumeBanner();
-            }}
+            onAcceptResume={handleAcceptResume}
             onDismissResume={dismissResumeBanner}
             showQnaNoticeToast={showQnaNoticeToast}
             qnaToastAnimStyle={qnaToastAnimStyle}
@@ -1416,10 +1568,6 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
 
           <AnnotationToolbars
             visible={!isLocked && isAnnotating}
-            annotInteractionMode={annotInteractionMode}
-            onToggleInteractionMode={() =>
-              setAnnotInteractionMode((m) => (m === "draw" ? "pan" : "draw"))
-            }
             selectedTool={selectedTool}
             onSelectTool={setSelectedTool}
             selectedColor={selectedColor}
@@ -1427,7 +1575,7 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
             currentToolSize={currentToolSize}
             onChangeSize={handleSizeChange}
             showSizeSlider={showSizeSlider}
-            onToggleSizeSlider={() => setShowSizeSlider((prev) => !prev)}
+            onToggleSizeSlider={handleToggleSizeSlider}
             canUndo={canUndo}
             canRedo={canRedo}
             isSavedRecently={isSavedRecently}
@@ -1493,7 +1641,7 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
 
           <TocDrawer
             isOpen={isTocOpen}
-            onClose={() => setIsTocOpen(false)}
+            onClose={handleCloseToc}
             toc={book?.toc}
             bookmarks={bookmarks}
             onRemoveBookmark={removeBookmark}

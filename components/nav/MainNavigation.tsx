@@ -1,6 +1,7 @@
 import { createNavigationContainerRef, NavigationContainer, DarkTheme } from "@react-navigation/native";
 import { createNativeStackNavigator } from "@react-navigation/native-stack";
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useCallback } from "react";
+import { AppState } from "react-native";
 import useAuth from "../../hooks/useAuth";
 import BotttomNav from "./BotttomNav";
 import Login from "../../app/screens/Login";
@@ -27,8 +28,13 @@ import { useToast } from "../../hooks/useToast";
 import { useNetworkStatus } from "../../hooks/useNetwork";
 import { configureApiInterceptor } from "../../lib/api";
 import { ISubCategory } from "../../types/Category";
-import { checkAppVersion, VersionInfo } from "../../lib/versionCheck";
+import {
+  checkAppVersion,
+  snoozeOptionalUpdate,
+  VersionInfo,
+} from "../../lib/versionCheck";
 import ForceUpdateModal from "../props/ForceUpdateModal";
+import SeriesGateSheet from "../props/SeriesGateSheet";
 import {
   flushPendingNotificationNavigation,
   registerForPushNotificationsAsync,
@@ -121,7 +127,20 @@ export default function MainNavigation() {
   const { showToast } = useToast();
   const { isConnected } = useNetworkStatus();
   const [forceUpdateActive, setForceUpdateActive] = useState(false);
+  const [optionalUpdateActive, setOptionalUpdateActive] = useState(false);
   const [versionInfo, setVersionInfo] = useState<VersionInfo | null>(null);
+
+  const runVersionCheck = useCallback(async () => {
+    const result = await checkAppVersion();
+    if (result.shouldForceUpdate) {
+      setVersionInfo(result.versionInfo);
+      setOptionalUpdateActive(false);
+      setForceUpdateActive(true);
+    } else if (result.shouldShowOptionalUpdate) {
+      setVersionInfo(result.versionInfo);
+      setOptionalUpdateActive(true);
+    }
+  }, []);
 
   useEffect(() => {
     void trackEvent("app_open");
@@ -131,13 +150,14 @@ export default function MainNavigation() {
   }, []);
 
   useEffect(() => {
-    checkAppVersion().then(({ shouldForceUpdate, versionInfo }) => {
-      if (shouldForceUpdate) {
-        setVersionInfo(versionInfo);
-        setForceUpdateActive(true);
+    void runVersionCheck();
+    const sub = AppState.addEventListener("change", (nextState) => {
+      if (nextState === "active") {
+        void runVersionCheck();
       }
     });
-  }, []);
+    return () => sub.remove();
+  }, [runVersionCheck]);
 
   useEffect(() => {
     configureApiInterceptor(Boolean(isConnected), () => {
@@ -301,8 +321,23 @@ export default function MainNavigation() {
         </Stack.Navigator>
       </NavigationContainer>
 
-      {/* Force Update Gate Modal */}
-      <ForceUpdateModal visible={forceUpdateActive} versionInfo={versionInfo} />
+      {/* Force / Optional Update Gate Modal */}
+      <ForceUpdateModal
+        visible={forceUpdateActive || optionalUpdateActive}
+        versionInfo={versionInfo}
+        isOptional={!forceUpdateActive && optionalUpdateActive}
+        onClose={() => {
+          if (!forceUpdateActive && optionalUpdateActive) {
+            setOptionalUpdateActive(false);
+            if (versionInfo?.latestVersion) {
+              void snoozeOptionalUpdate(versionInfo.latestVersion);
+            }
+          }
+        }}
+      />
+
+      {/* Series Membership Access Gate Sheet */}
+      <SeriesGateSheet />
     </ErrorBoundary>
   );
 }

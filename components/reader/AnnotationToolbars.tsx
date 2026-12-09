@@ -1,7 +1,6 @@
 import React, { memo } from "react";
 import { View, Text, TouchableOpacity, StyleSheet } from "react-native";
 import Svg, { Path, Line, Circle, Polyline } from "react-native-svg";
-import Feather from "react-native-vector-icons/Feather";
 import * as Haptics from "expo-haptics";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import pallete from "../../lib/Colors";
@@ -10,8 +9,6 @@ import { VerticalSizeSlider } from "./VerticalSizeSlider";
 
 interface AnnotationToolbarsProps {
   visible: boolean;
-  annotInteractionMode: "draw" | "pan";
-  onToggleInteractionMode: () => void;
   selectedTool: AnnotationTool;
   onSelectTool: (tool: AnnotationTool) => void;
   selectedColor: string;
@@ -33,8 +30,6 @@ interface AnnotationToolbarsProps {
 export const AnnotationToolbars = memo(
   ({
     visible,
-    annotInteractionMode,
-    onToggleInteractionMode,
     selectedTool,
     onSelectTool,
     selectedColor,
@@ -55,8 +50,6 @@ export const AnnotationToolbars = memo(
     const insets = useSafeAreaInsets();
     if (!visible) return null;
 
-    const isPanMode = annotInteractionMode === "pan";
-
     return (
       <View
         pointerEvents="box-none"
@@ -68,33 +61,6 @@ export const AnnotationToolbars = memo(
             { paddingTop: insets.top + 10 },
           ]}
         >
-          {/* Toggle between Draw mode and Zoom/Pan mode */}
-          <TouchableOpacity
-            style={[
-              styles.modePillBtn,
-              isPanMode && styles.modePillBtnActive,
-            ]}
-            onPress={() => {
-              void Haptics.selectionAsync().catch(() => {});
-              onToggleInteractionMode();
-            }}
-            activeOpacity={0.8}
-          >
-            <Feather
-              name={isPanMode ? "move" : "edit-3"}
-              size={14}
-              color={isPanMode ? "#041511" : "#ffffff"}
-            />
-            <Text
-              style={[
-                styles.modePillText,
-                isPanMode && styles.modePillTextActive,
-              ]}
-            >
-              {isPanMode ? "Zoom / Pan" : "Draw"}
-            </Text>
-          </TouchableOpacity>
-
           <View style={styles.topRightActions}>
             <TouchableOpacity
               style={[styles.annotTopAction, !canUndo && styles.disabledBtn]}
@@ -350,35 +316,12 @@ const styles = StyleSheet.create({
     right: 0,
     backgroundColor: "rgba(15, 15, 20, 0.95)",
     flexDirection: "row",
-    justifyContent: "space-between",
+    justifyContent: "flex-end",
     alignItems: "center",
     paddingHorizontal: 14,
     paddingBottom: 10,
     borderBottomWidth: 1,
     borderBottomColor: "rgba(255,255,255,0.08)",
-  },
-  modePillBtn: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 5,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 16,
-    backgroundColor: "rgba(255,255,255,0.1)",
-    borderWidth: 1,
-    borderColor: "rgba(255,255,255,0.18)",
-  },
-  modePillBtnActive: {
-    backgroundColor: "#00D2B4",
-    borderColor: "#00D2B4",
-  },
-  modePillText: {
-    color: "#ffffff",
-    fontSize: 12,
-    fontWeight: "700",
-  },
-  modePillTextActive: {
-    color: "#041511",
   },
   topRightActions: {
     flexDirection: "row",

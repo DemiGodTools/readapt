@@ -145,6 +145,7 @@ const RecentReads = ({ route, navigation }: Props) => {
             media={read.content?.media}
             author={read.content?.author}
             learWidth={(width / 100) * 90}
+            series={read.content?.series}
           />
         );
       })}

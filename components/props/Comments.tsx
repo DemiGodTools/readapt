@@ -1,5 +1,12 @@
 // File: components/props/Comments.tsx
-import React, { memo, useRef, useState, useEffect, useCallback, useMemo } from "react";
+import React, {
+  memo,
+  useRef,
+  useState,
+  useEffect,
+  useCallback,
+  useMemo,
+} from "react";
 import {
   View,
   Text,
@@ -14,6 +21,7 @@ import {
   Keyboard,
   Vibration,
   LayoutChangeEvent,
+  BackHandler,
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { FlashList } from "@shopify/flash-list";
@@ -25,8 +33,8 @@ import {
 import Animated, {
   useSharedValue,
   useAnimatedStyle,
-  withSpring,
   withTiming,
+  Easing,
   runOnJS,
   interpolate,
   Extrapolation,
@@ -35,6 +43,9 @@ import Svg, { Line, Polyline, Path } from "react-native-svg";
 import { createShimmerPlaceholder } from "react-native-shimmer-placeholder";
 import { LinearGradient } from "expo-linear-gradient";
 import AsyncStorage from "@react-native-async-storage/async-storage";
+import * as SecureStore from "expo-secure-store";
+import * as Haptics from "expo-haptics";
+
 import useAuth from "../../hooks/useAuth";
 import PopButton from "./PopButton";
 import { useToast } from "../../hooks/useToast";
@@ -49,33 +60,124 @@ import { trackEvent, recordCrashlyticsError } from "../../lib/analytics";
 const CLOSE_THRESHOLD = 120;
 const BUTTON_WIDTH = 96;
 const BUTTON_HEIGHT = 36;
-const HOLD_DURATION_MS = 600; // Snappy 600ms hold
+const HOLD_DURATION_MS = 550;
 const CONFIRM_SHEET_HEIGHT = 280;
+const MAX_CACHED_COMMENTS = 30;
+const MAX_CACHED_THREADS = 20;
+const SEND_COOLDOWN_MS = 1000;
+
+// Unified Matte Dark Surface Tokens
+const SURFACE_DRAWER = "#111520";
+const SURFACE_CARD = "#131722";
+const SURFACE_INSET = "#0f131d";
+const SURFACE_SUBTLE = "rgba(255, 255, 255, 0.05)";
+const BORDER_SUBTLE = "rgba(255, 255, 255, 0.08)";
+const BORDER_HAIRLINE = "rgba(255, 255, 255, 0.06)";
+const ACCENT = "#00D2B4";
+const DANGER = "#ef4444";
 
 const Shimmer = createShimmerPlaceholder(LinearGradient);
-const SKELETON_COLORS: string[] = ["#191525", "#221e2e", "#191525"];
+const SKELETON_COLORS: string[] = ["#161b28", "#202738", "#161b28"];
 const COMMENTS_STORAGE_PREFIX = "@comments_";
 
-// Keeps the last known comments for a chapter in memory so reopening the sheet
-// (or switching between a chapter and its Q&A) paints instantly.
+// Bounded LRU RAM cache (caps memory to 20 threads across long reading sessions)
 const commentsMemoryCache = new Map<string, Comment[]>();
 const prefetchInFlight = new Set<string>();
+
+const setMemoryCache = (key: string, list: Comment[]) => {
+  if (commentsMemoryCache.has(key)) {
+    commentsMemoryCache.delete(key);
+  } else if (commentsMemoryCache.size >= MAX_CACHED_THREADS) {
+    const oldest = commentsMemoryCache.keys().next().value;
+    if (oldest !== undefined) commentsMemoryCache.delete(oldest);
+  }
+  commentsMemoryCache.set(key, list);
+};
+
+const getMemoryCache = (key: string): Comment[] | undefined => {
+  if (!commentsMemoryCache.has(key)) return undefined;
+  const val = commentsMemoryCache.get(key)!;
+  commentsMemoryCache.delete(key);
+  commentsMemoryCache.set(key, val);
+  return val;
+};
+
 const commentsCacheKey = (chapterId: string, isQuestion: boolean) =>
   `${isQuestion ? "qna" : "chapter"}:${chapterId}`;
 
-const MAX_CACHED_COMMENTS = 30;
+const stripTempComments = (list: Comment[]): Comment[] =>
+  list.filter(
+    (c) =>
+      c &&
+      c._id &&
+      typeof c.text === "string" &&
+      !c.isPosting &&
+      !String(c._id).startsWith("posting_")
+  );
 
 const areCommentListsEqual = (a: Comment[], b: Comment[]): boolean => {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) {
-    if (String(a[i]?._id) !== String(b[i]?._id)) return false;
+    const ca = a[i];
+    const cb = b[i];
+    if (
+      String(ca?._id) !== String(cb?._id) ||
+      ca?.text !== cb?.text ||
+      ca?.by?.name !== cb?.by?.name ||
+      ca?.by?.imageSm !== cb?.by?.imageSm ||
+      ca?.by?.image !== cb?.by?.image
+    ) {
+      return false;
+    }
   }
   return true;
 };
 
+const buildAuthHeaders = async (
+  token?: string | null,
+  userEmail?: string | null
+): Promise<Record<string, string>> => {
+  const headers: Record<string, string> = {};
+  let authToken = token;
+  if (!authToken) {
+    try {
+      const stored =
+        (await SecureStore.getItemAsync("accessToken")) ||
+        (await AsyncStorage.getItem("accessToken"));
+      if (stored) {
+        try {
+          const parsed = JSON.parse(stored);
+          authToken = parsed?.token || (typeof parsed === "string" ? parsed : "");
+        } catch {
+          authToken = stored;
+        }
+      }
+    } catch {}
+  }
+  if (authToken && typeof authToken === "string" && authToken.trim()) {
+    headers["Authorization"] = `Bearer ${authToken.trim()}`;
+  }
+  if (userEmail) headers["x-user-email"] = userEmail;
+  return headers;
+};
+
+const persistCommentsCache = (
+  cacheKey: string,
+  list: Comment[],
+  onCommentsUpdated?: (comments: Comment[]) => void
+) => {
+  const clean = stripTempComments(list);
+  const capped = clean.slice(0, MAX_CACHED_COMMENTS);
+  setMemoryCache(cacheKey, capped);
+  AsyncStorage.setItem(
+    `${COMMENTS_STORAGE_PREFIX}${cacheKey}`,
+    JSON.stringify(capped)
+  ).catch(() => {});
+  onCommentsUpdated?.(capped);
+};
+
 /**
- * Prefetches comments silently in background when a chapter/audio screen opens
- * so opening the Comments drawer paints immediately with zero skeleton wait.
+ * Prefetches comments silently in background when a chapter/audio screen opens.
  */
 export async function prefetchComments(
   chapterId: string,
@@ -90,29 +192,20 @@ export async function prefetchComments(
 
   prefetchInFlight.add(cacheKey);
   try {
-    const headers: Record<string, string> = {};
-    let authToken = token;
-    if (!authToken) {
-      try {
-        const stored = await AsyncStorage.getItem("accessToken");
-        if (stored) authToken = JSON.parse(stored)?.token || stored;
-      } catch {}
-    }
-    if (authToken && typeof authToken === "string" && authToken.trim()) {
-      headers["Authorization"] = `Bearer ${authToken.trim()}`;
-    }
-    if (userEmail) headers["x-user-email"] = userEmail;
-
+    const headers = await buildAuthHeaders(token, userEmail);
     const res = await api.get("/chapter/comment", {
       params: { chapterId: cleanId, qna: isQuestion ? 1 : 0, limit: 25 },
       headers,
-      timeout: 12000,
+      timeout: 10000,
     });
     const fresh = res?.data?.data ?? res?.data?.comments;
     if (Array.isArray(fresh)) {
       const clean = stripTempComments(fresh).slice(0, MAX_CACHED_COMMENTS);
-      commentsMemoryCache.set(cacheKey, clean);
-      AsyncStorage.setItem(`${COMMENTS_STORAGE_PREFIX}${cacheKey}`, JSON.stringify(clean)).catch(() => {});
+      setMemoryCache(cacheKey, clean);
+      AsyncStorage.setItem(
+        `${COMMENTS_STORAGE_PREFIX}${cacheKey}`,
+        JSON.stringify(clean)
+      ).catch(() => {});
     }
   } catch {
     // Silent prefetch failure is non-fatal
@@ -121,62 +214,107 @@ export async function prefetchComments(
   }
 }
 
-const stripTempComments = (list: Comment[]): Comment[] =>
-  list.filter(
-    (c) =>
-      c &&
-      c._id &&
-      typeof c.text === "string" &&
-      !c.isPosting &&
-      !String(c._id).startsWith("posting_")
-  );
-
-const persistCommentsCache = (
-  cacheKey: string,
-  list: Comment[],
-  onCommentsUpdated?: (comments: Comment[]) => void
-) => {
-  const clean = stripTempComments(list);
-  const capped = clean.slice(0, MAX_CACHED_COMMENTS);
-  commentsMemoryCache.set(cacheKey, capped);
-  AsyncStorage.setItem(
-    `${COMMENTS_STORAGE_PREFIX}${cacheKey}`,
-    JSON.stringify(capped)
-  ).catch(() => {});
-  onCommentsUpdated?.(capped);
+const triggerHaptic = (duration = 12) => {
+  Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {
+    try {
+      Vibration.vibrate(duration);
+    } catch {}
+  });
 };
 
-const CommentSkeleton = () => (
+const formatDate = (iso: string): string => {
+  try {
+    const d = new Date(iso);
+    const ts = d.getTime();
+    if (isNaN(ts)) return "";
+    const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+    if (diffSec < 45) return "Just now";
+    if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m`;
+    if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h`;
+    if (diffSec < 604800) return `${Math.floor(diffSec / 86400)}d`;
+    return `${String(d.getDate()).padStart(2, "0")}-${String(
+      d.getMonth() + 1
+    ).padStart(2, "0")}-${String(d.getFullYear()).slice(-2)}`;
+  } catch {
+    return "";
+  }
+};
+
+const formatCount = (n: number) => {
+  if (n >= 1_000_000) return (n / 1_000_000).toFixed(1) + "M";
+  if (n >= 1_000) return (n / 1_000).toFixed(1) + "k";
+  return String(n);
+};
+
+/* -------------------------------------------------------------------------
+ * Memoized Subcomponents & Icons
+ * ---------------------------------------------------------------------- */
+
+const TrashIcon = memo(({ size = 14 }: { size?: number }) => (
+  <Svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke={DANGER}
+    strokeWidth="2.2"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+  >
+    <Polyline points="3 6 5 6 21 6" />
+    <Path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+    <Line x1="10" y1="11" x2="10" y2="17" />
+    <Line x1="14" y1="11" x2="14" y2="17" />
+  </Svg>
+));
+
+const SendArrowIcon = memo(() => (
+  <Svg
+    width={19}
+    height={19}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="#090c14"
+    strokeWidth="2.4"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+  >
+    <Line x1="12" y1="19" x2="12" y2="5" />
+    <Polyline points="5 12 12 5 19 12" />
+  </Svg>
+));
+
+const CommentSkeleton = memo(() => (
   <View style={styles.skeletonList}>
     {Array.from({ length: 4 }).map((_, index) => (
       <View key={`comment-skelly-${index}`} style={styles.skeletonRow}>
         <Shimmer
           shimmerColors={SKELETON_COLORS}
-          duration={1500}
+          duration={1400}
           style={styles.skeletonAvatar}
         />
         <View style={styles.skeletonContent}>
           <View style={styles.skeletonMeta}>
             <Shimmer
               shimmerColors={SKELETON_COLORS}
-              duration={1500}
+              duration={1400}
               style={styles.skeletonName}
             />
             <Shimmer
               shimmerColors={SKELETON_COLORS}
-              duration={1500}
+              duration={1400}
               style={styles.skeletonHandle}
             />
           </View>
           <Shimmer
             shimmerColors={SKELETON_COLORS}
-            duration={1500}
+            duration={1400}
             style={styles.skeletonLine}
           />
           {index % 2 === 0 ? (
             <Shimmer
               shimmerColors={SKELETON_COLORS}
-              duration={1500}
+              duration={1400}
               style={styles.skeletonLineShort}
             />
           ) : null}
@@ -184,7 +322,7 @@ const CommentSkeleton = () => (
       </View>
     ))}
   </View>
-);
+));
 
 export type Comment = {
   _id: string;
@@ -210,7 +348,7 @@ export type Comment = {
 
 type Props = {
   visible: boolean;
-  reload: () => void;
+  reload?: () => void;
   onClose: () => void;
   chapterId: string;
   initialComments?: Comment[];
@@ -224,80 +362,95 @@ type Props = {
 interface CommentRowProps {
   item: Comment;
   isMine: boolean;
-  isThisPosting: boolean;
-  isThisBlinking: boolean;
   isSelected: boolean;
-  author: any;
+  authorName: string;
+  authorHandle: string;
+  authorImage: string;
   onPressInMine: (e: any) => void;
   onLongPressMine: (item: Comment, e: any) => void;
-  onPressProfile: (author: any) => void;
+  onPressProfile: (item: Comment) => void;
 }
 
 const CommentRow = memo(
   ({
     item,
     isMine,
-    isThisPosting,
-    isThisBlinking,
     isSelected,
-    author,
+    authorName,
+    authorHandle,
+    authorImage,
     onPressInMine,
     onLongPressMine,
     onPressProfile,
-  }: CommentRowProps) => (
-    <Pressable
-      onPressIn={isMine ? onPressInMine : undefined}
-      delayLongPress={HOLD_DURATION_MS}
-      onLongPress={isMine ? (e) => onLongPressMine(item, e) : undefined}
-      style={({ pressed }) => [
-        styles.commentItemWrapper,
-        isThisPosting && styles.commentItemPosting,
-        isThisBlinking && styles.commentItemBlinking,
-        isSelected && styles.commentItemSelected,
-        pressed && isMine && styles.commentItemPressed,
-      ]}
-    >
-      <View style={styles.commentItem}>
-        <TouchableOpacity
-          activeOpacity={0.75}
-          onPress={() => onPressProfile(author)}
-        >
-          <CachedImage
-            uri={author.image}
-            label={author.name}
-            style={styles.userAvatar}
-            letterSize={14}
-            transition={0}
-          />
-        </TouchableOpacity>
-        <View style={styles.commentContent}>
-          <View style={styles.commentMeta}>
-            <TouchableOpacity
-              activeOpacity={0.75}
-              onPress={() => onPressProfile(author)}
-              style={{ flexDirection: "row", alignItems: "center", gap: 5, flexShrink: 1 }}
-            >
-              <Text style={[styles.userName, isThisPosting && styles.textSubtleGray]} numberOfLines={1}>
-                {author.name}
+  }: CommentRowProps) => {
+    const handleProfileTap = useCallback(() => {
+      onPressProfile(item);
+    }, [item, onPressProfile]);
+
+    const handleLongPressRow = useCallback(
+      (e: any) => {
+        onLongPressMine(item, e);
+      },
+      [item, onLongPressMine]
+    );
+
+    const isPending = Boolean(item.isPosting);
+
+    return (
+      <Pressable
+        onPressIn={isMine ? onPressInMine : undefined}
+        delayLongPress={HOLD_DURATION_MS}
+        onLongPress={isMine ? handleLongPressRow : undefined}
+        style={({ pressed }) => [
+          styles.commentItemWrapper,
+          isPending && styles.commentItemPosting,
+          isSelected && styles.commentItemSelected,
+          pressed && isMine && styles.commentItemPressed,
+        ]}
+      >
+        <View style={styles.commentItem}>
+          <TouchableOpacity activeOpacity={0.75} onPress={handleProfileTap}>
+            <CachedImage
+              uri={authorImage}
+              label={authorName}
+              style={styles.userAvatar}
+              letterSize={14}
+              transition={0}
+            />
+          </TouchableOpacity>
+          <View style={styles.commentContent}>
+            <View style={styles.commentMeta}>
+              <TouchableOpacity
+                activeOpacity={0.75}
+                onPress={handleProfileTap}
+                style={styles.authorTouchRow}
+              >
+                <Text
+                  style={[styles.userName, isPending && styles.textSubtleGray]}
+                  numberOfLines={1}
+                >
+                  {authorName}
+                </Text>
+                <Text style={styles.userHandle} numberOfLines={1}>
+                  @{authorHandle}
+                </Text>
+              </TouchableOpacity>
+              <Text style={styles.commentDate}>
+                {isPending ? "Posting..." : formatDate(item.createdAt)}
               </Text>
-              <Text style={styles.userHandle} numberOfLines={1}>@{author.handle}</Text>
-            </TouchableOpacity>
-            <Text style={styles.commentDate}>
-              {isThisPosting ? "Posting..." : formatDate(item.createdAt)}
+            </View>
+            <Text style={[styles.commentText, isPending && styles.textSubtleGray]}>
+              {item.text}
             </Text>
           </View>
-          <Text style={[styles.commentText, isThisPosting && styles.textSubtleGray]}>
-            {item.text}
-          </Text>
         </View>
-      </View>
-    </Pressable>
-  )
+      </Pressable>
+    );
+  }
 );
 
 interface CommentInputBarProps {
   visible: boolean;
-  isPosting: boolean;
   inputAnimatedStyle: any;
   restoreDraftSignal: { id: number; text: string } | null;
   onSend: (trimmedText: string) => void;
@@ -306,7 +459,6 @@ interface CommentInputBarProps {
 const CommentInputBar = memo(
   ({
     visible,
-    isPosting,
     inputAnimatedStyle,
     restoreDraftSignal,
     onSend,
@@ -324,15 +476,14 @@ const CommentInputBar = memo(
     }, [restoreDraftSignal]);
 
     const trimmed = text.trim();
-    // Always keep Send unlocked whenever text is non-empty so users can post back-to-back
     const canSend = Boolean(trimmed);
 
-    const handleSubmit = () => {
+    const handleSubmit = useCallback(() => {
       if (!canSend) return;
       const toSend = trimmed;
       setText("");
       onSend(toSend);
-    };
+    }, [canSend, trimmed, onSend]);
 
     return (
       <KeyboardAvoidingView
@@ -343,29 +494,20 @@ const CommentInputBar = memo(
             <TextInput
               style={styles.inputField}
               placeholder="Say something..."
-              placeholderTextColor="rgba(156, 163, 175, 0.5)"
+              placeholderTextColor="rgba(148, 163, 184, 0.5)"
               value={text}
               onChangeText={setText}
-              multiline={false}
+              multiline={true}
               maxLength={500}
               editable={true}
+              selectionColor={ACCENT}
             />
 
             <PopButton onPress={canSend ? handleSubmit : undefined}>
               <View
                 style={[styles.sendBtn, !canSend && styles.sendBtnDisabled]}
               >
-                <Svg
-                  width={20}
-                  height={20}
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="#fff"
-                  strokeWidth="2.2"
-                >
-                  <Line x1="12" y1="19" x2="12" y2="5" />
-                  <Polyline points="5 12 12 5 19 12" />
-                </Svg>
+                <SendArrowIcon />
               </View>
             </PopButton>
           </View>
@@ -375,20 +517,12 @@ const CommentInputBar = memo(
   }
 );
 
-const triggerHaptic = (duration = 14) => {
-  try {
-    const Haptics = require("expo-haptics");
-    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {
-      Vibration.vibrate(duration);
-    });
-  } catch {
-    Vibration.vibrate(duration);
-  }
-};
+/* -------------------------------------------------------------------------
+ * MAIN COMPONENT: CommentsDrawer
+ * ---------------------------------------------------------------------- */
 
 const CommentsDrawer = ({
   visible,
-  reload,
   onClose,
   chapterId,
   initialComments = [],
@@ -403,6 +537,7 @@ const CommentsDrawer = ({
   const effectiveBottomInset = Math.max(insets.bottom, bottomInset ?? 0);
   const effectiveBottomInsetRef = useRef<number>(effectiveBottomInset);
   effectiveBottomInsetRef.current = effectiveBottomInset;
+
   const drawerHeight = Math.round(windowHeight * 0.85);
   const [containerHeight, setContainerHeight] = useState<number>(windowHeight);
   const baseHeightRef = useRef<number>(windowHeight);
@@ -440,46 +575,45 @@ const CommentsDrawer = ({
     text: string;
   } | null>(null);
   const [loading, setLoading] = useState(false);
+  const [fetchError, setFetchError] = useState<"offline" | "error" | null>(null);
   const [cachedUserAvatar, setCachedUserAvatar] = useState<string>("");
-
-  // Posting, cursor pagination & blinking animation states
-  const [isPosting, setIsPosting] = useState(false);
-  const [postingCommentId, setPostingCommentId] = useState<string | null>(null);
-  const [blinkingCommentId, setBlinkingCommentId] = useState<string | null>(null);
   const [hasMore, setHasMore] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
 
   const mountedRef = useRef(true);
-  const isPostingRef = useRef(false);
-  const activePostTokenRef = useRef(0);
   const nextCursorRef = useRef<string | null>(null);
   const totalCountRef = useRef(totalCount);
   totalCountRef.current = totalCount;
   const deletingIdsRef = useRef<Set<string>>(new Set());
   const inFlightTempIdsRef = useRef<Set<string>>(new Set());
   const cancelledTempIdsRef = useRef<Set<string>>(new Set());
-  const mutationQueueRef = useRef<Map<string, Promise<void>>>(new Map());
+  const mutationQueueRef = useRef>>(new Map());
   const fetchAbortRef = useRef<AbortController | null>(null);
+  const lastSendTapRef = useRef(0);
+  const isAtTopRef = useRef(true);
 
-  // Serializes POST and DELETE network calls per chapter/qna thread so optimistic UI
-  // stays instant while server mutations & cache updates never race each other.
-  const enqueueMutation = useCallback((queueKey: string, task: () => Promise<void>) => {
-    const prev = mutationQueueRef.current.get(queueKey) || Promise.resolve();
-    const next = prev.catch(() => {}).then(task);
-    mutationQueueRef.current.set(queueKey, next);
-    next.finally(() => {
-      if (mutationQueueRef.current.get(queueKey) === next) {
-        mutationQueueRef.current.delete(queueKey);
-      }
-    });
-    return next;
-  }, []);
   const initialCommentsRef = useRef(initialComments);
   initialCommentsRef.current = initialComments;
   const initialTotalRef = useRef(initialTotalCount);
   initialTotalRef.current = initialTotalCount;
   const onCommentCountChangeRef = useRef(onCommentCountChange);
   onCommentCountChangeRef.current = onCommentCountChange;
+
+  // Serializes BOTH POST and DELETE per thread so cache & server never race
+  const enqueueMutation = useCallback(
+    (queueKey: string, task: () => Promise<void>) => {
+      const prev = mutationQueueRef.current.get(queueKey) || Promise.resolve();
+      const next = prev.catch(() => {}).then(task);
+      mutationQueueRef.current.set(queueKey, next);
+      next.finally(() => {
+        if (mutationQueueRef.current.get(queueKey) === next) {
+          mutationQueueRef.current.delete(queueKey);
+        }
+      });
+      return next;
+    },
+    []
+  );
 
   const updateTotalCount = useCallback((next: number) => {
     const safe = Math.max(0, next);
@@ -496,25 +630,15 @@ const CommentsDrawer = ({
     };
   }, []);
 
-  // Active floating delete menu state
+  // Floating delete menu & confirmation bottom sheet states
   const [activeMenu, setActiveMenu] = useState<{
     comment: Comment;
     x: number;
     y: number;
   } | null>(null);
-
-  // Active delete confirmation bottom sheet state
   const [confirmComment, setConfirmComment] = useState<Comment | null>(null);
-
-  // User profile bottom sheet preview state
   const [selectedProfileUser, setSelectedProfileUser] = useState<any | null>(null);
   const [showProfileSheet, setShowProfileSheet] = useState(false);
-
-  const handleOpenUserProfile = useCallback((userObj: any) => {
-    if (!userObj) return;
-    setSelectedProfileUser(userObj);
-    setShowProfileSheet(true);
-  }, []);
 
   const touchCoordsRef = useRef<{ pageX: number; pageY: number }>({
     pageX: windowWidth / 2,
@@ -524,39 +648,98 @@ const CommentsDrawer = ({
   const translateY = useSharedValue(drawerHeight);
   const context = useSharedValue({ y: 0 });
   const keyboardOffset = useSharedValue(0);
+  const scrollOffset = useSharedValue(0);
+  const hasActiveMenuSV = useSharedValue(0);
 
-  // Floating button animated appearance (Snappy timing, NO spring bouncy)
   const menuAnimScale = useSharedValue(0.92);
   const menuAnimOpacity = useSharedValue(0);
 
-  // Draggable confirmation bottom sheet animated values
   const confirmSheetTranslateY = useSharedValue(CONFIRM_SHEET_HEIGHT);
   const confirmContext = useSharedValue({ y: 0 });
 
   const closeDeleteMenu = useCallback(() => {
+    hasActiveMenuSV.value = 0;
     setActiveMenu(null);
-  }, []);
+  }, [hasActiveMenuSV]);
 
-  const openConfirmSheet = useCallback((comment: Comment) => {
-    setConfirmComment(comment);
-    confirmSheetTranslateY.value = CONFIRM_SHEET_HEIGHT;
-    confirmSheetTranslateY.value = withTiming(0, { duration: 180 });
-  }, []);
+  const openConfirmSheet = useCallback(
+    (comment: Comment) => {
+      setConfirmComment(comment);
+      confirmSheetTranslateY.value = CONFIRM_SHEET_HEIGHT;
+      confirmSheetTranslateY.value = withTiming(0, {
+        duration: 200,
+        easing: Easing.out(Easing.cubic),
+      });
+    },
+    [confirmSheetTranslateY]
+  );
 
   const closeConfirmSheet = useCallback(() => {
-    confirmSheetTranslateY.value = withTiming(CONFIRM_SHEET_HEIGHT, { duration: 160 }, () => {
-      runOnJS(setConfirmComment)(null);
+    confirmSheetTranslateY.value = withTiming(
+      CONFIRM_SHEET_HEIGHT,
+      { duration: 160, easing: Easing.in(Easing.cubic) },
+      (finished) => {
+        if (finished) runOnJS(setConfirmComment)(null);
+      }
+    );
+  }, [confirmSheetTranslateY]);
+
+  const closeDrawer = useCallback(() => {
+    Keyboard.dismiss();
+    hasActiveMenuSV.value = 0;
+    setActiveMenu(null);
+    setConfirmComment(null);
+    translateY.value = withTiming(
+      drawerHeightSV.value,
+      { duration: 200, easing: Easing.in(Easing.cubic) },
+      (finished) => {
+        if (finished) runOnJS(onClose)();
+      }
+    );
+  }, [onClose, drawerHeightSV, translateY, hasActiveMenuSV]);
+
+  // Android Hardware Back stack: ProfileSheet -> ConfirmSheet -> DeleteMenu -> Drawer
+  useEffect(() => {
+    if (!visible) return;
+    const sub = BackHandler.addEventListener("hardwareBackPress", () => {
+      if (showProfileSheet) {
+        setShowProfileSheet(false);
+        return true;
+      }
+      if (confirmComment) {
+        closeConfirmSheet();
+        return true;
+      }
+      if (activeMenu) {
+        closeDeleteMenu();
+        return true;
+      }
+      closeDrawer();
+      return true;
     });
-  }, []);
+    return () => sub.remove();
+  }, [
+    visible,
+    showProfileSheet,
+    confirmComment,
+    activeMenu,
+    closeConfirmSheet,
+    closeDeleteMenu,
+    closeDrawer,
+  ]);
 
   useEffect(() => {
+    hasActiveMenuSV.value = activeMenu ? 1 : 0;
     if (activeMenu) {
       menuAnimScale.value = 0.92;
       menuAnimOpacity.value = 0;
-      menuAnimScale.value = withTiming(1, { duration: 110 });
+      menuAnimScale.value = withTiming(1, {
+        duration: 120,
+        easing: Easing.out(Easing.cubic),
+      });
       menuAnimOpacity.value = withTiming(1, { duration: 100 });
     }
-  }, [activeMenu]);
+  }, [activeMenu, hasActiveMenuSV, menuAnimScale, menuAnimOpacity]);
 
   useEffect(() => {
     if (!visible) return;
@@ -564,6 +747,7 @@ const CommentsDrawer = ({
       if (reloadUser) reloadUser().catch(() => {});
       AsyncStorage.multiGet(["cached_user_profile", "recent_session_account"])
         .then(([profile, session]) => {
+          if (!mountedRef.current) return;
           try {
             if (profile?.[1]) {
               const p = JSON.parse(profile[1]);
@@ -584,6 +768,7 @@ const CommentsDrawer = ({
     }
   }, [visible, user?.image, reloadUser]);
 
+  // Hydrate instant cache on open
   useEffect(() => {
     if (!visible) return;
     if (!chapterId) {
@@ -594,16 +779,18 @@ const CommentsDrawer = ({
 
     const cacheKey = commentsCacheKey(chapterId, isQuestion);
     const fallbackInit = initialCommentsRef.current;
-    if (commentsMemoryCache.has(cacheKey)) {
-      const memory = stripTempComments(commentsMemoryCache.get(cacheKey) || []);
-      commentsMemoryCache.set(cacheKey, memory);
+    const memHit = getMemoryCache(cacheKey);
+
+    if (memHit) {
+      const memory = stripTempComments(memHit);
+      setMemoryCache(cacheKey, memory);
       setComments(memory);
       setLoading(false);
     } else if (Array.isArray(fallbackInit) && fallbackInit.length > 0) {
       const valid = stripTempComments(fallbackInit);
       if (valid.length > 0) {
         setComments(valid);
-        commentsMemoryCache.set(cacheKey, valid);
+        setMemoryCache(cacheKey, valid);
         setLoading(false);
       } else {
         setLoading(true);
@@ -617,7 +804,7 @@ const CommentsDrawer = ({
           if (!Array.isArray(parsed)) return;
           const valid = stripTempComments(parsed);
           if (valid.length > 0) {
-            commentsMemoryCache.set(cacheKey, valid);
+            setMemoryCache(cacheKey, valid);
             setComments(valid);
             setLoading(false);
           }
@@ -626,50 +813,186 @@ const CommentsDrawer = ({
     }
   }, [visible, chapterId, isQuestion]);
 
+  const fetchComments = useCallback(
+    async (cursorId: string | null = null, append = false) => {
+      if (!chapterId) {
+        setLoading(false);
+        setLoadingMore(false);
+        return;
+      }
+
+      const cacheKey = commentsCacheKey(chapterId, isQuestion);
+      const hasKnownData =
+        commentsMemoryCache.has(cacheKey) ||
+        (Array.isArray(initialCommentsRef.current) &&
+          initialCommentsRef.current.length > 0);
+
+      if (!isConnected) {
+        setLoading(false);
+        setLoadingMore(false);
+        if (!append && !hasKnownData) {
+          setFetchError("offline");
+        }
+        return;
+      }
+
+      if (!append) {
+        fetchAbortRef.current?.abort();
+        setFetchError(null);
+      }
+      const controller = new AbortController();
+      fetchAbortRef.current = controller;
+
+      if (append) {
+        setLoadingMore(true);
+      } else if (!hasKnownData) {
+        setLoading(true);
+      }
+
+      try {
+        const headers = await buildAuthHeaders(accessToken, user?.email);
+        if (controller.signal.aborted || !mountedRef.current) return;
+
+        const res = await api.get("/chapter/comment", {
+          params: {
+            chapterId,
+            qna: isQuestion ? 1 : 0,
+            limit: 25,
+            ...(cursorId ? { cursor: cursorId } : {}),
+          },
+          headers,
+          timeout: 12000,
+          signal: controller.signal,
+        });
+
+        if (controller.signal.aborted || !mountedRef.current) return;
+
+        const freshComments = res?.data?.data ?? res?.data?.comments;
+        const serverHasMore = Boolean(res?.data?.hasMore);
+        const serverNextCursor =
+          typeof res?.data?.nextCursor === "string" ? res.data.nextCursor : null;
+        const serverTotal =
+          typeof res?.data?.total === "number" ? res.data.total : null;
+
+        if (Array.isArray(freshComments)) {
+          setFetchError(null);
+          const valid = stripTempComments(freshComments);
+          if (append) {
+            setComments((prev) => {
+              const seenIds = new Set(prev.map((c) => String(c._id)));
+              return [
+                ...prev,
+                ...valid.filter((c) => !seenIds.has(String(c._id))),
+              ];
+            });
+          } else {
+            setComments((prev) => {
+              const serverReqIds = new Set(
+                valid.map((c) => c.clientRequestId).filter(Boolean)
+              );
+              const serverIds = new Set(valid.map((c) => String(c._id)));
+              const pendingOptimistic = prev.filter(
+                (c) =>
+                  inFlightTempIdsRef.current.has(String(c._id)) &&
+                  !serverIds.has(String(c._id)) &&
+                  (!c.clientRequestId || !serverReqIds.has(c.clientRequestId))
+              );
+              const prevNonPending = prev.filter(
+                (c) => !inFlightTempIdsRef.current.has(String(c._id))
+              );
+              persistCommentsCache(cacheKey, valid, onCommentsUpdated);
+              if (areCommentListsEqual(prevNonPending, valid)) {
+                return prev;
+              }
+              return [...pendingOptimistic, ...valid];
+            });
+          }
+
+          nextCursorRef.current =
+            serverNextCursor ||
+            (serverHasMore && valid.length > 0
+              ? String(valid[valid.length - 1]._id)
+              : null);
+          setHasMore(
+            serverHasMore && Boolean(nextCursorRef.current || valid.length > 0)
+          );
+          if (serverTotal !== null) {
+            updateTotalCount(Math.max(serverTotal, valid.length));
+          } else if (!append) {
+            updateTotalCount(Math.max(valid.length, totalCountRef.current));
+          }
+        } else if (!append && !hasKnownData) {
+          setFetchError("error");
+          setHasMore(false);
+          nextCursorRef.current = null;
+        }
+      } catch (err: any) {
+        if (controller.signal.aborted || !mountedRef.current) return;
+        console.warn("Comments fetch warning:", err?.message || err);
+        if (!append && !hasKnownData) {
+          setFetchError("error");
+        }
+      } finally {
+        if (mountedRef.current && fetchAbortRef.current === controller) {
+          setLoading(false);
+          setLoadingMore(false);
+        }
+      }
+    },
+    [
+      chapterId,
+      isQuestion,
+      isConnected,
+      accessToken,
+      user?.email,
+      onCommentsUpdated,
+      updateTotalCount,
+    ]
+  );
+
+  // Open/close animation & fresh fetch
   useEffect(() => {
     if (visible) {
       translateY.value = drawerHeight;
-      translateY.value = withSpring(0, {
-        damping: 48,
-        stiffness: 220,
+      translateY.value = withTiming(0, {
+        duration: 240,
+        easing: Easing.out(Easing.cubic),
       });
       nextCursorRef.current = null;
       setHasMore(false);
+      setFetchError(null);
       const resetCount =
         typeof initialTotalRef.current === "number"
           ? Math.max(0, initialTotalRef.current)
           : 0;
       totalCountRef.current = resetCount;
       setTotalCount(resetCount);
-      // ⚡ Always fetch fresh cursor-paginated comments from server on open
       void fetchComments(null, false);
     } else {
-      // Detach active send-spinner ownership when closing so reopening never shows a stuck spinner
-      activePostTokenRef.current += 1;
-      isPostingRef.current = false;
-      setIsPosting(false);
-      setPostingCommentId(null);
       setLoading(false);
       setLoadingMore(false);
       fetchAbortRef.current?.abort();
-      translateY.value = withTiming(drawerHeight, { duration: 200 });
+      translateY.value = withTiming(drawerHeight, {
+        duration: 180,
+        easing: Easing.in(Easing.cubic),
+      });
+      hasActiveMenuSV.value = 0;
       setActiveMenu(null);
       setConfirmComment(null);
+      setShowProfileSheet(false);
     }
   }, [visible, chapterId, isQuestion]);
 
+  // Android keyboard sync without double-jump layout fights
   const syncAndroidKeyboardOffset = useCallback(
     (kbHeight: number, layoutHeight: number, animate: boolean) => {
       if (kbHeight <= 0) {
         keyboardOffsetNowRef.current = 0;
-        keyboardOffset.value = animate ? withTiming(0, { duration: 140 }) : 0;
+        keyboardOffset.value = animate
+          ? withTiming(0, { duration: 150, easing: Easing.out(Easing.cubic) })
+          : 0;
         return;
       }
-      // On Android edgeToEdgeEnabled=true, ReactRootView reports
-      // e.endCoordinates.height = imeInsets.bottom - barInsets.bottom, while our
-      // rootContainer extends to the physical screen bottom (behind the nav bar).
-      // When the OS does NOT shrink the window (shrunkByOS <= 20), add back the
-      // bottom nav inset so the input is never cut off on gesture or 3-button nav.
       const shrunkByOS = Math.max(0, baseHeightRef.current - layoutHeight);
       const isEdgeToEdge = shrunkByOS <= 20;
       const needed = isEdgeToEdge
@@ -679,7 +1002,10 @@ const CommentsDrawer = ({
       if (!isEdgeToEdge || !animate) {
         keyboardOffset.value = needed;
       } else {
-        keyboardOffset.value = withTiming(needed, { duration: 140 });
+        keyboardOffset.value = withTiming(needed, {
+          duration: 150,
+          easing: Easing.out(Easing.cubic),
+        });
       }
     },
     [keyboardOffset]
@@ -690,9 +1016,9 @@ const CommentsDrawer = ({
       const h = e.nativeEvent.layout.height;
       if (typeof h !== "number" || h <= 0) return;
       containerHeightRef.current = h;
-      setContainerHeight(h);
       if (kbHeightRef.current <= 0) {
         baseHeightRef.current = h;
+        setContainerHeight(h);
       } else {
         syncAndroidKeyboardOffset(kbHeightRef.current, h, false);
       }
@@ -702,7 +1028,6 @@ const CommentsDrawer = ({
 
   useEffect(() => {
     if (Platform.OS === "ios") {
-      // iOS is handled by KeyboardAvoidingView (behavior="padding"); avoid double-offset
       kbHeightRef.current = 0;
       keyboardOffsetNowRef.current = 0;
       keyboardOffset.value = 0;
@@ -729,7 +1054,11 @@ const CommentsDrawer = ({
     };
   }, [keyboardOffset, keyboardVisibleSV, syncAndroidKeyboardOffset]);
 
-  const closedBottomPad = Math.max(effectiveBottomInset, Platform.OS === "ios" ? 28 : 16);
+  const closedBottomPad = Math.max(
+    effectiveBottomInset,
+    Platform.OS === "ios" ? 28 : 16
+  );
+
   const inputAnimatedStyle = useAnimatedStyle(() => ({
     marginBottom: keyboardOffset.value,
     paddingBottom: keyboardVisibleSV.value > 0 ? 10 : closedBottomPad,
@@ -744,201 +1073,118 @@ const CommentsDrawer = ({
     transform: [{ translateY: confirmSheetTranslateY.value }],
   }));
 
-  const confirmBackdropStyle = useAnimatedStyle(() => {
-    const opacity = interpolate(
+  const confirmBackdropStyle = useAnimatedStyle(() => ({
+    opacity: interpolate(
       confirmSheetTranslateY.value,
       [0, CONFIRM_SHEET_HEIGHT],
       [0.6, 0],
       Extrapolation.CLAMP
-    );
-    return { opacity };
-  });
+    ),
+  }));
 
-  const fetchComments = async (cursorId: string | null = null, append = false) => {
-    if (!chapterId) {
-      setLoading(false);
-      setLoadingMore(false);
-      return;
-    }
-    if (!append) {
-      fetchAbortRef.current?.abort();
-    }
-    const controller = new AbortController();
-    fetchAbortRef.current = controller;
+  const nativeScrollGesture = useMemo(() => Gesture.Native(), []);
 
-    const cacheKey = commentsCacheKey(chapterId, isQuestion);
-    const hasKnownData =
-      commentsMemoryCache.has(cacheKey) ||
-      (Array.isArray(initialCommentsRef.current) && initialCommentsRef.current.length > 0);
-
-    if (append) {
-      setLoadingMore(true);
-    } else if (!hasKnownData) {
-      setLoading(true);
-    }
-
-    try {
-      const headers: Record<string, string> = {};
-      let token = accessToken;
-      if (!token) {
-        try {
-          const stored = await AsyncStorage.getItem("accessToken");
-          if (stored) token = JSON.parse(stored)?.token || stored;
-        } catch {}
-      }
-      if (token && typeof token === "string" && token.trim()) {
-        headers["Authorization"] = `Bearer ${token.trim()}`;
-      }
-      if (user?.email) headers["x-user-email"] = user.email;
-
-      const res = await api
-        .get("/chapter/comment", {
-          params: {
-            chapterId,
-            qna: isQuestion ? 1 : 0,
-            limit: 25,
-            ...(cursorId ? { cursor: cursorId } : {}),
-          },
-          headers,
-          timeout: 15000,
-          signal: controller.signal,
+  // Stable pan gesture (never torn down when activeMenu opens/closes)
+  const panGesture = useMemo(
+    () =>
+      Gesture.Pan()
+        .activeOffsetY(10)
+        .simultaneousWithExternalGesture(nativeScrollGesture)
+        .onStart(() => {
+          "worklet";
+          if (hasActiveMenuSV.value === 1) {
+            runOnJS(closeDeleteMenu)();
+          }
+          context.value = { y: translateY.value };
         })
-        .catch(() => null);
-
-      if (controller.signal.aborted || !mountedRef.current) return;
-
-      const freshComments = res?.data?.data ?? res?.data?.comments;
-      const serverHasMore = Boolean(res?.data?.hasMore);
-      const serverNextCursor =
-        typeof res?.data?.nextCursor === "string" ? res.data.nextCursor : null;
-      const serverTotal =
-        typeof res?.data?.total === "number" ? res.data.total : null;
-
-      if (Array.isArray(freshComments)) {
-        const valid = stripTempComments(freshComments);
-        if (append) {
-          setComments((prev) => {
-            const seenIds = new Set(prev.map((c) => String(c._id)));
-            const merged = [...prev, ...valid.filter((c) => !seenIds.has(String(c._id)))];
-            return merged;
-          });
-        } else {
-          setComments((prev) => {
-            const serverReqIds = new Set(
-              valid.map((c) => c.clientRequestId).filter(Boolean)
+        .onUpdate((event) => {
+          "worklet";
+          if (scrollOffset.value <= 0 && event.translationY > 0) {
+            translateY.value = Math.max(0, context.value.y + event.translationY);
+          }
+        })
+        .onEnd((event) => {
+          "worklet";
+          if (
+            translateY.value > CLOSE_THRESHOLD ||
+            (scrollOffset.value <= 0 &&
+              event.velocityY > 650 &&
+              event.translationY > 15)
+          ) {
+            translateY.value = withTiming(
+              drawerHeightSV.value,
+              { duration: 200, easing: Easing.in(Easing.cubic) },
+              (finished) => {
+                if (finished) runOnJS(onClose)();
+              }
             );
-            const serverIds = new Set(valid.map((c) => String(c._id)));
-            // Keep active pending card ONLY if still in-flight and server hasn't already returned it
-            const pendingOptimistic = prev.filter(
-              (c) =>
-                inFlightTempIdsRef.current.has(String(c._id)) &&
-                !serverIds.has(String(c._id)) &&
-                (!c.clientRequestId || !serverReqIds.has(c.clientRequestId))
+          } else {
+            translateY.value = withTiming(0, {
+              duration: 180,
+              easing: Easing.out(Easing.cubic),
+            });
+          }
+        }),
+    [
+      hasActiveMenuSV,
+      closeDeleteMenu,
+      context,
+      drawerHeightSV,
+      nativeScrollGesture,
+      onClose,
+      scrollOffset,
+      translateY,
+    ]
+  );
+
+  // Memoized confirm sheet pan gesture (single close animation, zero double-delay)
+  const confirmPanGesture = useMemo(
+    () =>
+      Gesture.Pan()
+        .activeOffsetY(10)
+        .onStart(() => {
+          "worklet";
+          confirmContext.value = { y: confirmSheetTranslateY.value };
+        })
+        .onUpdate((event) => {
+          "worklet";
+          if (event.translationY > 0) {
+            confirmSheetTranslateY.value = event.translationY;
+          }
+        })
+        .onEnd((event) => {
+          "worklet";
+          if (event.translationY > 70 || event.velocityY > 550) {
+            confirmSheetTranslateY.value = withTiming(
+              CONFIRM_SHEET_HEIGHT,
+              { duration: 150, easing: Easing.in(Easing.cubic) },
+              (finished) => {
+                if (finished) runOnJS(setConfirmComment)(null);
+              }
             );
-            const prevNonPending = prev.filter(
-              (c) => !inFlightTempIdsRef.current.has(String(c._id))
-            );
-            persistCommentsCache(cacheKey, valid, onCommentsUpdated);
-            if (areCommentListsEqual(prevNonPending, valid)) {
-              // Identical list & order: skip state replacement to prevent FlashList blink/shatter
-              return prev;
-            }
-            return [...pendingOptimistic, ...valid];
-          });
-        }
-
-        nextCursorRef.current =
-          serverNextCursor ||
-          (serverHasMore && valid.length > 0 ? String(valid[valid.length - 1]._id) : null);
-        setHasMore(serverHasMore && Boolean(nextCursorRef.current || valid.length > 0));
-        if (serverTotal !== null) {
-          updateTotalCount(Math.max(serverTotal, valid.length));
-        } else if (!append) {
-          updateTotalCount(Math.max(valid.length, totalCountRef.current));
-        }
-      } else if (!append && !hasKnownData) {
-        // Network failed or timed out without returning a valid array: do NOT poison cache with []
-        setHasMore(false);
-        nextCursorRef.current = null;
-      }
-    } catch (err) {
-      if (!controller.signal.aborted) {
-        console.warn("Silent comments fetch warning:", err);
-      }
-    } finally {
-      if (mountedRef.current && fetchAbortRef.current === controller) {
-        setLoading(false);
-        setLoadingMore(false);
-      }
-    }
-  };
-
-  const closeDrawer = useCallback(() => {
-    setActiveMenu(null);
-    setConfirmComment(null);
-    translateY.value = withTiming(drawerHeightSV.value, { duration: 200 }, (finished) => {
-      if (finished) runOnJS(onClose)();
-    });
-  }, [onClose, drawerHeightSV]);
-
-  const panGesture = useMemo(() => Gesture.Pan()
-    .onStart(() => {
-      if (activeMenu) {
-        runOnJS(closeDeleteMenu)();
-      }
-      context.value = { y: translateY.value };
-    })
-    .onUpdate((event) => {
-      const newY = context.value.y + event.translationY;
-      translateY.value = Math.max(0, newY);
-    })
-    .onEnd((event) => {
-      if (event.translationY > CLOSE_THRESHOLD || event.velocityY > 750) {
-        translateY.value = withTiming(drawerHeightSV.value, { duration: 200 }, (finished) => {
-          if (finished) runOnJS(onClose)();
-        });
-      } else {
-        translateY.value = withSpring(0, {
-          damping: 48,
-          stiffness: 220,
-        });
-      }
-    }), [activeMenu, closeDeleteMenu, context, drawerHeightSV, onClose, translateY]);
-
-  const confirmPanGesture = Gesture.Pan()
-    .onStart(() => {
-      confirmContext.value = { y: confirmSheetTranslateY.value };
-    })
-    .onUpdate((event) => {
-      if (event.translationY > 0) {
-        confirmSheetTranslateY.value = event.translationY;
-      }
-    })
-    .onEnd((event) => {
-      if (event.translationY > 70 || event.velocityY > 600) {
-        confirmSheetTranslateY.value = withTiming(CONFIRM_SHEET_HEIGHT, { duration: 160 }, () => {
-          runOnJS(closeConfirmSheet)();
-        });
-      } else {
-        confirmSheetTranslateY.value = withTiming(0, { duration: 140 });
-      }
-    });
+          } else {
+            confirmSheetTranslateY.value = withTiming(0, {
+              duration: 140,
+              easing: Easing.out(Easing.cubic),
+            });
+          }
+        }),
+    [confirmContext, confirmSheetTranslateY]
+  );
 
   const animatedStyle = useAnimatedStyle(() => ({
     transform: [{ translateY: translateY.value }],
   }));
 
-  const backdropStyle = useAnimatedStyle(() => {
-    const opacity = interpolate(
+  const backdropStyle = useAnimatedStyle(() => ({
+    opacity: interpolate(
       translateY.value,
       [0, drawerHeightSV.value],
       [0.6, 0],
-      Extrapolation.CLAMP,
-    );
-    return { opacity };
-  });
+      Extrapolation.CLAMP
+    ),
+  }));
 
-  // Resilient ownership check: Matches by user._id, user email, or username handle
   const isMyComment = useCallback(
     (item: Comment) => {
       if (!user) return false;
@@ -947,7 +1193,9 @@ const CommentsDrawer = ({
       if (myId && authorId && myId === authorId) return true;
 
       const myEmail = (user.email || "").trim().toLowerCase();
-      const commentEmail = String((item as any).userEmail || "").trim().toLowerCase();
+      const commentEmail = String((item as any).userEmail || "")
+        .trim()
+        .toLowerCase();
       if (myEmail && commentEmail && myEmail === commentEmail) return true;
 
       const myHandle = (user.userId || "").replace(/^@/, "").trim().toLowerCase();
@@ -966,48 +1214,44 @@ const CommentsDrawer = ({
     (item: Comment) => {
       const isMine = isMyComment(item);
       const name =
-        item.by?.name || (item as any).userName || (isMine ? (user?.name || "You") : "Anonymous");
+        item.by?.name ||
+        (item as any).userName ||
+        (isMine ? user?.name || "You" : "Anonymous");
       const rawHandle =
-        item.by?.userId || (item as any).userHandle || (isMine ? (user?.userId || "user") : "user");
+        item.by?.userId ||
+        (item as any).userHandle ||
+        (isMine ? user?.userId || "user" : "user");
       const cleanHandle = String(rawHandle || "user").replace(/^@+/, "").trim();
-      // Smallest stored avatar: a comment row is ~36px, so pulling the 128px
-      // variant keeps the drawer light on slow connections.
-      let image = "";
-      if (isMine) {
-        image =
-          avatarUri(user, "sm") ||
+
+      const image = isMine
+        ? avatarUri(user, "sm") ||
           cachedUserAvatar ||
           avatarUri(item.by as any, "sm") ||
           (item as any).userImage ||
-          "";
-      } else {
-        image =
-          avatarUri(item.by as any, "sm") ||
-          (item as any).userImage ||
-          "";
-      }
+          ""
+        : avatarUri(item.by as any, "sm") || (item as any).userImage || "";
 
       const byObj = typeof item.by === "object" ? (item.by as any) : null;
       const authorId = byObj?._id
         ? String(byObj._id)
         : typeof item.by === "string"
-        ? item.by
-        : isMine
-        ? String(user?._id || "")
-        : undefined;
-      const authorBio = byObj?.bio || (isMine ? (user?.bio || "") : "");
+          ? item.by
+          : isMine
+            ? String(user?._id || "")
+            : undefined;
+      const authorBio = byObj?.bio || (isMine ? user?.bio || "" : "");
       const authorProfession =
         byObj?.profession ||
         (item as any)?.userProfession ||
         (isMine ? (user as any)?.profession : "");
       const authorVisibility =
-        byObj?.visibility || (isMine ? (user?.visibility || "Public") : "Public");
+        byObj?.visibility || (isMine ? user?.visibility || "Public" : "Public");
       const authorStreak = Math.max(
         0,
         Number(
           byObj?.streakData?.currentStreak ??
             byObj?.streak ??
-            (isMine ? (user?.streakData?.currentStreak ?? user?.streak ?? 0) : 0)
+            (isMine ? user?.streakData?.currentStreak ?? user?.streak ?? 0 : 0)
         )
       );
       const authorIsCompletedToday = Boolean(
@@ -1031,176 +1275,191 @@ const CommentsDrawer = ({
     [isMyComment, user, cachedUserAvatar]
   );
 
-  const handleLongPress = useCallback((item: Comment, e: any) => {
-    if (!isMyComment(item)) return;
+  const handleOpenUserProfile = useCallback(
+    (item: Comment) => {
+      const authorObj = getCommentDisplay(item);
+      if (!authorObj) return;
+      setSelectedProfileUser(authorObj);
+      setShowProfileSheet(true);
+    },
+    [getCommentDisplay]
+  );
 
-    triggerHaptic(12);
+  const handleLongPress = useCallback(
+    (item: Comment, e: any) => {
+      if (!isMyComment(item)) return;
+      triggerHaptic(12);
 
-    const touchX =
-      e.nativeEvent?.pageX ??
-      touchCoordsRef.current.pageX ??
-      windowWidth / 2;
-    const touchY =
-      e.nativeEvent?.pageY ??
-      touchCoordsRef.current.pageY ??
-      300;
+      const touchX =
+        e.nativeEvent?.pageX ??
+        touchCoordsRef.current.pageX ??
+        windowWidth / 2;
+      const touchY =
+        e.nativeEvent?.pageY ?? touchCoordsRef.current.pageY ?? 300;
 
-    let targetX =
-      touchX > windowWidth / 2
-        ? touchX - BUTTON_WIDTH - 10
-        : touchX + 10;
+      let targetX =
+        touchX > windowWidth / 2 ? touchX - BUTTON_WIDTH - 10 : touchX + 10;
+      targetX = Math.max(16, Math.min(targetX, windowWidth - BUTTON_WIDTH - 16));
 
-    targetX = Math.max(16, Math.min(targetX, windowWidth - BUTTON_WIDTH - 16));
+      let targetY = touchY - BUTTON_HEIGHT - 12;
+      const drawerTop = Math.max(0, containerHeight - effectiveDrawerHeight);
+      const inputClearance =
+        (kbHeightRef.current > 0
+          ? keyboardOffsetNowRef.current
+          : effectiveBottomInset) +
+        76 +
+        BUTTON_HEIGHT +
+        12;
+      const maxY = Math.max(drawerTop + 16, containerHeight - inputClearance);
 
-    let targetY = touchY - BUTTON_HEIGHT - 12;
-    const drawerTop = Math.max(0, containerHeight - effectiveDrawerHeight);
-    const inputClearance =
-      (kbHeightRef.current > 0 ? keyboardOffsetNowRef.current : effectiveBottomInset) +
-      76 +
-      BUTTON_HEIGHT +
-      12;
-    const maxY = Math.max(drawerTop + 16, containerHeight - inputClearance);
+      if (targetY < drawerTop + 50) {
+        targetY = touchY + 16;
+      }
+      targetY = Math.max(drawerTop + 16, Math.min(targetY, maxY));
 
-    if (targetY < drawerTop + 50) {
-      targetY = touchY + 16;
-    }
+      setActiveMenu({ comment: item, x: targetX, y: targetY });
+    },
+    [
+      isMyComment,
+      windowWidth,
+      containerHeight,
+      effectiveDrawerHeight,
+      effectiveBottomInset,
+    ]
+  );
 
-    targetY = Math.max(drawerTop + 16, Math.min(targetY, maxY));
+  const executeCommentDeletion = useCallback(
+    async (targetComment: Comment) => {
+      if (!targetComment || !targetComment._id) return;
 
-    setActiveMenu({
-      comment: item,
-      x: targetX,
-      y: targetY,
-    });
-  }, [isMyComment, windowWidth, containerHeight, effectiveDrawerHeight, effectiveBottomInset]);
+      const commentIdToDelete = targetComment._id;
+      if (deletingIdsRef.current.has(commentIdToDelete)) return;
 
-  // Called when user confirms deletion from the bottom sheet
-  const executeCommentDeletion = async (targetComment: Comment) => {
-    if (!targetComment || !targetComment._id) return;
+      const isPendingOptimistic =
+        Boolean(targetComment.isPosting) ||
+        String(commentIdToDelete).startsWith("posting_") ||
+        inFlightTempIdsRef.current.has(commentIdToDelete);
 
-    const commentIdToDelete = targetComment._id;
-    if (deletingIdsRef.current.has(commentIdToDelete)) {
-      return;
-    }
+      if (isPendingOptimistic) {
+        cancelledTempIdsRef.current.add(commentIdToDelete);
+        inFlightTempIdsRef.current.delete(commentIdToDelete);
+        closeConfirmSheet();
+        triggerHaptic(12);
+        setComments((prev) => prev.filter((c) => c._id !== commentIdToDelete));
+        // Properly decrement count when deleting a still-posting comment
+        updateTotalCount(totalCountRef.current - 1);
+        showToast({ title: "Comment deleted" });
+        return;
+      }
 
-    // If user deletes a comment while it's still in "Posting..." / Outbox state,
-    // mark it cancelled so handleSend either skips posting or deletes the realId silently.
-    const isPendingOptimistic =
-      (targetComment as any).isPosting ||
-      String(commentIdToDelete).startsWith("posting_") ||
-      inFlightTempIdsRef.current.has(commentIdToDelete);
+      if (!isConnected) {
+        closeConfirmSheet();
+        showToast({ title: "Please connect to the Internet." });
+        return;
+      }
 
-    if (isPendingOptimistic) {
-      cancelledTempIdsRef.current.add(commentIdToDelete);
-      inFlightTempIdsRef.current.delete(commentIdToDelete);
+      deletingIdsRef.current.add(commentIdToDelete);
       closeConfirmSheet();
-      triggerHaptic(14);
-      setComments((prev) => prev.filter((c) => c._id !== commentIdToDelete));
-      showToast({ title: "Comment deleted" });
-      return;
-    }
+      triggerHaptic(12);
 
-    deletingIdsRef.current.add(commentIdToDelete);
-    closeConfirmSheet();
-    triggerHaptic(14);
+      const cacheKey = commentsCacheKey(chapterId, isQuestion);
+      let removedIndex = 0;
 
-    if (!isConnected) {
-      deletingIdsRef.current.delete(commentIdToDelete);
-      showToast({ title: "Please connect to the Internet." });
-      return;
-    }
+      setComments((prev) => {
+        const idx = prev.findIndex((c) => c._id === commentIdToDelete);
+        removedIndex = idx >= 0 ? idx : 0;
+        const updated = prev.filter((c) => c._id !== commentIdToDelete);
+        persistCommentsCache(cacheKey, updated, onCommentsUpdated);
+        return updated;
+      });
+      updateTotalCount(totalCountRef.current - 1);
 
-    const cacheKey = commentsCacheKey(chapterId, isQuestion);
-    let removedIndex = 0;
-
-    // Optimistic removal using functional updater so concurrent comments are never lost
-    setComments((prev) => {
-      const idx = prev.findIndex((c) => c._id === commentIdToDelete);
-      removedIndex = idx >= 0 ? idx : 0;
-      const updated = prev.filter((c) => c._id !== commentIdToDelete);
-      persistCommentsCache(cacheKey, updated, onCommentsUpdated);
-      return updated;
-    });
-    updateTotalCount(totalCountRef.current - 1);
-
-    await enqueueMutation(cacheKey, async () => {
-      try {
-        const headers: Record<string, string> = {};
-        let token = accessToken;
-        if (!token) {
-          try {
-            const stored = await AsyncStorage.getItem("accessToken");
-            if (stored) token = JSON.parse(stored)?.token || stored;
-          } catch {}
-        }
-        if (token && typeof token === "string" && token.trim()) {
-          headers["Authorization"] = `Bearer ${token.trim()}`;
-        }
-        if (user?.email) headers["x-user-email"] = user.email;
-
-        const payload = { commentId: commentIdToDelete, chapterId };
-
-        let res: any = null;
+      await enqueueMutation(cacheKey, async () => {
         try {
-          res = await api.delete("/chapter/comment", {
-            params: payload,
-            data: payload,
-            headers,
-            timeout: 15000,
-          });
-        } catch (delErr: any) {
-          const status = delErr?.response?.status;
-          if (status === 400 || status === 404 || status === 405) {
-            res = await api.post("/chapter/comment/remove", payload, {
+          const headers = await buildAuthHeaders(accessToken, user?.email);
+          const payload = { commentId: commentIdToDelete, chapterId };
+
+          let res: any = null;
+          try {
+            res = await api.delete("/chapter/comment", {
+              params: payload,
+              data: payload,
               headers,
               timeout: 15000,
             });
+          } catch (delErr: any) {
+            const status = delErr?.response?.status;
+            if (status === 400 || status === 404 || status === 405) {
+              res = await api.post("/chapter/comment/remove", payload, {
+                headers,
+                timeout: 15000,
+              });
+            } else {
+              throw new Error(
+                delErr?.response?.data?.message ||
+                  delErr?.message ||
+                  "Could not delete comment"
+              );
+            }
+          }
+
+          if (res?.data?.success) {
+            void trackEvent("comment_delete", {
+              chapter_id: String(chapterId || ""),
+              is_qna: Boolean(isQuestion),
+            });
+            if (mountedRef.current) {
+              showToast({ title: "Comment deleted" });
+            }
           } else {
-            throw new Error(
-              delErr?.response?.data?.message ||
-                delErr?.message ||
-                "Could not delete comment"
-            );
+            throw new Error(res?.data?.message || "Failed to delete comment");
           }
-        }
-
-        if (res?.data?.success) {
-          void trackEvent("comment_delete", {
-            chapter_id: String(chapterId || ""),
-            is_qna: Boolean(isQuestion),
+        } catch (err: any) {
+          console.error("Delete comment error:", err);
+          setComments((prev) => {
+            if (prev.some((c) => c._id === commentIdToDelete)) return prev;
+            const next = [...prev];
+            const insertAt = Math.min(removedIndex, next.length);
+            next.splice(insertAt, 0, targetComment);
+            persistCommentsCache(cacheKey, next, onCommentsUpdated);
+            return next;
           });
+          updateTotalCount(totalCountRef.current + 1);
           if (mountedRef.current) {
-            showToast({ title: "Comment deleted" });
+            showToast({
+              title: err?.message || "Could not delete comment. Try again.",
+            });
           }
-        } else {
-          throw new Error(res?.data?.message || "Failed to delete comment");
+        } finally {
+          deletingIdsRef.current.delete(commentIdToDelete);
         }
-      } catch (err: any) {
-        console.error("Delete comment error:", err);
-        // Roll back ONLY the deleted item into current state without clobbering newer items
-        setComments((prev) => {
-          if (prev.some((c) => c._id === commentIdToDelete)) return prev;
-          const next = [...prev];
-          const insertAt = Math.min(removedIndex, next.length);
-          next.splice(insertAt, 0, targetComment);
-          persistCommentsCache(cacheKey, next, onCommentsUpdated);
-          return next;
-        });
-        updateTotalCount(totalCountRef.current + 1);
-        if (mountedRef.current) {
-          showToast({ title: err?.message || "Could not delete comment. Try again." });
-        }
-      } finally {
-        deletingIdsRef.current.delete(commentIdToDelete);
-      }
-    });
-  };
+      });
+    },
+    [
+      chapterId,
+      isQuestion,
+      isConnected,
+      accessToken,
+      user?.email,
+      closeConfirmSheet,
+      enqueueMutation,
+      onCommentsUpdated,
+      showToast,
+      updateTotalCount,
+    ]
+  );
 
-  // Instant posting with synchronous double-submit lock, idempotent OkHttp retry, and clean drawer-reopen handling
+  // Serialized optimistic POST with 1s anti-spam cooldown
   const handleSend = useCallback(
     async (submittedText: string) => {
+      const now = Date.now();
+      if (now - lastSendTapRef.current < SEND_COOLDOWN_MS) {
+        setRestoreDraftSignal({ id: now, text: submittedText });
+        return;
+      }
+
       if (!isConnected) {
-        setRestoreDraftSignal({ id: Date.now(), text: submittedText });
+        setRestoreDraftSignal({ id: now, text: submittedText });
         showToast({ title: "Please connect to the Internet." });
         return;
       }
@@ -1209,23 +1468,30 @@ const CommentsDrawer = ({
       if (!trimmed) return;
 
       const validChapterId = String(chapterId || "").trim();
-      if (!validChapterId || validChapterId === "undefined" || validChapterId === "null") {
-        setRestoreDraftSignal({ id: Date.now(), text: trimmed });
+      if (
+        !validChapterId ||
+        validChapterId === "undefined" ||
+        validChapterId === "null"
+      ) {
+        setRestoreDraftSignal({ id: now, text: trimmed });
         showToast({ title: "Content reference missing. Please reopen." });
         return;
       }
 
-      const clientRequestId = `req_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
-      const tempId = `posting_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
-      const myAvatar = avatarUri(user, "sm") || cachedUserAvatar || user?.image || "";
+      lastSendTapRef.current = now;
+      const clientRequestId = `req_${now}_${Math.random().toString(36).substring(2, 8)}`;
+      const tempId = `posting_${now}_${Math.random().toString(36).substring(2, 6)}`;
+      const myAvatar =
+        avatarUri(user, "sm") || cachedUserAvatar || user?.image || "";
+
       const optimisticComment: Comment = {
         _id: tempId,
         clientRequestId,
-        isPosting: false,
+        isPosting: true,
         by: {
           _id: user?._id || "temp_user",
           name: user?.name || "You",
-          userId: user?.userId ? "@" + user.userId : "@you",
+          userId: user?.userId || "you",
           image: myAvatar,
           imageMd: (user as any)?.imageMd,
           imageSm: (user as any)?.imageSm,
@@ -1240,63 +1506,48 @@ const CommentsDrawer = ({
 
       const cacheKey = commentsCacheKey(validChapterId, isQuestion);
       inFlightTempIdsRef.current.add(tempId);
+      setFetchError(null);
       setComments((prev) => [optimisticComment, ...prev]);
       updateTotalCount(totalCountRef.current + 1);
       triggerHaptic(10);
 
-      const headers: Record<string, string> = {};
-      let token = accessToken;
-      if (!token) {
-        try {
-          const stored = await AsyncStorage.getItem("accessToken");
-          if (stored) token = JSON.parse(stored)?.token || stored;
-        } catch {}
-      }
-      if (token && typeof token === "string" && token.trim()) {
-        headers["Authorization"] = `Bearer ${token.trim()}`;
-      }
-      if (user?.email) headers["x-user-email"] = user.email;
-
-      const payload = {
-        chapterId: validChapterId,
-        text: trimmed,
-        isQna: Boolean(isQuestion),
-        qna: isQuestion ? 1 : 0,
-        clientRequestId,
-      };
-
-      const requestConfig = {
-        headers,
-        timeout: 15000,
-      };
-
-      const postOnce = async () => {
-        try {
-          return await api.post("/chapter/comment", payload, requestConfig);
-        } catch (postErr: any) {
-          const status = postErr?.response?.status;
-          if (status === 404 || status === 405) {
-            return await api.post(
-              isQuestion ? "/question/comment" : "/chapter/comment/add",
-              payload,
-              requestConfig
-            );
-          }
-          throw postErr;
-        }
-      };
-
-      // Silent background reconciliation: never blocks UI or deletes with artificial sleeps/retries
-      void (async () => {
+      void enqueueMutation(cacheKey, async () => {
         try {
           if (cancelledTempIdsRef.current.has(tempId)) {
             cancelledTempIdsRef.current.delete(tempId);
             return;
           }
 
-          const res = await postOnce();
+          const headers = await buildAuthHeaders(accessToken, user?.email);
+          const payload = {
+            chapterId: validChapterId,
+            text: trimmed,
+            isQna: Boolean(isQuestion),
+            qna: isQuestion ? 1 : 0,
+            clientRequestId,
+          };
+          const requestConfig = { headers, timeout: 15000 };
+
+          let res: any;
+          try {
+            res = await api.post("/chapter/comment", payload, requestConfig);
+          } catch (postErr: any) {
+            const status = postErr?.response?.status;
+            if (status === 404 || status === 405) {
+              res = await api.post(
+                isQuestion ? "/question/comment" : "/chapter/comment/add",
+                payload,
+                requestConfig
+              );
+            } else {
+              throw postErr;
+            }
+          }
+
           const isSuccess =
-            res?.data?.success === true || res?.status === 200 || res?.status === 201;
+            res?.data?.success === true ||
+            res?.status === 200 ||
+            res?.status === 201;
 
           if (!isSuccess) {
             throw new Error(res?.data?.message || "Failed to post comment");
@@ -1308,7 +1559,6 @@ const CommentsDrawer = ({
           }
           const realId = String(realComment._id);
 
-          // If user deleted this optimistic comment while POST was in-flight, delete realId silently
           if (cancelledTempIdsRef.current.has(tempId)) {
             cancelledTempIdsRef.current.delete(tempId);
             await api
@@ -1334,7 +1584,8 @@ const CommentsDrawer = ({
               image: myAvatar || realComment?.by?.image || user?.image,
               imageMd: (user as any)?.imageMd || realComment?.by?.imageMd,
               imageSm: (user as any)?.imageSm || realComment?.by?.imageSm,
-              profileLevel: user?.profileLevel || realComment?.by?.profileLevel || 1,
+              profileLevel:
+                user?.profileLevel || realComment?.by?.profileLevel || 1,
             },
             userEmail: user?.email,
             text: trimmed,
@@ -1350,21 +1601,29 @@ const CommentsDrawer = ({
               const withoutDup = prev.filter(
                 (c) =>
                   c._id !== realId &&
-                  (!c.clientRequestId || c.clientRequestId !== clientRequestId || c._id === tempId)
+                  (!c.clientRequestId ||
+                    c.clientRequestId !== clientRequestId ||
+                    c._id === tempId)
               );
               const replaced = withoutDup.some((c) => c._id === tempId);
               const next = replaced
-                ? withoutDup.map((c) => (c._id === tempId ? finalizedComment : c))
+                ? withoutDup.map((c) =>
+                    c._id === tempId ? finalizedComment : c
+                  )
                 : [finalizedComment, ...withoutDup];
               persistCommentsCache(cacheKey, next, onCommentsUpdated);
               return next;
             });
           } else {
-            const cachedList = stripTempComments(commentsMemoryCache.get(cacheKey) || []);
+            const cachedList = stripTempComments(
+              getMemoryCache(cacheKey) || []
+            );
             const updatedCache = [
               finalizedComment,
               ...cachedList.filter(
-                (c) => String(c._id) !== realId && (!clientRequestId || c.clientRequestId !== clientRequestId)
+                (c) =>
+                  String(c._id) !== realId &&
+                  (!clientRequestId || c.clientRequestId !== clientRequestId)
               ),
             ];
             persistCommentsCache(cacheKey, updatedCache, onCommentsUpdated);
@@ -1393,9 +1652,20 @@ const CommentsDrawer = ({
         } finally {
           inFlightTempIdsRef.current.delete(tempId);
         }
-      })();
+      });
     },
-    [isConnected, chapterId, isQuestion, user, cachedUserAvatar, accessToken, onCommentsUpdated, showToast, updateTotalCount]
+    [
+      isConnected,
+      chapterId,
+      isQuestion,
+      user,
+      cachedUserAvatar,
+      accessToken,
+      enqueueMutation,
+      onCommentsUpdated,
+      showToast,
+      updateTotalCount,
+    ]
   );
 
   const handlePressInMine = useCallback((e: any) => {
@@ -1405,6 +1675,8 @@ const CommentsDrawer = ({
     };
   }, []);
 
+  const selectedId = activeMenu?.comment?._id || confirmComment?._id || null;
+
   const renderComment = useCallback(
     ({ item }: { item: Comment }) => {
       if (!item || !item._id || typeof item.text !== "string") {
@@ -1412,20 +1684,16 @@ const CommentsDrawer = ({
       }
 
       const isMine = isMyComment(item);
-      const isThisPosting = item._id === postingCommentId || Boolean((item as any).isPosting);
-      const isThisBlinking = item._id === blinkingCommentId;
-      const isSelected =
-        activeMenu?.comment?._id === item._id || confirmComment?._id === item._id;
       const author = getCommentDisplay(item);
 
       return (
         <CommentRow
           item={item}
           isMine={isMine}
-          isThisPosting={isThisPosting}
-          isThisBlinking={isThisBlinking}
-          isSelected={isSelected}
-          author={author}
+          isSelected={selectedId === item._id}
+          authorName={author.name}
+          authorHandle={author.handle}
+          authorImage={author.image}
           onPressInMine={handlePressInMine}
           onLongPressMine={handleLongPress}
           onPressProfile={handleOpenUserProfile}
@@ -1434,11 +1702,8 @@ const CommentsDrawer = ({
     },
     [
       isMyComment,
-      postingCommentId,
-      blinkingCommentId,
-      activeMenu?.comment?._id,
-      confirmComment?._id,
       getCommentDisplay,
+      selectedId,
       handlePressInMine,
       handleLongPress,
       handleOpenUserProfile,
@@ -1450,18 +1715,53 @@ const CommentsDrawer = ({
     []
   );
 
+  // Only write to SharedValue when crossing the top threshold (eliminates per-frame bridge noise)
+  const handleListScroll = useCallback(
+    (e: any) => {
+      const y = e.nativeEvent.contentOffset.y;
+      const nowAtTop = y <= 2;
+      if (nowAtTop !== isAtTopRef.current) {
+        isAtTopRef.current = nowAtTop;
+        scrollOffset.value = nowAtTop ? 0 : 10;
+      }
+    },
+    [scrollOffset]
+  );
+
+  const handleEndReached = useCallback(() => {
+    if (hasMore && !loading && !loadingMore && nextCursorRef.current) {
+      void fetchComments(nextCursorRef.current, true);
+    }
+  }, [hasMore, loading, loadingMore, fetchComments]);
+
+  const handleScrollBeginDrag = useCallback(() => {
+    if (activeMenu) closeDeleteMenu();
+  }, [activeMenu, closeDeleteMenu]);
+
+  const handleRetryFetch = useCallback(() => {
+    setFetchError(null);
+    void fetchComments(null, false);
+  }, [fetchComments]);
+
   if (!visible) return null;
 
   return (
     <GestureHandlerRootView
       onLayout={handleRootLayout}
-      style={[styles.rootContainer, { zIndex: 9999, elevation: 9999 }]}>
+      style={[styles.rootContainer, { zIndex: 9999, elevation: 9999 }]}
+    >
       <Animated.View style={[styles.backdrop, backdropStyle]}>
         <Pressable style={StyleSheet.absoluteFill} onPress={closeDrawer} />
       </Animated.View>
 
-      <Animated.View style={[styles.drawer, { height: effectiveDrawerHeight }, animatedStyle]}>
-        <GestureDetector gesture={panGesture}>
+      <GestureDetector gesture={panGesture}>
+        <Animated.View
+          style={[
+            styles.drawer,
+            { height: effectiveDrawerHeight },
+            animatedStyle,
+          ]}
+        >
           <View>
             <View style={styles.dragHandleArea}>
               <View style={styles.dragHandle} />
@@ -1478,55 +1778,73 @@ const CommentsDrawer = ({
               </View>
             </View>
           </View>
-        </GestureDetector>
 
-        <FlashList
-          data={comments}
-          keyExtractor={commentKeyExtractor}
-          renderItem={renderComment}
-          scrollEnabled={true}
-          keyboardShouldPersistTaps="handled"
-          keyboardDismissMode="on-drag"
-          contentContainerStyle={styles.listContent}
-          showsVerticalScrollIndicator={false}
-          onEndReachedThreshold={0.4}
-          onEndReached={() => {
-            if (hasMore && !loading && !loadingMore && nextCursorRef.current) {
-              void fetchComments(nextCursorRef.current, true);
-            }
-          }}
-          ListFooterComponent={
-            loadingMore ? (
-              <View style={{ paddingVertical: 14, alignItems: "center" }}>
-                <ActivityIndicator size="small" color="#01796F" />
-              </View>
-            ) : null
-          }
-          onScrollBeginDrag={() => {
-            if (activeMenu) closeDeleteMenu();
-          }}
-          ListEmptyComponent={
-            loading ? (
-              <CommentSkeleton />
-            ) : (
-              <View style={styles.emptyCommentsBox}>
-                <Text style={styles.emptyTitleText}>No Comments Yet</Text>
-                <Text style={styles.emptyText}>
-                  Be the first to share your thoughts about this!
-                </Text>
-              </View>
-            )
-          }
-        />
+          <GestureDetector gesture={nativeScrollGesture}>
+            <FlashList
+              data={comments}
+              extraData={selectedId}
+              keyExtractor={commentKeyExtractor}
+              renderItem={renderComment}
+              scrollEnabled={true}
+              keyboardShouldPersistTaps="handled"
+              keyboardDismissMode="on-drag"
+              contentContainerStyle={styles.listContent}
+              showsVerticalScrollIndicator={false}
+              scrollEventThrottle={32}
+              onScroll={handleListScroll}
+              onEndReachedThreshold={0.4}
+              onEndReached={handleEndReached}
+              onScrollBeginDrag={handleScrollBeginDrag}
+              ListFooterComponent={
+                loadingMore ? (
+                  <View style={styles.footerLoader}>
+                    <ActivityIndicator size="small" color={ACCENT} />
+                  </View>
+                ) : null
+              }
+              ListEmptyComponent={
+                loading ? (
+                  <CommentSkeleton />
+                ) : fetchError ? (
+                  <View style={styles.emptyCommentsBox}>
+                    <Text style={styles.emptyTitleText}>
+                      {fetchError === "offline"
+                        ? "You're Offline"
+                        : "Couldn't Load Comments"}
+                    </Text>
+                    <Text style={styles.emptyText}>
+                      {fetchError === "offline"
+                        ? "Connect to the internet to view and post comments."
+                        : "Something went wrong while loading comments."}
+                    </Text>
+                    <TouchableOpacity
+                      style={styles.retryBtn}
+                      activeOpacity={0.82}
+                      onPress={handleRetryFetch}
+                    >
+                      <Text style={styles.retryBtnText}>Retry</Text>
+                    </TouchableOpacity>
+                  </View>
+                ) : (
+                  <View style={styles.emptyCommentsBox}>
+                    <Text style={styles.emptyTitleText}>No Comments Yet</Text>
+                    <Text style={styles.emptyText}>
+                      Be the first to share your thoughts about this!
+                    </Text>
+                  </View>
+                )
+              }
+            />
+          </GestureDetector>
 
-        <CommentInputBar
-          visible={visible}
-          isPosting={isPosting}
-          inputAnimatedStyle={inputAnimatedStyle}
-          restoreDraftSignal={restoreDraftSignal}
-          onSend={handleSend}
-        />
-      </Animated.View>
+          <CommentInputBar
+            visible={visible}
+            inputAnimatedStyle={inputAnimatedStyle}
+            restoreDraftSignal={restoreDraftSignal}
+            onSend={handleSend}
+          />
+        </Animated.View>
+      </GestureDetector>
 
       {/* Adaptive floating delete button overlay */}
       {activeMenu && (
@@ -1543,7 +1861,8 @@ const CommentsDrawer = ({
                 top: activeMenu.y,
               },
               floatingMenuAnimatedStyle,
-            ]}>
+            ]}
+          >
             <Pressable
               style={({ pressed }) => [
                 styles.floatingDeleteInner,
@@ -1553,21 +1872,9 @@ const CommentsDrawer = ({
                 const target = activeMenu.comment;
                 closeDeleteMenu();
                 openConfirmSheet(target);
-              }}>
-              <Svg
-                width={14}
-                height={14}
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="#ef4444"
-                strokeWidth="2.2"
-                strokeLinecap="round"
-                strokeLinejoin="round">
-                <Polyline points="3 6 5 6 21 6" />
-                <Path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
-                <Line x1="10" y1="11" x2="10" y2="17" />
-                <Line x1="14" y1="11" x2="14" y2="17" />
-              </Svg>
+              }}
+            >
+              <TrashIcon size={14} />
               <Text style={styles.floatingDeleteText}>Delete</Text>
             </Pressable>
           </Animated.View>
@@ -1578,7 +1885,10 @@ const CommentsDrawer = ({
       {confirmComment && (
         <View style={StyleSheet.absoluteFillObject} pointerEvents="box-none">
           <Animated.View style={[styles.confirmBackdrop, confirmBackdropStyle]}>
-            <Pressable style={StyleSheet.absoluteFill} onPress={closeConfirmSheet} />
+            <Pressable
+              style={StyleSheet.absoluteFill}
+              onPress={closeConfirmSheet}
+            />
           </Animated.View>
 
           <GestureDetector gesture={confirmPanGesture}>
@@ -1595,25 +1905,13 @@ const CommentsDrawer = ({
 
               <View style={styles.confirmContent}>
                 <View style={styles.confirmIconContainer}>
-                  <Svg
-                    width={22}
-                    height={22}
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="#ef4444"
-                    strokeWidth="2.2"
-                    strokeLinecap="round"
-                    strokeLinejoin="round">
-                    <Polyline points="3 6 5 6 21 6" />
-                    <Path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
-                    <Line x1="10" y1="11" x2="10" y2="17" />
-                    <Line x1="14" y1="11" x2="14" y2="17" />
-                  </Svg>
+                  <TrashIcon size={22} />
                 </View>
 
                 <Text style={styles.confirmTitle}>Delete comment?</Text>
                 <Text style={styles.confirmSubtitle}>
-                  Are you sure you want to delete this comment? This action cannot be undone.
+                  Are you sure you want to delete this comment? This action
+                  cannot be undone.
                 </Text>
 
                 <View style={styles.confirmActions}>
@@ -1622,8 +1920,11 @@ const CommentsDrawer = ({
                       styles.confirmDeleteBtn,
                       pressed && styles.btnPressed,
                     ]}
-                    onPress={() => executeCommentDeletion(confirmComment)}>
-                    <Text style={styles.confirmDeleteBtnText}>Delete Comment</Text>
+                    onPress={() => executeCommentDeletion(confirmComment)}
+                  >
+                    <Text style={styles.confirmDeleteBtnText}>
+                      Delete Comment
+                    </Text>
                   </Pressable>
 
                   <Pressable
@@ -1631,7 +1932,8 @@ const CommentsDrawer = ({
                       styles.confirmCancelBtn,
                       pressed && styles.btnPressed,
                     ]}
-                    onPress={closeConfirmSheet}>
+                    onPress={closeConfirmSheet}
+                  >
                     <Text style={styles.confirmCancelBtnText}>Cancel</Text>
                   </Pressable>
                 </View>
@@ -1640,33 +1942,22 @@ const CommentsDrawer = ({
           </GestureDetector>
         </View>
       )}
-      {/* User Public Profile Preview Bottom Sheet */}
-      <UserProfileSheet
-        visible={showProfileSheet}
-        onClose={() => setShowProfileSheet(false)}
-        userIdentifier={selectedProfileUser?._id || selectedProfileUser?.userId || selectedProfileUser?.handle}
-        initialUser={selectedProfileUser}
-      />
+
+      {/* Lazy-Mounted User Public Profile Preview Sheet */}
+      {showProfileSheet && (
+        <UserProfileSheet
+          visible={showProfileSheet}
+          onClose={() => setShowProfileSheet(false)}
+          userIdentifier={
+            selectedProfileUser?._id ||
+            selectedProfileUser?.userId ||
+            selectedProfileUser?.handle
+          }
+          initialUser={selectedProfileUser}
+        />
+      )}
     </GestureHandlerRootView>
   );
-};
-
-const formatDate = (iso: string) => {
-  try {
-    const d = new Date(iso);
-    if (isNaN(d.getTime())) return "";
-    return `${String(d.getDate()).padStart(2, "0")}-${String(
-      d.getMonth() + 1
-    ).padStart(2, "0")}-${String(d.getFullYear()).slice(-2)}`;
-  } catch {
-    return "";
-  }
-};
-
-const formatCount = (n: number) => {
-  if (n >= 1_000_000) return (n / 1_000_000).toFixed(1) + "M";
-  if (n >= 1_000) return (n / 1_000).toFixed(1) + "k";
-  return String(n);
 };
 
 const styles = StyleSheet.create({
@@ -1677,7 +1968,7 @@ const styles = StyleSheet.create({
   },
   backdrop: {
     ...StyleSheet.absoluteFillObject,
-    backgroundColor: "#000",
+    backgroundColor: "#000000",
     zIndex: 1,
     elevation: 1,
   },
@@ -1686,73 +1977,76 @@ const styles = StyleSheet.create({
     left: 0,
     right: 0,
     bottom: 0,
-    backgroundColor: "#0f0f0f",
-    borderTopLeftRadius: 24,
-    borderTopRightRadius: 24,
+    backgroundColor: SURFACE_DRAWER,
+    borderTopLeftRadius: 22,
+    borderTopRightRadius: 22,
     borderTopWidth: 1,
-    borderTopColor: "rgba(255,255,255,0.08)",
+    borderColor: BORDER_SUBTLE,
     overflow: "hidden",
     zIndex: 10000,
     elevation: 10000,
   },
   dragHandleArea: {
-    height: 30,
+    height: 28,
     alignItems: "center",
     justifyContent: "center",
   },
   dragHandle: {
-    width: 40,
-    height: 5,
-    backgroundColor: "rgba(255,255,255,0.2)",
-    borderRadius: 10,
+    width: 38,
+    height: 4,
+    backgroundColor: "rgba(255, 255, 255, 0.22)",
+    borderRadius: 2,
   },
   header: {
     flexDirection: "row",
     alignItems: "center",
     gap: 8,
-    paddingHorizontal: 24,
-    paddingBottom: 16,
-    paddingTop: 4,
+    paddingHorizontal: 20,
+    paddingBottom: 14,
+    paddingTop: 2,
+    borderBottomWidth: 1,
+    borderBottomColor: BORDER_HAIRLINE,
   },
   headerText: {
-    fontSize: 18,
+    fontSize: 17.5,
     fontWeight: "700",
     color: "#ffffff",
     letterSpacing: -0.2,
   },
   headerCount: {
-    backgroundColor: "rgba(1, 121, 111, 0.12)",
+    backgroundColor: "rgba(0, 210, 180, 0.12)",
+    borderWidth: 1,
+    borderColor: "rgba(0, 210, 180, 0.25)",
     paddingHorizontal: 8,
     paddingVertical: 2,
     borderRadius: 6,
   },
   headerCountText: {
-    fontSize: 13,
-    fontWeight: "600",
-    color: "#01796F",
+    fontSize: 12.5,
+    fontWeight: "700",
+    color: ACCENT,
   },
   listContent: {
-    paddingHorizontal: 24,
+    paddingHorizontal: 20,
     paddingBottom: 24,
     flexGrow: 1,
+  },
+  footerLoader: {
+    paddingVertical: 14,
+    alignItems: "center",
   },
   commentItemWrapper: {
     borderRadius: 10,
     paddingHorizontal: 4,
   },
   commentItemPosting: {
-    opacity: 0.55,
-    backgroundColor: "rgba(255, 255, 255, 0.02)",
-  },
-  commentItemBlinking: {
-    backgroundColor: "rgba(1, 121, 111, 0.22)",
-    borderRadius: 10,
+    opacity: 0.6,
   },
   textSubtleGray: {
-    color: "#9ca3af",
+    color: "#94a3b8",
   },
   commentItemSelected: {
-    backgroundColor: "rgba(255, 255, 255, 0.05)",
+    backgroundColor: "rgba(255, 255, 255, 0.06)",
   },
   commentItemPressed: {
     backgroundColor: "rgba(255, 255, 255, 0.03)",
@@ -1762,15 +2056,15 @@ const styles = StyleSheet.create({
     gap: 12,
     paddingVertical: 14,
     borderBottomWidth: 1,
-    borderBottomColor: "rgba(255,255,255,0.06)",
+    borderBottomColor: BORDER_HAIRLINE,
   },
   userAvatar: {
     width: 34,
     height: 34,
     borderRadius: 17,
-    backgroundColor: "#1a1a1a",
+    backgroundColor: SURFACE_CARD,
     borderWidth: 1,
-    borderColor: "rgba(255,255,255,0.1)",
+    borderColor: BORDER_SUBTLE,
   },
   commentContent: {
     flex: 1,
@@ -1782,29 +2076,30 @@ const styles = StyleSheet.create({
     gap: 6,
     flexWrap: "wrap",
   },
+  authorTouchRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    flexShrink: 1,
+  },
   userName: {
-    fontSize: 13,
+    fontSize: 13.5,
     fontWeight: "600",
-    color: "#e5e7eb",
+    color: "#f1f5f9",
   },
   userHandle: {
-    fontSize: 11,
+    fontSize: 11.5,
     fontWeight: "500",
-    color: "#9ca3af",
+    color: "#94a3b8",
   },
   commentDate: {
     fontSize: 11,
-    color: "#6b7280",
+    color: "#64748b",
   },
   commentText: {
     fontSize: 14,
     lineHeight: 20,
-    color: "#d1d5db",
-  },
-  loaderCenter: {
-    marginTop: 60,
-    alignItems: "center",
-    justifyContent: "center",
+    color: "#cbd5e1",
   },
   skeletonList: {
     paddingTop: 2,
@@ -1814,7 +2109,7 @@ const styles = StyleSheet.create({
     gap: 12,
     paddingVertical: 14,
     borderBottomWidth: 1,
-    borderBottomColor: "rgba(255,255,255,0.06)",
+    borderBottomColor: BORDER_HAIRLINE,
   },
   skeletonAvatar: {
     width: 34,
@@ -1860,53 +2155,68 @@ const styles = StyleSheet.create({
   },
   emptyTitleText: {
     textAlign: "center",
-    color: "#e5e7eb",
-    fontWeight: "600",
-    fontSize: 17,
+    color: "#f1f5f9",
+    fontWeight: "700",
+    fontSize: 16.5,
   },
   emptyText: {
     textAlign: "center",
-    color: "#9ca3af",
+    color: "#94a3b8",
     fontSize: 13,
-    lineHeight: 18,
+    lineHeight: 19,
+  },
+  retryBtn: {
+    marginTop: 12,
+    backgroundColor: ACCENT,
+    paddingHorizontal: 22,
+    paddingVertical: 9,
+    borderRadius: 10,
+  },
+  retryBtnText: {
+    color: "#090c14",
+    fontSize: 13.5,
+    fontWeight: "700",
   },
   inputWrapper: {
-    paddingHorizontal: 20,
-    paddingTop: 12,
-    paddingBottom: Platform.OS === "ios" ? 36 : 20,
-    backgroundColor: "#141414",
+    paddingHorizontal: 18,
+    paddingTop: 10,
+    paddingBottom: Platform.OS === "ios" ? 36 : 18,
+    backgroundColor: SURFACE_INSET,
     borderTopWidth: 1,
-    borderTopColor: "rgba(255,255,255,0.08)",
+    borderTopColor: BORDER_SUBTLE,
   },
   inputBox: {
-    backgroundColor: "rgba(255,255,255,0.06)",
+    backgroundColor: SURFACE_CARD,
     borderWidth: 1,
-    borderColor: "rgba(255,255,255,0.08)",
-    borderRadius: 24,
-    paddingLeft: 18,
+    borderColor: BORDER_SUBTLE,
+    borderRadius: 22,
+    paddingLeft: 16,
     paddingRight: 6,
     paddingVertical: 4,
     flexDirection: "row",
-    alignItems: "center",
+    alignItems: "flex-end",
   },
   inputField: {
     flex: 1,
     color: "#ffffff",
     fontSize: 14,
+    lineHeight: 20,
+    maxHeight: 96,
     paddingVertical: 8,
+    paddingRight: 8,
   },
   sendBtn: {
     width: 36,
     height: 36,
     borderRadius: 18,
-    backgroundColor: "#01796F",
+    backgroundColor: ACCENT,
     alignItems: "center",
     justifyContent: "center",
+    marginBottom: 1,
   },
   sendBtnDisabled: {
-    opacity: 0.45,
+    opacity: 0.4,
   },
-  // Floating delete menu
   floatingMenuBackdrop: {
     ...StyleSheet.absoluteFillObject,
     backgroundColor: "transparent",
@@ -1916,14 +2226,10 @@ const styles = StyleSheet.create({
     position: "absolute",
     zIndex: 10002,
     elevation: 12,
-    backgroundColor: "#1c1c1e",
+    backgroundColor: SURFACE_CARD,
     borderWidth: 1,
-    borderColor: "rgba(255, 255, 255, 0.12)",
-    borderRadius: 20,
-    shadowColor: "#000",
-    shadowOffset: { width: 0, height: 3 },
-    shadowOpacity: 0.35,
-    shadowRadius: 6,
+    borderColor: BORDER_SUBTLE,
+    borderRadius: 16,
   },
   floatingDeleteInner: {
     flexDirection: "row",
@@ -1934,18 +2240,17 @@ const styles = StyleSheet.create({
     gap: 6,
   },
   floatingDeleteInnerPressed: {
-    opacity: 0.7,
+    opacity: 0.72,
   },
   floatingDeleteText: {
-    color: "#ef4444",
+    color: DANGER,
     fontSize: 13,
     fontWeight: "600",
     letterSpacing: -0.2,
   },
-  // Confirmation Bottom Sheet Styles
   confirmBackdrop: {
     ...StyleSheet.absoluteFillObject,
-    backgroundColor: "#000",
+    backgroundColor: "#000000",
     zIndex: 10003,
   },
   confirmSheet: {
@@ -1954,14 +2259,14 @@ const styles = StyleSheet.create({
     right: 0,
     bottom: 0,
     minHeight: CONFIRM_SHEET_HEIGHT,
-    backgroundColor: "#141416",
-    borderTopLeftRadius: 24,
-    borderTopRightRadius: 24,
+    backgroundColor: SURFACE_DRAWER,
+    borderTopLeftRadius: 22,
+    borderTopRightRadius: 22,
     borderTopWidth: 1,
-    borderTopColor: "rgba(255,255,255,0.08)",
+    borderColor: BORDER_SUBTLE,
     zIndex: 10004,
     elevation: 16,
-    paddingHorizontal: 24,
+    paddingHorizontal: 22,
     paddingBottom: Platform.OS === "ios" ? 34 : 20,
   },
   confirmDragHandleArea: {
@@ -1970,9 +2275,9 @@ const styles = StyleSheet.create({
     justifyContent: "center",
   },
   confirmDragHandle: {
-    width: 36,
+    width: 38,
     height: 4,
-    backgroundColor: "rgba(255, 255, 255, 0.2)",
+    backgroundColor: "rgba(255, 255, 255, 0.22)",
     borderRadius: 2,
   },
   confirmContent: {
@@ -1984,7 +2289,7 @@ const styles = StyleSheet.create({
     width: 44,
     height: 44,
     borderRadius: 22,
-    backgroundColor: "rgba(239, 68, 68, 0.1)",
+    backgroundColor: "rgba(239, 68, 68, 0.12)",
     alignItems: "center",
     justifyContent: "center",
     marginBottom: 4,
@@ -1997,10 +2302,10 @@ const styles = StyleSheet.create({
   },
   confirmSubtitle: {
     fontSize: 13,
-    color: "#9ca3af",
+    color: "#94a3b8",
     textAlign: "center",
-    lineHeight: 18,
-    paddingHorizontal: 16,
+    lineHeight: 19,
+    paddingHorizontal: 14,
     marginBottom: 8,
   },
   confirmActions: {
@@ -2009,7 +2314,7 @@ const styles = StyleSheet.create({
   },
   confirmDeleteBtn: {
     width: "100%",
-    height: 44,
+    height: 46,
     borderRadius: 12,
     backgroundColor: "#dc2626",
     alignItems: "center",
@@ -2018,20 +2323,22 @@ const styles = StyleSheet.create({
   confirmDeleteBtnText: {
     color: "#ffffff",
     fontSize: 15,
-    fontWeight: "600",
+    fontWeight: "700",
   },
   confirmCancelBtn: {
     width: "100%",
-    height: 44,
+    height: 46,
     borderRadius: 12,
-    backgroundColor: "rgba(255, 255, 255, 0.08)",
+    backgroundColor: SURFACE_SUBTLE,
+    borderWidth: 1,
+    borderColor: BORDER_SUBTLE,
     alignItems: "center",
     justifyContent: "center",
   },
   confirmCancelBtnText: {
-    color: "#d1d5db",
-    fontSize: 14,
-    fontWeight: "500",
+    color: "#cbd5e1",
+    fontSize: 14.5,
+    fontWeight: "600",
   },
   btnPressed: {
     opacity: 0.75,

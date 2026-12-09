@@ -28,9 +28,11 @@ import Svg, { Path } from "react-native-svg";
 import { useNavigation } from "@react-navigation/native";
 import { NativeStackNavigationProp } from "@react-navigation/native-stack";
 import { RootStackParamList } from "../nav/MainNavigation";
+import { safeNavigate } from "../../lib/safeNav";
 import { useUser } from "../../hooks/useUser";
 import { useToast } from "../../hooks/useToast";
 import { canUserAccessChapter } from "../../lib/entitlements";
+import { checkAndOpenSeriesGateIfBlocked } from "../../lib/seriesAccessGuard";
 import pallete from "../../lib/Colors";
 import BannerSkelly, { BANNER_CARD_WIDTH, BANNER_CARD_HEIGHT } from "./BannerSkelly";
 import CachedImage from "./CachedImage";
@@ -602,14 +604,18 @@ export default function BannerSlider({
         return;
       }
 
+      if (checkAndOpenSeriesGateIfBlocked(item, user?.joinedSeries)) {
+        return;
+      }
+
       const isAudio = String(item?.type || "").toLowerCase().includes("audio");
       if (isAudio) {
-        navigation.navigate("AudioRdr", {
+        safeNavigate(navigation, "AudioRdr", {
           bookId: String(targetId),
           initialBookData: item,
         } as any);
       } else {
-        navigation.navigate("ReadBook", {
+        safeNavigate(navigation, "ReadBook", {
           bookId: String(targetId),
           initialBookData: item,
         } as any);

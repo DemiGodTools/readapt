@@ -101,6 +101,8 @@ const UpgradeSheet = ({
   const panGesture = useMemo(
     () =>
       Gesture.Pan()
+        .activeOffsetY(12)
+        .failOffsetY(-8)
         .onStart(() => {
           startY.value = translateY.value;
         })
@@ -147,34 +149,32 @@ const UpgradeSheet = ({
         </Animated.View>
 
         {/* Sheet */}
-        <Animated.View
-          style={[
-            styles.panel,
-            panelAnimatedStyle,
-            { paddingBottom: Math.max(insets.bottom + 16, 28) },
-          ]}
-        >
-          <GestureDetector gesture={panGesture}>
-            <View>
-              <View style={styles.grabberArea}>
-                <View style={styles.grabHandle} />
-              </View>
-
-              {Boolean(title) ? (
-                <View style={styles.headerRow}>
-                  <View style={styles.headerTextWrap}>
-                    <Text style={styles.title}>{title}</Text>
-                    {subtitle ? (
-                      <Text style={styles.subtitle}>{subtitle}</Text>
-                    ) : null}
-                  </View>
-                </View>
-              ) : null}
+        <GestureDetector gesture={panGesture}>
+          <Animated.View
+            style={[
+              styles.panel,
+              panelAnimatedStyle,
+              { paddingBottom: Math.max(insets.bottom + 16, 28) },
+            ]}
+          >
+            <View style={styles.grabberArea}>
+              <View style={styles.grabHandle} />
             </View>
-          </GestureDetector>
 
-          {children}
-        </Animated.View>
+            {Boolean(title) ? (
+              <View style={styles.headerRow}>
+                <View style={styles.headerTextWrap}>
+                  <Text style={styles.title}>{title}</Text>
+                  {subtitle ? (
+                    <Text style={styles.subtitle}>{subtitle}</Text>
+                  ) : null}
+                </View>
+              </View>
+            ) : null}
+
+            {children}
+          </Animated.View>
+        </GestureDetector>
       </GestureHandlerRootView>
     </Modal>
   );

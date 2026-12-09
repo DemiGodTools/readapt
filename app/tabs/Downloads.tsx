@@ -27,6 +27,7 @@ import { RootStackParamList } from "../../components/nav/MainNavigation";
 import { NativeStackNavigationProp } from "@react-navigation/native-stack";
 import { safeNavigate } from "../../lib/safeNav";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { checkAndOpenSeriesGateIfBlocked } from "../../lib/seriesAccessGuard";
 
 const ACCENT = "#01796F";
 
@@ -207,6 +208,9 @@ export default function Downloads() {
   };
 
   const openDownloadedItem = (item: DownloadedChapter) => {
+    if (checkAndOpenSeriesGateIfBlocked(item, user?.joinedSeries)) {
+      return;
+    }
     const readTill = getRecentRead(item._id);
     const targetPage = Math.max(1, parseInt(String(readTill?.readtill || "1"), 10) || 1);
     const resolvedTotal = readTill?.total || (item as any)?.duration || item?.total || 0;
@@ -264,6 +268,7 @@ export default function Downloads() {
             type={item.type}
             author={item.author}
             fileSize={item.fileSize}
+            series={(item as any)?.series}
           />
         </View>
       </Pressable>

@@ -16,6 +16,8 @@ import { ISeriesContent } from "../../types/Series";
 import { useNetworkStatus } from "../../hooks/useNetwork";
 import { SubscriptionPlan } from "../../enums";
 import { IS_EARLY_ACCESS_FREE, canUserAccessChapter } from "../../lib/entitlements";
+import { safeNavigate } from "../../lib/safeNav";
+import { checkAndOpenSeriesGateIfBlocked } from "../../lib/seriesAccessGuard";
 
 const colors = {
   bgMain: "#090314",
@@ -93,14 +95,17 @@ const NextChapter = ({
         onPress={() => {
           const accessCheck = canUserAccessChapter(user, item.for ?? 0);
           if (IS_EARLY_ACCESS_FREE || accessCheck.allowed) {
+            if (checkAndOpenSeriesGateIfBlocked(item, user?.joinedSeries)) {
+              return;
+            }
             if (onOpen) {
               onOpen(item);
             } else {
               const route = item.type === "audio" ? "AudioRdr" : "ReadBook";
-              navigation.navigate(route, {
+              safeNavigate(navigation, route, {
                 bookId: item._id,
                 initialBookData: item,
-              });
+              }, { replaceIfInReader: true });
             }
           } else {
             showToast({

@@ -7,7 +7,6 @@ import {
   Pressable,
   Share,
   ScrollView,
-  RefreshControl,
   ActivityIndicator,
   Vibration,
   Dimensions,
@@ -245,8 +244,6 @@ interface ReferredFriendsSheetProps {
   friends: ReferredFriend[];
   loading: boolean;
   totalCount: number;
-  onRefresh?: () => void;
-  refreshing?: boolean;
 }
 
 const ReferredFriendsSheet = ({
@@ -255,21 +252,21 @@ const ReferredFriendsSheet = ({
   friends,
   loading,
   totalCount,
-  onRefresh,
-  refreshing,
 }: ReferredFriendsSheetProps) => {
   const [sheetOpen, setSheetOpen] = useState(false);
   const translateY = useSharedValue(SCREEN_HEIGHT);
   const startY = useSharedValue(0);
+  const scrollOffset = useSharedValue(0);
 
   useEffect(() => {
     if (visible) {
       setSheetOpen(true);
+      scrollOffset.value = 0;
       translateY.value = SCREEN_HEIGHT;
       translateY.value = withSpring(0, {
-        damping: 85,
-        stiffness: 320,
-        mass: 0.85,
+        damping: 26,
+        stiffness: 280,
+        mass: 0.8,
       });
     } else {
       translateY.value = withTiming(
@@ -280,24 +277,33 @@ const ReferredFriendsSheet = ({
         }
       );
     }
-  }, [visible, translateY]);
+  }, [visible, translateY, scrollOffset]);
+
+  const nativeScrollGesture = Gesture.Native();
 
   const panGesture = Gesture.Pan()
+    .activeOffsetY(8)
+    .simultaneousWithExternalGesture(nativeScrollGesture)
     .onStart(() => {
       startY.value = translateY.value;
     })
     .onUpdate((event) => {
-      const nextY = startY.value + event.translationY;
-      translateY.value = Math.max(0, nextY);
+      if (scrollOffset.value <= 0 && event.translationY > 0) {
+        const nextY = startY.value + event.translationY;
+        translateY.value = Math.max(0, nextY);
+      }
     })
     .onEnd((event) => {
-      if (event.translationY > 80 || event.velocityY > 600) {
+      if (
+        translateY.value > 90 ||
+        (scrollOffset.value <= 0 && event.velocityY > 550 && event.translationY > 15)
+      ) {
         runOnJS(onClose)();
       } else {
         translateY.value = withSpring(0, {
-          damping: 85,
-          stiffness: 320,
-          mass: 0.85,
+          damping: 26,
+          stiffness: 280,
+          mass: 0.8,
         });
       }
     });
@@ -332,12 +338,11 @@ const ReferredFriendsSheet = ({
         </Animated.View>
 
         {/* Panel */}
-        <Animated.View style={[sheetStyles.panel, panelAnimStyle]}>
-          <GestureDetector gesture={panGesture}>
+        <GestureDetector gesture={panGesture}>
+          <Animated.View style={[sheetStyles.panel, panelAnimStyle]}>
             <View style={sheetStyles.grabArea}>
               <View style={sheetStyles.grabHandle} />
             </View>
-          </GestureDetector>
 
           {/* Sheet Header */}
           <View style={sheetStyles.headerRow}>
@@ -374,25 +379,20 @@ const ReferredFriendsSheet = ({
               </Text>
             </View>
           ) : (
-            <FlatList
-              data={friends}
-              keyExtractor={(item, index) => item.id || String(index)}
-              showsVerticalScrollIndicator={false}
-              contentContainerStyle={sheetStyles.listContent}
-              initialNumToRender={15}
-              maxToRenderPerBatch={20}
-              windowSize={5}
-              refreshControl={
-                onRefresh ? (
-                  <RefreshControl
-                    refreshing={Boolean(refreshing)}
-                    onRefresh={onRefresh}
-                    tintColor={THEME.tealPrimary}
-                    colors={[THEME.tealPrimary]}
-                  />
-                ) : undefined
-              }
-              renderItem={({ item }) => (
+            <GestureDetector gesture={nativeScrollGesture}>
+              <FlatList
+                data={friends}
+                keyExtractor={(item, index) => item.id || String(index)}
+                showsVerticalScrollIndicator={false}
+                contentContainerStyle={sheetStyles.listContent}
+                initialNumToRender={15}
+                maxToRenderPerBatch={20}
+                windowSize={5}
+                scrollEventThrottle={16}
+                onScroll={(e) => {
+                  scrollOffset.value = e.nativeEvent.contentOffset.y;
+                }}
+                renderItem={({ item }) => (
                 <View style={sheetStyles.friendRow}>
                   <View style={sheetStyles.userIconBadge}>
                     <SingleUserIcon size={18} color={THEME.tealPrimary} />
@@ -415,8 +415,10 @@ const ReferredFriendsSheet = ({
                 </View>
               )}
             />
+            </GestureDetector>
           )}
-        </Animated.View>
+          </Animated.View>
+        </GestureDetector>
       </GestureHandlerRootView>
     </Modal>
   );
@@ -448,7 +450,6 @@ export default function ReferAndEarnScreen() {
   }, [user?.referralCode, user?.userId, user?.name]);
 
   const [loading, setLoading] = useState(false);
-  const [refreshing, setRefreshing] = useState(false);
   const [referralCode, setReferralCode] = useState(initialReferralCode);
   const [totalCount, setTotalCount] = useState(user?.totalReferralsCount || 0);
   const [referrals, setReferrals] = useState<ReferredFriend[]>([]);
@@ -491,7 +492,6 @@ export default function ReferAndEarnScreen() {
       console.warn("Could not fetch referral stats:", err?.message || err);
     } finally {
       setLoading(false);
-      setRefreshing(false);
     }
   }, [updateUser]);
 
@@ -506,12 +506,6 @@ export default function ReferAndEarnScreen() {
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
     };
   }, []);
-
-  const onRefresh = () => {
-    setRefreshing(true);
-    fetchReferralStats();
-    reload?.().catch(() => {});
-  };
 
   const handleCopyCode = async () => {
     const codeToCopy = referralCode || initialReferralCode;
@@ -584,14 +578,6 @@ export default function ReferAndEarnScreen() {
           },
         ]}
         showsVerticalScrollIndicator={false}
-        refreshControl={
-          <RefreshControl
-            refreshing={refreshing}
-            onRefresh={onRefresh}
-            tintColor={THEME.tealPrimary}
-            colors={[THEME.tealPrimary]}
-          />
-        }
       >
         {/* Hero Illustration with Semi-Circular Bottom Contour & Seamless Fade */}
         <View style={styles.heroWrapper}>
@@ -734,8 +720,6 @@ export default function ReferAndEarnScreen() {
         friends={referrals}
         loading={loading}
         totalCount={totalCount}
-        onRefresh={onRefresh}
-        refreshing={refreshing}
       />
     </View>
   );

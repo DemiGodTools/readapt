@@ -1,6 +1,6 @@
 import React, { useRef, useEffect, useState, useCallback, useMemo, memo } from "react";
 import { View, Text, Pressable, StyleSheet, ActivityIndicator } from "react-native";
-import Svg, { Polygon, Rect, Polyline } from "react-native-svg";
+import Svg, { Polygon, Rect, Path, Line } from "react-native-svg";
 import {
   useGlobalAudioActions,
   useAudioCurrentTrack,
@@ -13,6 +13,7 @@ import {
   subscribeToPlaybackTime,
 } from "../../hooks/useGlobalAudio";
 import { navigationRef } from "../nav/MainNavigation";
+import { safeNavigate } from "../../lib/safeNav";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import SmoothAudioSlider, { triggerTactileHaptic } from "./SmoothAudioSlider";
 import CachedImage from "./CachedImage";
@@ -20,53 +21,121 @@ import { Gesture, GestureDetector } from "react-native-gesture-handler";
 import Reanimated, {
   useSharedValue,
   useAnimatedStyle,
-  withSpring,
   withTiming,
+  Easing,
   runOnJS,
 } from "react-native-reanimated";
 
 const colors = {
-  bg: "rgba(15, 18, 22, 0.96)",
+  bg: "rgba(17, 21, 32, 0.97)",
+  surfacePlaceholder: "#131722",
   pillWhite: "#F4F6F6",
-  pillDark: "#0D1313",
-  skipBg: "#1E2626",
-  text: "#ffffff",
-  textMuted: "#9ca3af",
-  border: "rgba(255, 255, 255, 0.1)",
+  pillDark: "#090C14",
+  skipBg: "rgba(255, 255, 255, 0.08)",
+  closeBg: "rgba(255, 255, 255, 0.06)",
+  text: "#FFFFFF",
+  textMuted: "#94A3B8",
+  errorText: "#F87171",
+  border: "rgba(255, 255, 255, 0.09)",
 };
 
-const TAB_ROUTES = ["Home", "Categories", "Search", "Downloads", "Profile"];
+const TAB_ROUTES = new Set(["Home", "Categories", "Search", "Downloads", "Profile"]);
+
+/* --- Memoized Icons --- */
+const PauseIcon = memo(() => (
+  <Svg width={16} height={16} viewBox="0 0 24 24" fill="none">
+    <Rect x="6" y="5" width="4" height="14" rx="1" stroke={colors.pillDark} strokeWidth="2.2" />
+    <Rect x="14" y="5" width="4" height="14" rx="1" stroke={colors.pillDark} strokeWidth="2.2" />
+  </Svg>
+));
+
+const PlayIcon = memo(() => (
+  <Svg width={16} height={16} viewBox="0 0 24 24" fill="none">
+    <Polygon points="7,5 19,12 7,19" stroke={colors.pillDark} strokeWidth="2.2" fill="none" />
+  </Svg>
+));
+
+const RetryIcon = memo(() => (
+  <Svg
+    width={16}
+    height={16}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke={colors.pillDark}
+    strokeWidth="2.3"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+  >
+    <Path d="M21 12a9 9 0 1 1-2.64-6.36" />
+    <Path d="M21 3v6h-6" />
+  </Svg>
+));
+
+const RewindIcon = memo(() => (
+  <Svg width={15} height={15} viewBox="0 0 24 24" fill="none">
+    <Polygon points="11,19 2,12 11,5" stroke="#E2E8F0" strokeWidth="2" strokeLinejoin="round" fill="none" />
+    <Polygon points="22,19 13,12 22,5" stroke="#E2E8F0" strokeWidth="2" strokeLinejoin="round" fill="none" />
+  </Svg>
+));
+
+const ForwardIcon = memo(() => (
+  <Svg width={15} height={15} viewBox="0 0 24 24" fill="none">
+    <Polygon points="2,19 11,12 2,5" stroke="#E2E8F0" strokeWidth="2" strokeLinejoin="round" fill="none" />
+    <Polygon points="13,19 22,12 13,5" stroke="#E2E8F0" strokeWidth="2" strokeLinejoin="round" fill="none" />
+  </Svg>
+));
+
+const CloseXIcon = memo(() => (
+  <Svg
+    width={15}
+    height={15}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke={colors.textMuted}
+    strokeWidth="2.4"
+    strokeLinecap="round"
+  >
+    <Line x1="18" y1="6" x2="6" y2="18" />
+    <Line x1="6" y1="6" x2="18" y2="18" />
+  </Svg>
+));
 
 const MiniPlayButton = memo(
   ({
     playing,
     buffering,
+    hasError,
     onToggle,
   }: {
     playing: boolean;
     buffering?: boolean;
+    hasError?: boolean;
     onToggle: () => void;
   }) => {
+    const handlePress = useCallback(() => {
+      triggerTactileHaptic("medium");
+      onToggle();
+    }, [onToggle]);
+
     return (
       <Pressable
-        onPress={() => {
-          triggerTactileHaptic("medium");
-          onToggle();
-        }}
-        style={styles.playBtn}
+        onPress={handlePress}
+        style={({ pressed }) => [
+          styles.playBtn,
+          hasError && styles.playBtnError,
+          pressed && styles.btnPressed,
+        ]}
         hitSlop={6}
+        accessibilityLabel={hasError ? "Retry audio" : playing ? "Pause audio" : "Play audio"}
       >
         {buffering ? (
           <ActivityIndicator size="small" color={colors.pillDark} />
+        ) : hasError ? (
+          <RetryIcon />
         ) : playing ? (
-          <Svg width={16} height={16} viewBox="0 0 24 24" fill="none">
-            <Rect x="6" y="5" width="4" height={14} rx="1" stroke={colors.pillDark} strokeWidth="2.2" />
-            <Rect x="14" y="5" width="4" height={14} rx="1" stroke={colors.pillDark} strokeWidth="2.2" />
-          </Svg>
+          <PauseIcon />
         ) : (
-          <Svg width={16} height={16} viewBox="0 0 24 24" fill="none">
-            <Polygon points="7,5 19,12 7,19" stroke={colors.pillDark} strokeWidth="2.2" fill="none" />
-          </Svg>
+          <PlayIcon />
         )}
       </Pressable>
     );
@@ -82,12 +151,15 @@ export default memo(function AudioControls() {
   const audioError = useAudioError();
   const { togglePlay, seekTo, removeAllTracks, retryCurrentTrack } = useGlobalAudioActions();
   const insets = useSafeAreaInsets();
-  const [currentScreen, setCurrentScreen] = useState("");
+
+  const [currentScreen, setCurrentScreen] = useState<string>("");
+  const [sliderSeedTime, setSliderSeedTime] = useState<number>(0);
 
   const panY = useSharedValue(0);
   const hasTriggeredOpen = useSharedValue(false);
   const isDismissingRef = useRef(false);
   const currentTimeRef = useRef(0);
+  const lastOpenTapRef = useRef(0);
 
   useEffect(() => {
     const unsub = subscribeToPlaybackTime((liveTime: number) => {
@@ -96,26 +168,54 @@ export default memo(function AudioControls() {
     return unsub;
   }, []);
 
+  // Reliable route tracking including cold-start before navigationRef is ready
   useEffect(() => {
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let attempts = 0;
+
     const updateRoute = () => {
       try {
         if (navigationRef?.isReady?.()) {
           const route = navigationRef.getCurrentRoute();
           const name = (route as any)?.name ?? "";
           setCurrentScreen((prev) => (prev !== name ? name : prev));
+          return true;
         }
-      } catch (_) {}
+      } catch {}
+      return false;
     };
 
-    updateRoute();
-    const unsub = navigationRef?.addListener?.("state", updateRoute);
-    return () => { unsub?.(); };
+    const pollUntilReady = () => {
+      if (!updateRoute() && attempts < 10) {
+        attempts += 1;
+        retryTimer = setTimeout(pollUntilReady, 150);
+      }
+    };
+
+    pollUntilReady();
+    const unsubState = navigationRef?.addListener?.("state", updateRoute);
+    return () => {
+      if (retryTimer) clearTimeout(retryTimer);
+      unsubState?.();
+    };
   }, []);
 
-  const isTabScreen = TAB_ROUTES.includes(currentScreen);
+  // Default to tab-screen offset on unresolved cold-start so mini-player never overlaps tab bar
+  const isTabScreen = currentScreen === "" || TAB_ROUTES.has(currentScreen);
   const isVisible = Boolean(
     currentTrack && currentScreen !== "Splash" && currentScreen !== "AudioRdr"
   );
+
+  // Reset gesture translation & seed slider time cleanly whenever mini-player becomes visible
+  useEffect(() => {
+    if (isVisible) {
+      isDismissingRef.current = false;
+      hasTriggeredOpen.value = false;
+      panY.value = 0;
+      setSliderSeedTime(currentTimeRef.current);
+    }
+  }, [isVisible, currentTrack, panY, hasTriggeredOpen]);
+
   const effectiveDuration =
     liveDuration > 0
       ? liveDuration
@@ -123,37 +223,44 @@ export default memo(function AudioControls() {
         parseAnyDurationToSec((currentTrack as any)?.total);
 
   const handleOpenFullPlayer = useCallback(() => {
+    const now = Date.now();
+    if (now - lastOpenTapRef.current < 450) return;
     if (!currentTrack || !navigationRef?.isReady?.()) return;
     const trackId = (currentTrack as any)?._id || (currentTrack as any)?.id;
     if (!trackId) return;
+
+    lastOpenTapRef.current = now;
     triggerTactileHaptic("light");
-    (navigationRef as any).navigate("AudioRdr", { bookId: String(trackId) });
+    safeNavigate(navigationRef as any, "AudioRdr", {
+      bookId: String(trackId),
+      initialBookData: currentTrack,
+    });
   }, [currentTrack]);
 
+  // Keep panY off-screen until removeAllTracks unmounts the bar — eliminates 1-frame flash
   const finishDismiss = useCallback(() => {
     isDismissingRef.current = false;
-    panY.value = 0;
     removeAllTracks();
-  }, [panY, removeAllTracks]);
+  }, [removeAllTracks]);
 
   const dismissPlayer = useCallback(() => {
     if (isDismissingRef.current) return;
     isDismissingRef.current = true;
     triggerTactileHaptic("medium");
 
-    panY.value = withTiming(300, { duration: 150 }, (finished) => {
-      if (finished) {
-        runOnJS(finishDismiss)();
-      } else {
+    panY.value = withTiming(
+      260,
+      { duration: 160, easing: Easing.in(Easing.cubic) },
+      () => {
         runOnJS(finishDismiss)();
       }
-    });
+    );
   }, [panY, finishDismiss]);
 
   const panGesture = useMemo(() => {
     return Gesture.Pan()
       .activeOffsetY([-12, 12])
-      .failOffsetX([-24, 24])
+      .failOffsetX([-20, 20])
       .onBegin(() => {
         "worklet";
         hasTriggeredOpen.value = false;
@@ -163,8 +270,8 @@ export default memo(function AudioControls() {
         if (e.translationY > 0) {
           panY.value = e.translationY;
         } else if (e.translationY < 0) {
-          panY.value = Math.max(-100, e.translationY);
-          if (e.translationY < -24 && !hasTriggeredOpen.value) {
+          panY.value = Math.max(-72, e.translationY);
+          if (e.translationY < -28 && !hasTriggeredOpen.value) {
             hasTriggeredOpen.value = true;
             runOnJS(handleOpenFullPlayer)();
           }
@@ -172,26 +279,49 @@ export default memo(function AudioControls() {
       })
       .onFinalize((e) => {
         "worklet";
-        if (e.translationY > 30 || e.velocityY > 240) {
+        if (e.translationY > 34 || e.velocityY > 260) {
           runOnJS(dismissPlayer)();
-        } else if (!hasTriggeredOpen.value && (e.translationY < -18 || e.velocityY < -250)) {
+        } else if (
+          !hasTriggeredOpen.value &&
+          (e.translationY < -20 || e.velocityY < -260)
+        ) {
           hasTriggeredOpen.value = true;
           runOnJS(handleOpenFullPlayer)();
-          panY.value = withTiming(0, { duration: 80 });
+          panY.value = withTiming(0, {
+            duration: 120,
+            easing: Easing.out(Easing.cubic),
+          });
         } else {
-          panY.value = withTiming(0, { duration: 140 });
+          panY.value = withTiming(0, {
+            duration: 150,
+            easing: Easing.out(Easing.cubic),
+          });
         }
       });
   }, [panY, hasTriggeredOpen, dismissPlayer, handleOpenFullPlayer]);
 
   const seekRelative = useCallback(
     (delta: number) => {
-      const maxDur = effectiveDuration > 0 ? effectiveDuration : Number.MAX_SAFE_INTEGER;
+      const maxDur =
+        effectiveDuration > 0 ? effectiveDuration : Number.MAX_SAFE_INTEGER;
       triggerTactileHaptic("light");
       const next = Math.max(0, Math.min(maxDur, currentTimeRef.current + delta));
+      currentTimeRef.current = next;
+      setSliderSeedTime(next);
       seekTo(next);
     },
     [effectiveDuration, seekTo]
+  );
+
+  const handleSeekBack = useCallback(() => seekRelative(-10), [seekRelative]);
+  const handleSeekForward = useCallback(() => seekRelative(10), [seekRelative]);
+
+  const handleClosePress = useCallback(
+    (e: any) => {
+      e?.stopPropagation?.();
+      dismissPlayer();
+    },
+    [dismissPlayer]
   );
 
   const animatedStyle = useAnimatedStyle(() => ({
@@ -211,95 +341,122 @@ export default memo(function AudioControls() {
   }
 
   return (
-    <GestureDetector gesture={panGesture}>
-      <Reanimated.View
-        style={[
-          styles.wrapper,
-          { bottom: isTabScreen ? insets.bottom + 75 : insets.bottom + 12 },
-          animatedStyle,
-        ]}
-      >
-        <View style={styles.handleContainer}>
-          <View style={styles.swipeHandle} />
-        </View>
-        <View style={styles.innerContent}>
-          <Pressable style={styles.trackInfoPressable} onPress={handleOpenFullPlayer}>
-            <View style={styles.coverWrap}>
-              {currentTrack.cover ? (
-                <CachedImage
-                  uri={currentTrack.cover}
-                  label={currentTrack.title}
-                  style={styles.cover}
-                  transition={0}
-                  letterSize={14}
-                />
-              ) : (
-                <View style={[styles.cover, styles.coverPlaceholder]} />
-              )}
-            </View>
-            <View style={styles.trackDetails}>
-              <Text style={styles.trackTitle} numberOfLines={1}>
-                {currentTrack.title || "Audio"}
-              </Text>
-              <Text style={styles.trackAuthor} numberOfLines={1}>
-                {currentTrack.author || "Readapt"}
-              </Text>
-            </View>
-          </Pressable>
-
-          <View style={styles.controlsRow}>
-            <Pressable onPress={() => seekRelative(-10)} style={styles.controlBtn} hitSlop={6}>
-              <Svg width={16} height={16} viewBox="0 0 24 24" fill="none">
-                <Polygon points="11,19 2,12 11,5" stroke="#E2E8E8" strokeWidth="2" strokeLinejoin="round" fill="none" />
-                <Polygon points="22,19 13,12 22,5" stroke="#E2E8E8" strokeWidth="2" strokeLinejoin="round" fill="none" />
-              </Svg>
-            </Pressable>
-
-            <MiniPlayButton
-              playing={isPlaying}
-              buffering={isBuffering}
-              onToggle={handleToggleOrRetry}
-            />
-
-            <Pressable onPress={() => seekRelative(10)} style={styles.controlBtn} hitSlop={6}>
-              <Svg width={16} height={16} viewBox="0 0 24 24" fill="none">
-                <Polygon points="2,19 11,12 2,5" stroke="#E2E8E8" strokeWidth="2" strokeLinejoin="round" fill="none" />
-                <Polygon points="13,19 22,12 13,5" stroke="#E2E8E8" strokeWidth="2" strokeLinejoin="round" fill="none" />
-              </Svg>
-            </Pressable>
-
+    <Reanimated.View
+      style={[
+        styles.wrapper,
+        { bottom: isTabScreen ? insets.bottom + 75 : insets.bottom + 12 },
+        animatedStyle,
+      ]}
+    >
+      {/* Pan gesture scoped to handle + main row so SmoothAudioSlider is never hijacked */}
+      <GestureDetector gesture={panGesture}>
+        <View>
+          <View style={styles.handleContainer}>
+            <View style={styles.swipeHandle} />
+          </View>
+          <View style={styles.innerContent}>
             <Pressable
-              onPress={(e) => {
-                e.stopPropagation?.();
-                dismissPlayer();
-              }}
-              style={styles.closeBtn}
-              hitSlop={{ top: 14, bottom: 14, left: 14, right: 14 }}
+              style={({ pressed }) => [
+                styles.trackInfoPressable,
+                pressed && styles.btnPressed,
+              ]}
+              onPress={handleOpenFullPlayer}
             >
-              <Svg width={18} height={18} viewBox="0 0 24 24" fill="none" stroke={colors.textMuted} strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-                <Polyline points="6 9 12 15 18 9" />
-              </Svg>
+              <View style={styles.coverWrap}>
+                {currentTrack.cover ? (
+                  <CachedImage
+                    uri={currentTrack.cover}
+                    label={currentTrack.title}
+                    style={styles.cover}
+                    transition={0}
+                    letterSize={14}
+                  />
+                ) : (
+                  <View style={[styles.cover, styles.coverPlaceholder]} />
+                )}
+              </View>
+              <View style={styles.trackDetails}>
+                <Text style={styles.trackTitle} numberOfLines={1}>
+                  {currentTrack.title || "Audio"}
+                </Text>
+                <Text
+                  style={[
+                    styles.trackAuthor,
+                    Boolean(audioError) && styles.trackErrorText,
+                  ]}
+                  numberOfLines={1}
+                >
+                  {audioError
+                    ? "Playback error • Tap to retry"
+                    : currentTrack.author || "Readapt"}
+                </Text>
+              </View>
             </Pressable>
+
+            <View style={styles.controlsRow}>
+              <Pressable
+                onPress={handleSeekBack}
+                style={({ pressed }) => [
+                  styles.controlBtn,
+                  pressed && styles.btnPressed,
+                ]}
+                hitSlop={6}
+                accessibilityLabel="Rewind 10 seconds"
+              >
+                <RewindIcon />
+              </Pressable>
+
+              <MiniPlayButton
+                playing={isPlaying}
+                buffering={isBuffering}
+                hasError={Boolean(audioError)}
+                onToggle={handleToggleOrRetry}
+              />
+
+              <Pressable
+                onPress={handleSeekForward}
+                style={({ pressed }) => [
+                  styles.controlBtn,
+                  pressed && styles.btnPressed,
+                ]}
+                hitSlop={6}
+                accessibilityLabel="Forward 10 seconds"
+              >
+                <ForwardIcon />
+              </Pressable>
+
+              <Pressable
+                onPress={handleClosePress}
+                style={({ pressed }) => [
+                  styles.closeBtn,
+                  pressed && styles.btnPressed,
+                ]}
+                hitSlop={{ top: 12, bottom: 12, left: 10, right: 12 }}
+                accessibilityLabel="Close audio player"
+              >
+                <CloseXIcon />
+              </Pressable>
+            </View>
           </View>
         </View>
+      </GestureDetector>
 
-        <View style={styles.sliderWrapper}>
-          <SmoothAudioSlider
-            currentTime={currentTimeRef.current}
-            duration={effectiveDuration}
-            onSeek={seekTo}
-            showTimeLabels={false}
-            mini
-            active={isVisible}
-            minimumTrackTintColor="#FFFFFF"
-            maximumTrackTintColor="rgba(255, 255, 255, 0.2)"
-            thumbTintColor="#FFFFFF"
-            disabled={effectiveDuration <= 0 && !isLoaded}
-            toc={currentTrack?.toc}
-          />
-        </View>
-      </Reanimated.View>
-    </GestureDetector>
+      <View style={styles.sliderWrapper}>
+        <SmoothAudioSlider
+          currentTime={sliderSeedTime}
+          duration={effectiveDuration}
+          onSeek={seekTo}
+          showTimeLabels={false}
+          mini
+          active={isVisible}
+          minimumTrackTintColor="#FFFFFF"
+          maximumTrackTintColor="rgba(255, 255, 255, 0.2)"
+          thumbTintColor="#FFFFFF"
+          disabled={effectiveDuration <= 0 && !isLoaded}
+          toc={currentTrack?.toc}
+        />
+      </View>
+    </Reanimated.View>
   );
 });
 
@@ -309,7 +466,7 @@ const styles = StyleSheet.create({
     position: "absolute",
     left: 14,
     right: 14,
-    borderRadius: 24,
+    borderRadius: 20,
     borderWidth: 1,
     borderColor: colors.border,
     overflow: "hidden",
@@ -320,9 +477,9 @@ const styles = StyleSheet.create({
   handleContainer: { alignItems: "center", paddingBottom: 4 },
   swipeHandle: {
     width: 34,
-    height: 4,
+    height: 3.5,
     borderRadius: 2,
-    backgroundColor: "rgba(255, 255, 255, 0.25)",
+    backgroundColor: "rgba(255, 255, 255, 0.24)",
   },
   innerContent: {
     flexDirection: "row",
@@ -337,12 +494,13 @@ const styles = StyleSheet.create({
     flex: 1,
     marginRight: 8,
   },
-  coverWrap: { width: 44, height: 44, borderRadius: 12, overflow: "hidden" },
+  coverWrap: { width: 44, height: 44, borderRadius: 11, overflow: "hidden" },
   cover: { width: "100%", height: "100%" },
-  coverPlaceholder: { backgroundColor: "#1e1a30" },
+  coverPlaceholder: { backgroundColor: colors.surfacePlaceholder },
   trackDetails: { flex: 1, marginLeft: 10 },
-  trackTitle: { fontSize: 13, fontWeight: "700", color: colors.text },
-  trackAuthor: { fontSize: 11, color: colors.textMuted, marginTop: 2 },
+  trackTitle: { fontSize: 13.5, fontWeight: "700", color: colors.text },
+  trackAuthor: { fontSize: 11.5, color: colors.textMuted, marginTop: 2 },
+  trackErrorText: { color: colors.errorText, fontWeight: "600" },
   controlsRow: { flexDirection: "row", alignItems: "center", gap: 6 },
   controlBtn: {
     width: 34,
@@ -353,20 +511,26 @@ const styles = StyleSheet.create({
     justifyContent: "center",
   },
   playBtn: {
-    width: 48,
+    width: 46,
     height: 36,
     borderRadius: 18,
     backgroundColor: colors.pillWhite,
     alignItems: "center",
     justifyContent: "center",
   },
+  playBtnError: {
+    backgroundColor: "#FCA5A5",
+  },
   closeBtn: {
     width: 30,
     height: 30,
     borderRadius: 15,
-    backgroundColor: "rgba(255, 255, 255, 0.05)",
+    backgroundColor: colors.closeBg,
     alignItems: "center",
     justifyContent: "center",
+  },
+  btnPressed: {
+    opacity: 0.72,
   },
   sliderWrapper: { paddingHorizontal: 12 },
 });

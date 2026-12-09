@@ -3,31 +3,27 @@ import {
   View,
   Text,
   StyleSheet,
-  TouchableOpacity,
   Pressable,
   ScrollView,
-  Dimensions,
   Linking,
-  NativeSyntheticEvent,
-  NativeScrollEvent,
+  useWindowDimensions,
+  LayoutChangeEvent,
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { GestureDetector, Gesture } from "react-native-gesture-handler";
 import Reanimated, {
   useSharedValue,
   useAnimatedStyle,
-  useAnimatedScrollHandler,
   withTiming,
   runOnJS,
+  interpolate,
   interpolateColor,
+  Extrapolation,
+  Easing,
 } from "react-native-reanimated";
 import * as WebBrowser from "expo-web-browser";
 import * as Clipboard from "expo-clipboard";
 import { IChapter } from "../../types/Chapter";
-
-const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get("window");
-const DETAILS_SHEET_HEIGHT = Math.min(SCREEN_HEIGHT * 0.64, 530);
-const TAB_BODY_HEIGHT = Math.min(Math.max(SCREEN_HEIGHT * 0.24, 180), 220);
 
 const formatDurationStats = (totalSec: number): string => {
   if (!totalSec || isNaN(totalSec) || totalSec <= 0) return "--:--";
@@ -106,17 +102,31 @@ export interface ChapterDetailsPanelProps {
 export const ChapterDetailsPanel = memo(
   ({ isOpen, onClose, book, durationSec = 0, totalPages }: ChapterDetailsPanelProps) => {
     const insets = useSafeAreaInsets();
-    const translateY = useSharedValue(DETAILS_SHEET_HEIGHT);
-    const scrollX = useSharedValue(0);
-    const initialPagerWidth = Math.max(SCREEN_WIDTH - 40, 240);
-    const [pagerWidth, setPagerWidth] = useState(initialPagerWidth);
-    const pagerWidthShared = useSharedValue(initialPagerWidth);
-    const pagerRef = useRef<any>(null);
+    const { width: screenWidth, height: screenHeight } = useWindowDimensions();
+
+    const sheetHeight = Math.min(screenHeight * 0.64, 530);
+    const tabBodyHeight = Math.min(Math.max(screenHeight * 0.24, 180), 220);
 
     const [isRendered, setIsRendered] = useState(isOpen);
+    const isRenderedRef = useRef(isOpen);
+    isRenderedRef.current = isRendered;
+
+    const [pagerWidth, setPagerWidth] = useState(() => Math.max(screenWidth - 40, 240));
     const [activeTab, setActiveTab] = useState<0 | 1>(0);
     const [copiedLink, setCopiedLink] = useState<string | null>(null);
+
     const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const isClosingRef = useRef(false);
+
+    const translateY = useSharedValue(sheetHeight);
+    // Normalized tab progress: 0 = Overview, 1 = Source (100% UI-thread driven)
+    const tabProgress = useSharedValue(0);
+    const dragStartProgress = useSharedValue(0);
+    const pagerWidthShared = useSharedValue(pagerWidth);
+
+    useEffect(() => {
+      pagerWidthShared.value = pagerWidth;
+    }, [pagerWidth, pagerWidthShared]);
 
     useEffect(() => {
       return () => {
@@ -124,118 +134,160 @@ export const ChapterDetailsPanel = memo(
       };
     }, []);
 
+    // Clean single-fire open/close animation (no double-trigger bug)
     useEffect(() => {
       if (isOpen) {
+        isClosingRef.current = false;
         setIsRendered(true);
-        translateY.value = withTiming(0, { duration: 200 });
         setActiveTab(0);
-        scrollX.value = 0;
-        requestAnimationFrame(() => {
-          pagerRef.current?.scrollTo?.({ x: 0, animated: false });
+        tabProgress.value = 0;
+        translateY.value = withTiming(0, {
+          duration: 220,
+          easing: Easing.out(Easing.cubic),
         });
-      } else if (isRendered) {
-        translateY.value = withTiming(DETAILS_SHEET_HEIGHT, { duration: 160 }, (finished) => {
-          if (finished) {
-            runOnJS(setIsRendered)(false);
+      } else if (isRenderedRef.current && !isClosingRef.current) {
+        isClosingRef.current = true;
+        translateY.value = withTiming(
+          sheetHeight,
+          { duration: 170, easing: Easing.in(Easing.quad) },
+          (finished) => {
+            if (finished) {
+              runOnJS(setIsRendered)(false);
+            }
           }
-        });
+        );
       }
-    }, [isOpen, isRendered, book?._id, translateY, scrollX]);
+    }, [isOpen, sheetHeight, translateY, tabProgress]);
+
+    const finishClose = useCallback(() => {
+      isClosingRef.current = false;
+      setIsRendered(false);
+      onClose();
+    }, [onClose]);
 
     const handleClose = useCallback(() => {
-      translateY.value = withTiming(DETAILS_SHEET_HEIGHT, { duration: 160 }, () => {
-        runOnJS(setIsRendered)(false);
-        runOnJS(onClose)();
-      });
-    }, [onClose, translateY]);
+      if (isClosingRef.current) return;
+      isClosingRef.current = true;
+      translateY.value = withTiming(
+        sheetHeight,
+        { duration: 170, easing: Easing.in(Easing.quad) },
+        (finished) => {
+          if (finished) {
+            runOnJS(finishClose)();
+          }
+        }
+      );
+    }, [sheetHeight, translateY, finishClose]);
 
-    // Require clear downward drag and yield to horizontal tab swipes
-    const dragGesture = useMemo(
+    // Smooth vertical sheet drag-to-close on header/stats/tabs area
+    const sheetDragGesture = useMemo(
       () =>
         Gesture.Pan()
-          .activeOffsetY(12)
-          .failOffsetX([-12, 12])
-          .onChange((event) => {
-            if (event.translationY > 0) {
-              translateY.value = event.translationY;
+          .activeOffsetY(6)
+          .onUpdate((e) => {
+            "worklet";
+            if (e.translationY > 0) {
+              translateY.value = e.translationY;
+            } else {
+              translateY.value = e.translationY * 0.12;
             }
           })
-          .onEnd((event) => {
-            if (event.translationY > 60 || event.velocityY > 400) {
+          .onEnd((e) => {
+            "worklet";
+            if (e.translationY > 55 || e.velocityY > 300) {
               runOnJS(handleClose)();
             } else {
-              translateY.value = withTiming(0, { duration: 140 });
+              translateY.value = withTiming(0, {
+                duration: 160,
+                easing: Easing.out(Easing.cubic),
+              });
             }
           }),
       [handleClose, translateY]
     );
 
-    const animatedStyles = useAnimatedStyle(() => ({
-      transform: [{ translateY: translateY.value }],
-    }));
-
-    const horizontalScrollHandler = useAnimatedScrollHandler({
-      onScroll: (event) => {
-        scrollX.value = event.contentOffset.x;
-      },
-    });
-
-    const indicatorAnimatedStyle = useAnimatedStyle(() => {
-      const w = pagerWidthShared.value > 0 ? pagerWidthShared.value : 1;
-      const tabWidth = w / 2;
-      const progress = Math.max(0, Math.min(1, scrollX.value / w));
-      const indicatorWidth = tabWidth * 0.62;
-      const startOffset = (tabWidth - indicatorWidth) / 2;
-      return {
-        width: indicatorWidth,
-        transform: [{ translateX: progress * tabWidth + startOffset }],
-      };
-    });
-
-    const overviewLabelStyle = useAnimatedStyle(() => {
-      const w = pagerWidthShared.value > 0 ? pagerWidthShared.value : 1;
-      const progress = Math.max(0, Math.min(1, scrollX.value / w));
-      return {
-        color: interpolateColor(progress, [0, 1], ["#ffffff", "#9ca3af"]),
-      };
-    });
-
-    const sourceLabelStyle = useAnimatedStyle(() => {
-      const w = pagerWidthShared.value > 0 ? pagerWidthShared.value : 1;
-      const progress = Math.max(0, Math.min(1, scrollX.value / w));
-      return {
-        color: interpolateColor(progress, [0, 1], ["#9ca3af", "#ffffff"]),
-      };
-    });
+    // 120fps pure UI-thread horizontal tab swipe (never fights vertical ScrollViews)
+    const tabSwipeGesture = useMemo(
+      () =>
+        Gesture.Pan()
+          .activeOffsetX([-10, 10])
+          .failOffsetY([-14, 14])
+          .onBegin(() => {
+            "worklet";
+            dragStartProgress.value = tabProgress.value;
+          })
+          .onUpdate((e) => {
+            "worklet";
+            const w = pagerWidthShared.value > 0 ? pagerWidthShared.value : 1;
+            const next = dragStartProgress.value - e.translationX / w;
+            tabProgress.value = Math.max(0, Math.min(1, next));
+          })
+          .onEnd((e) => {
+            "worklet";
+            const shouldGoSource =
+              e.velocityX < -250 ||
+              (Math.abs(e.velocityX) <= 250 && tabProgress.value >= 0.45);
+            const target: 0 | 1 = shouldGoSource ? 1 : 0;
+            tabProgress.value = withTiming(target, {
+              duration: 180,
+              easing: Easing.out(Easing.cubic),
+            });
+            runOnJS(setActiveTab)(target);
+          }),
+      [dragStartProgress, tabProgress, pagerWidthShared]
+    );
 
     const handleTabPress = useCallback(
       (index: 0 | 1) => {
         setActiveTab(index);
-        pagerRef.current?.scrollTo?.({ x: index * pagerWidth, animated: true });
+        tabProgress.value = withTiming(index, {
+          duration: 180,
+          easing: Easing.out(Easing.cubic),
+        });
       },
-      [pagerWidth]
+      [tabProgress]
     );
 
-    const handlePagerMomentumEnd = useCallback(
-      (event: NativeSyntheticEvent<NativeScrollEvent>) => {
-        const x = event.nativeEvent.contentOffset.x;
-        const w = pagerWidth > 0 ? pagerWidth : 1;
-        const nextTab: 0 | 1 = Math.round(x / w) >= 1 ? 1 : 0;
-        setActiveTab(nextTab);
-      },
-      [pagerWidth]
-    );
+    const handlePagerLayout = useCallback((e: LayoutChangeEvent) => {
+      const w = e.nativeEvent.layout.width;
+      if (w > 0) {
+        setPagerWidth((prev) => (Math.abs(w - prev) > 1 ? w : prev));
+      }
+    }, []);
 
-    const handlePagerLayout = useCallback(
-      (width: number) => {
-        if (width > 0 && Math.abs(width - pagerWidth) > 1) {
-          setPagerWidth(width);
-          pagerWidthShared.value = width;
-          pagerRef.current?.scrollTo?.({ x: activeTab * width, animated: false });
-        }
-      },
-      [pagerWidth, pagerWidthShared, activeTab]
-    );
+    const backdropAnimatedStyle = useAnimatedStyle(() => ({
+      opacity: interpolate(
+        translateY.value,
+        [0, sheetHeight],
+        [1, 0],
+        Extrapolation.CLAMP
+      ),
+    }));
+
+    const sheetAnimatedStyle = useAnimatedStyle(() => ({
+      transform: [{ translateY: translateY.value }],
+    }));
+
+    const pagerTrackStyle = useAnimatedStyle(() => ({
+      transform: [{ translateX: -tabProgress.value * pagerWidthShared.value }],
+    }));
+
+    const tabWidth = pagerWidth / 2;
+    const indicatorWidth = tabWidth * 0.58;
+    const indicatorOffset = (tabWidth - indicatorWidth) / 2;
+
+    // GPU-only translateX (width is static, zero Yoga layout thrashing)
+    const indicatorAnimatedStyle = useAnimatedStyle(() => ({
+      transform: [{ translateX: tabProgress.value * (pagerWidthShared.value / 2) + indicatorOffset }],
+    }));
+
+    const overviewLabelStyle = useAnimatedStyle(() => ({
+      color: interpolateColor(tabProgress.value, [0, 1], ["#ffffff", "#9ca3af"]),
+    }));
+
+    const sourceLabelStyle = useAnimatedStyle(() => ({
+      color: interpolateColor(tabProgress.value, [0, 1], ["#9ca3af", "#ffffff"]),
+    }));
 
     const handleOpenLink = useCallback(async (url: string) => {
       try {
@@ -244,9 +296,7 @@ export const ChapterDetailsPanel = memo(
         try {
           const canOpen = await Linking.canOpenURL(url);
           if (canOpen) await Linking.openURL(url);
-        } catch {
-          // Ignore malformed or unopenable URLs
-        }
+        } catch {}
       }
     }, []);
 
@@ -256,24 +306,20 @@ export const ChapterDetailsPanel = memo(
         setCopiedLink(url);
         if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
         copyTimerRef.current = setTimeout(() => setCopiedLink(null), 1600);
-      } catch {
-        // Ignore clipboard failure
-      }
+      } catch {}
     }, []);
 
-    const rawSources = useMemo(() => {
-      const val = book?.sources;
-      return typeof val === "string" ? val.trim() : "";
-    }, [book?.sources]);
-
+    // Lazy regex parsing: only runs when panel is actually rendered
     const sourceLines = useMemo(() => {
-      if (!rawSources) return [];
-      return rawSources
+      if (!isRendered) return [];
+      const raw = typeof book?.sources === "string" ? book.sources.trim() : "";
+      if (!raw) return [];
+      return raw
         .split(/\r?\n/)
         .map((line) => line.trim())
         .filter(Boolean)
         .map((line) => parseSourceLine(line));
-    }, [rawSources]);
+    }, [isRendered, book?.sources]);
 
     if (!isRendered) return null;
 
@@ -315,115 +361,110 @@ export const ChapterDetailsPanel = memo(
 
     return (
       <View style={[StyleSheet.absoluteFillObject, styles.overlayRoot]} pointerEvents="box-none">
-        <TouchableOpacity
-          style={styles.detailsBackdrop}
-          activeOpacity={1}
-          onPress={handleClose}
-        />
-        <GestureDetector gesture={dragGesture}>
-          <Reanimated.View
-            style={[
-              styles.detailsPanel,
-              { paddingBottom: insets.bottom + 20 },
-              animatedStyles,
-            ]}
-          >
-            <View style={styles.dragHandle} />
-            <Text style={styles.panelHeading} numberOfLines={1}>
-              {book?.title || "Chapter Overview"}
-            </Text>
-            <View style={styles.authorRow}>
-              <Text style={styles.authorLabel}>By</Text>
-              <Text style={styles.authorNameVal}>{authorName}</Text>
-            </View>
+        <Reanimated.View style={[styles.detailsBackdrop, backdropAnimatedStyle]}>
+          <Pressable style={StyleSheet.absoluteFillObject} onPress={handleClose} />
+        </Reanimated.View>
 
-            <View style={styles.panelSRow}>
-              <View style={styles.pItem}>
-                <Text style={styles.pVal}>{firstMetricVal}</Text>
-                <Text style={styles.pLabel}>{firstMetricLabel}</Text>
+        <Reanimated.View
+          style={[
+            styles.detailsPanel,
+            { maxHeight: sheetHeight, paddingBottom: insets.bottom + 20 },
+            sheetAnimatedStyle,
+          ]}
+        >
+          {/* DRAGGABLE TOP HEADER + STATS + TABS ZONE (Never fights inner ScrollViews) */}
+          <GestureDetector gesture={sheetDragGesture}>
+            <View>
+              <View style={styles.dragHandleWrap}>
+                <View style={styles.dragHandle} />
               </View>
-              <View style={styles.pDivider} />
-              <View style={styles.pItem}>
-                <Text style={styles.pVal}>{likesCount}</Text>
-                <Text style={styles.pLabel}>Likes</Text>
-              </View>
-              <View style={styles.pDivider} />
-              <View style={styles.pItem}>
-                <Text style={styles.pVal}>{commentsCount}</Text>
-                <Text style={styles.pLabel}>Comments</Text>
-              </View>
-              <View style={styles.pDivider} />
-              <View style={styles.pItem}>
-                <Text style={styles.pVal}>{publishedDate}</Text>
-                <Text style={styles.pLabel}>Published</Text>
-              </View>
-            </View>
 
-            {/* Two-Tab Switcher directly below stats row */}
-            <View style={styles.tabBar}>
-              <Pressable
-                style={styles.tabButton}
-                onPress={() => handleTabPress(0)}
-                accessibilityRole="tab"
-                accessibilityState={{ selected: activeTab === 0 }}
-              >
-                <Reanimated.Text
-                  style={[
-                    styles.tabLabel,
-                    activeTab === 0 && styles.tabLabelActive,
-                    overviewLabelStyle,
-                  ]}
-                >
-                  Overview
-                </Reanimated.Text>
-              </Pressable>
+              <Text style={styles.panelHeading} numberOfLines={1}>
+                {book?.title || "Chapter Overview"}
+              </Text>
+              <View style={styles.authorRow}>
+                <Text style={styles.authorLabel}>By</Text>
+                <Text style={styles.authorNameVal}>{authorName}</Text>
+              </View>
 
-              <Pressable
-                style={styles.tabButton}
-                onPress={() => handleTabPress(1)}
-                accessibilityRole="tab"
-                accessibilityState={{ selected: activeTab === 1 }}
-              >
-                <View style={styles.tabLabelRow}>
-                  <Reanimated.Text
-                    style={[
-                      styles.tabLabel,
-                      activeTab === 1 && styles.tabLabelActive,
-                      sourceLabelStyle,
-                    ]}
-                  >
-                    Source
-                  </Reanimated.Text>
-                  {sourceLines.length > 0 && <View style={styles.sourceDot} />}
+              <View style={styles.panelSRow}>
+                <View style={styles.pItem}>
+                  <Text style={styles.pVal}>{firstMetricVal}</Text>
+                  <Text style={styles.pLabel}>{firstMetricLabel}</Text>
                 </View>
-              </Pressable>
+                <View style={styles.pDivider} />
+                <View style={styles.pItem}>
+                  <Text style={styles.pVal}>{likesCount}</Text>
+                  <Text style={styles.pLabel}>Likes</Text>
+                </View>
+                <View style={styles.pDivider} />
+                <View style={styles.pItem}>
+                  <Text style={styles.pVal}>{commentsCount}</Text>
+                  <Text style={styles.pLabel}>Comments</Text>
+                </View>
+                <View style={styles.pDivider} />
+                <View style={styles.pItem}>
+                  <Text style={styles.pVal}>{publishedDate}</Text>
+                  <Text style={styles.pLabel}>Published</Text>
+                </View>
+              </View>
 
-              <Reanimated.View style={[styles.tabIndicator, indicatorAnimatedStyle]} />
+              {/* Two-Tab Switcher */}
+              <View style={styles.tabBar}>
+                <Pressable
+                  style={styles.tabButton}
+                  onPress={() => handleTabPress(0)}
+                  accessibilityRole="tab"
+                  accessibilityState={{ selected: activeTab === 0 }}
+                >
+                  <Reanimated.Text style={[styles.tabLabel, overviewLabelStyle]}>
+                    Overview
+                  </Reanimated.Text>
+                </Pressable>
+
+                <Pressable
+                  style={styles.tabButton}
+                  onPress={() => handleTabPress(1)}
+                  accessibilityRole="tab"
+                  accessibilityState={{ selected: activeTab === 1 }}
+                >
+                  <View style={styles.tabLabelRow}>
+                    <Reanimated.Text style={[styles.tabLabel, sourceLabelStyle]}>
+                      Source
+                    </Reanimated.Text>
+                    {sourceLines.length > 0 && <View style={styles.sourceDot} />}
+                  </View>
+                </Pressable>
+
+                <Reanimated.View
+                  style={[
+                    styles.tabIndicator,
+                    { width: indicatorWidth },
+                    indicatorAnimatedStyle,
+                  ]}
+                />
+              </View>
             </View>
+          </GestureDetector>
 
-            {/* Smooth Horizontally Swipable Tab Pages */}
+          {/* 120 FPS GPU-DRIVEN HORIZONTAL TAB PAGER */}
+          <GestureDetector gesture={tabSwipeGesture}>
             <View
-              style={styles.pagerWrap}
-              onLayout={(e) => handlePagerLayout(e.nativeEvent.layout.width)}
+              style={[styles.pagerWrap, { height: tabBodyHeight }]}
+              onLayout={handlePagerLayout}
             >
-              <Reanimated.ScrollView
-                ref={pagerRef}
-                horizontal
-                pagingEnabled
-                bounces={false}
-                nestedScrollEnabled
-                directionalLockEnabled
-                showsHorizontalScrollIndicator={false}
-                scrollEventThrottle={16}
-                onScroll={horizontalScrollHandler}
-                onMomentumScrollEnd={handlePagerMomentumEnd}
+              <Reanimated.View
+                style={[
+                  styles.pagerTrack,
+                  { width: pagerWidth * 2, height: tabBodyHeight },
+                  pagerTrackStyle,
+                ]}
               >
                 {/* Page 0: Overview */}
                 <ScrollView
-                  style={[styles.tabPage, { width: pagerWidth }]}
+                  style={{ width: pagerWidth, height: tabBodyHeight }}
                   contentContainerStyle={styles.tabPageContent}
                   showsVerticalScrollIndicator={false}
-                  nestedScrollEnabled
                 >
                   <Text style={styles.descTitle}>About this Chapter</Text>
                   <Text style={styles.panelDescription}>{descriptionText}</Text>
@@ -431,10 +472,9 @@ export const ChapterDetailsPanel = memo(
 
                 {/* Page 1: Source */}
                 <ScrollView
-                  style={[styles.tabPage, { width: pagerWidth }]}
+                  style={{ width: pagerWidth, height: tabBodyHeight }}
                   contentContainerStyle={styles.tabPageContent}
                   showsVerticalScrollIndicator={false}
-                  nestedScrollEnabled
                 >
                   <View style={styles.sourceHeaderRow}>
                     <Text style={styles.descTitle}>Sources & References</Text>
@@ -471,10 +511,10 @@ export const ChapterDetailsPanel = memo(
                     </View>
                   )}
                 </ScrollView>
-              </Reanimated.ScrollView>
+              </Reanimated.View>
             </View>
-          </Reanimated.View>
-        </GestureDetector>
+          </GestureDetector>
+        </Reanimated.View>
       </View>
     );
   }
@@ -498,33 +538,33 @@ const styles = StyleSheet.create({
     bottom: 0,
     left: 0,
     right: 0,
-    maxHeight: DETAILS_SHEET_HEIGHT,
     backgroundColor: "rgba(18, 18, 24, 0.98)",
     borderTopLeftRadius: 24,
     borderTopRightRadius: 24,
     paddingHorizontal: 20,
-    paddingTop: 24,
+    paddingTop: 10,
     borderTopWidth: 1,
     borderTopColor: "rgba(255, 255, 255, 0.12)",
     elevation: 10000,
     zIndex: 10000,
   },
+  dragHandleWrap: {
+    alignItems: "center",
+    paddingTop: 2,
+    paddingBottom: 12,
+  },
   dragHandle: {
     width: 40,
-    height: 5,
-    backgroundColor: "rgba(255, 255, 255, 0.25)",
+    height: 4.5,
+    backgroundColor: "rgba(255, 255, 255, 0.28)",
     borderRadius: 10,
-    alignSelf: "center",
-    position: "absolute",
-    top: 10,
   },
   panelHeading: {
     fontSize: 18,
     fontWeight: "700",
     color: "#ffffff",
     textAlign: "center",
-    marginTop: 6,
-    marginBottom: 8,
+    marginBottom: 6,
   },
   authorRow: {
     flexDirection: "row",
@@ -576,11 +616,8 @@ const styles = StyleSheet.create({
   },
   tabLabel: {
     fontSize: 13,
-    fontWeight: "600",
-    letterSpacing: 0.3,
-  },
-  tabLabelActive: {
     fontWeight: "700",
+    letterSpacing: 0.3,
   },
   sourceDot: {
     width: 6,
@@ -597,11 +634,11 @@ const styles = StyleSheet.create({
     backgroundColor: "#00D2B4",
   },
   pagerWrap: {
-    height: TAB_BODY_HEIGHT,
     width: "100%",
+    overflow: "hidden",
   },
-  tabPage: {
-    height: TAB_BODY_HEIGHT,
+  pagerTrack: {
+    flexDirection: "row",
   },
   tabPageContent: {
     paddingBottom: 16,

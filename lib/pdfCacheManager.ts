@@ -4,8 +4,15 @@ import { getActiveUserId } from "./downloadManager";
 
 const PDF_CACHE_DIR = `${FileSystem.cacheDirectory || ""}pdf_cache/`;
 const PDF_CACHE_INDEX_KEY = "@readapt_pdf_cache_index_v1";
+const PDF_CANVAS_THEME_KEY = "pdf_canvas_theme";
+const PDF_DIM_OPACITY_KEY = "pdf_dim_opacity";
 const MAX_PDF_CACHE_BYTES = 250 * 1024 * 1024; // 250MB bounded LRU cache
 const MIN_VALID_PDF_BYTES = 512;
+
+export type CachedCanvasTheme = "light" | "dim" | "dark";
+let ramCanvasTheme: CachedCanvasTheme | null = null;
+let ramDimOpacity: number | null = null;
+const ramVerifiedUris = new Map<string, number>();
 
 export interface PdfCacheEntry {
   cacheKey: string;
@@ -64,15 +71,28 @@ const safeBase64Decode = (b64: string): string => {
  * 3. Tail bytes [size-1024..size] contain "%%EOF" to catch truncated downloads
  */
 export const verifyPdfFileIntegrity = async (
-  fileUri: string
+  fileUri: string,
+  skipTailCheckIfRamVerified = true
 ): Promise<{ valid: boolean; uri: string; size: number }> => {
   try {
     if (!fileUri) return { valid: false, uri: fileUri, size: 0 };
     const info = await FileSystem.getInfoAsync(fileUri);
-    if (!info.exists) return { valid: false, uri: fileUri, size: 0 };
+    if (!info.exists) {
+      ramVerifiedUris.delete(fileUri);
+      return { valid: false, uri: fileUri, size: 0 };
+    }
     const size = "size" in info ? Number(info.size || 0) : 0;
     if (size <= MIN_VALID_PDF_BYTES) {
+      ramVerifiedUris.delete(info.uri);
       return { valid: false, uri: info.uri, size };
+    }
+
+    // Fast path: already header+EOF verified in this app session with matching byte length
+    if (
+      skipTailCheckIfRamVerified &&
+      (ramVerifiedUris.get(info.uri) === size || ramVerifiedUris.get(fileUri) === size)
+    ) {
+      return { valid: true, uri: info.uri, size };
     }
 
     const headerB64 = await FileSystem.readAsStringAsync(info.uri, {
@@ -97,6 +117,7 @@ export const verifyPdfFileIntegrity = async (
       return { valid: false, uri: info.uri, size };
     }
 
+    ramVerifiedUris.set(info.uri, size);
     return { valid: true, uri: info.uri, size };
   } catch {
     return { valid: false, uri: fileUri, size: 0 };
@@ -204,6 +225,57 @@ const buildUserCacheKey = (userId: string, chapterId: string) =>
   `${userId}::${chapterId}`;
 
 export const PdfCacheManager = {
+  getCachedThemeSync(): CachedCanvasTheme {
+    return ramCanvasTheme || "light";
+  },
+
+  async loadCachedTheme(): Promise<CachedCanvasTheme> {
+    if (ramCanvasTheme) return ramCanvasTheme;
+    try {
+      const saved = await AsyncStorage.getItem(PDF_CANVAS_THEME_KEY);
+      if (saved === "light" || saved === "dim" || saved === "dark") {
+        ramCanvasTheme = saved;
+        return saved;
+      }
+    } catch {}
+    return "light";
+  },
+
+  setCachedTheme(theme: CachedCanvasTheme): void {
+    ramCanvasTheme = theme;
+    AsyncStorage.setItem(PDF_CANVAS_THEME_KEY, theme).catch(() => {});
+  },
+
+  getCachedDimOpacitySync(): number {
+    return ramDimOpacity ?? 0.28;
+  },
+
+  async loadCachedDimOpacity(): Promise<number> {
+    if (ramDimOpacity !== null) return ramDimOpacity;
+    try {
+      const raw = await AsyncStorage.getItem(PDF_DIM_OPACITY_KEY);
+      if (raw !== null) {
+        const parsed = Number(raw);
+        if (Number.isFinite(parsed)) {
+          ramDimOpacity = Math.max(0.1, Math.min(0.72, parsed));
+          return ramDimOpacity;
+        }
+      }
+    } catch {}
+    return 0.28;
+  },
+
+  setCachedDimOpacity(opacity: number): void {
+    const clamped = Math.max(0.1, Math.min(0.72, opacity));
+    ramDimOpacity = clamped;
+    AsyncStorage.setItem(PDF_DIM_OPACITY_KEY, String(clamped)).catch(() => {});
+  },
+
+  setRamUriByChapterSync(userId: string, chapterId: string, uri: string): void {
+    if (!chapterId || !uri) return;
+    ramUriMap.set(buildUserCacheKey(userId || "guest", chapterId), uri);
+  },
+
   getRamUri(userId: string, chapterId: string): string | null {
     return ramUriMap.get(buildUserCacheKey(userId, chapterId)) || null;
   },
@@ -355,7 +427,7 @@ export const PdfCacheManager = {
           (res as any)?.headers?.["Content-Length"];
         const expectedLen = expectedLenRaw ? Number(expectedLenRaw) : 0;
 
-        const check = await verifyPdfFileIntegrity(res.uri);
+        const check = await verifyPdfFileIntegrity(res.uri, false);
         const lengthMismatch =
           expectedLen > 0 && check.size < expectedLen * 0.98;
 
@@ -430,3 +502,8 @@ export const PdfCacheManager = {
     await flushIndex();
   },
 };
+
+setTimeout(() => {
+  void PdfCacheManager.loadCachedTheme();
+  void PdfCacheManager.loadCachedDimOpacity();
+}, 0);

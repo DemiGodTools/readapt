@@ -11,6 +11,7 @@ import { useNavigation } from "@react-navigation/native";
 import { RootStackParamList } from "../nav/MainNavigation";
 import CachedImage from "./CachedImage";
 import { NativeStackNavigationProp } from "@react-navigation/native-stack";
+import { safeNavigate } from "../../lib/safeNav";
 import Animated, {
   useSharedValue,
   useAnimatedStyle,
@@ -18,6 +19,8 @@ import Animated, {
   Easing,
 } from "react-native-reanimated";
 import pallete from "../../lib/Colors";
+import { useUser } from "../../hooks/useUser";
+import { checkAndOpenSeriesGateIfBlocked } from "../../lib/seriesAccessGuard";
 
 const { width } = Dimensions.get("window");
 
@@ -32,6 +35,7 @@ type Props = {
   media?: string;
   learWidth?: number;
   fileSize?: string;
+  series?: any;
 };
 
 type NavigationProp = NativeStackNavigationProp<RootStackParamList>;
@@ -39,18 +43,18 @@ type NavigationProp = NativeStackNavigationProp<RootStackParamList>;
 const toSeconds = (val: any): number => {
   if (val === undefined || val === null) return 0;
   if (typeof val === "number") {
-    return val > 10000 ? Math.floor(val / 1000) : Math.floor(val);
+    return isNaN(val) || val <= 0 ? 0 : Math.floor(val);
   }
   const str = String(val).trim();
   if (!str) return 0;
   if (str.includes(":")) {
     const parts = str.split(":").map((p) => parseFloat(p) || 0);
-    if (parts.length === 2) return parts[0] * 60 + parts[1];
-    if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+    if (parts.length === 2) return Math.floor(parts[0] * 60 + parts[1]);
+    if (parts.length === 3) return Math.floor(parts[0] * 3600 + parts[1] * 60 + parts[2]);
   }
   const n = parseFloat(str);
   if (isNaN(n) || n <= 0) return 0;
-  return n > 10000 ? Math.floor(n / 1000) : Math.floor(n);
+  return Math.floor(n);
 };
 
 const formatClock = (sec: number): string => {
@@ -77,8 +81,10 @@ const Contentprogress: React.FC<Props> = memo(
     media,
     learWidth,
     fileSize,
+    series,
   }) => {
     const navigation = useNavigation<NavigationProp>();
+    const { user } = useUser();
 
     const scaleAnim = useSharedValue(1);
     const progressFillAnim = useSharedValue(0);
@@ -153,8 +159,12 @@ const Contentprogress: React.FC<Props> = memo(
     const handlePress = () => {
       if (!id) return;
 
+      if (checkAndOpenSeriesGateIfBlocked({ _id: id, title, series }, user?.joinedSeries)) {
+        return;
+      }
+
       if (isAudio) {
-        (navigation as any).navigate("AudioRdr", {
+        safeNavigate(navigation, "AudioRdr", {
           bookId: id,
           seekTime: currentSec,
           initialBookData: {
@@ -169,7 +179,7 @@ const Contentprogress: React.FC<Props> = memo(
           },
         });
       } else {
-        (navigation as any).navigate("ReadBook", {
+        safeNavigate(navigation, "ReadBook", {
           bookId: id,
           page: targetPage,
           initialPage: targetPage,

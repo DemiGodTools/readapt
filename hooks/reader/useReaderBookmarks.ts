@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo } from "react";
+import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as Haptics from "expo-haptics";
 import { BookmarkItem } from "../../types/Reader";
@@ -12,26 +12,39 @@ export const useReaderBookmarks = (
   currentPage: number
 ) => {
   const [bookmarks, setBookmarks] = useState<BookmarkItem[]>([]);
+  const bookmarksRef = useRef<BookmarkItem[]>([]);
+  bookmarksRef.current = bookmarks;
 
   useEffect(() => {
     if (!chapterId) {
+      bookmarksRef.current = [];
       setBookmarks([]);
       return;
     }
     let active = true;
     AsyncStorage.getItem(getBookmarksKey(userId, chapterId))
       .then((raw) => {
-        if (!active || !raw) return;
+        if (!active) return;
+        if (!raw) {
+          bookmarksRef.current = [];
+          setBookmarks([]);
+          return;
+        }
         const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) {
-          setBookmarks(
-            parsed
+        const cleaned = Array.isArray(parsed)
+          ? parsed
               .filter((b) => b && Number.isFinite(Number(b.page)))
               .sort((a, b) => a.page - b.page)
-          );
-        }
+          : [];
+        bookmarksRef.current = cleaned;
+        setBookmarks(cleaned);
       })
-      .catch(() => {});
+      .catch(() => {
+        if (active) {
+          bookmarksRef.current = [];
+          setBookmarks([]);
+        }
+      });
     return () => {
       active = false;
     };
@@ -46,19 +59,19 @@ export const useReaderBookmarks = (
     (pageToToggle: number = currentPage) => {
       if (!chapterId || pageToToggle < 1) return;
       void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
-      setBookmarks((prev) => {
-        const exists = prev.some((b) => b.page === pageToToggle);
-        const next = exists
-          ? prev.filter((b) => b.page !== pageToToggle)
-          : [...prev, { page: pageToToggle, createdAt: Date.now() }].sort(
-              (a, b) => a.page - b.page
-            );
-        AsyncStorage.setItem(
-          getBookmarksKey(userId, chapterId),
-          JSON.stringify(next)
-        ).catch(() => {});
-        return next;
-      });
+      const prev = bookmarksRef.current;
+      const exists = prev.some((b) => b.page === pageToToggle);
+      const next = exists
+        ? prev.filter((b) => b.page !== pageToToggle)
+        : [...prev, { page: pageToToggle, createdAt: Date.now() }].sort(
+            (a, b) => a.page - b.page
+          );
+      bookmarksRef.current = next;
+      setBookmarks(next);
+      AsyncStorage.setItem(
+        getBookmarksKey(userId, chapterId),
+        JSON.stringify(next)
+      ).catch(() => {});
     },
     [chapterId, currentPage, userId]
   );
@@ -66,14 +79,13 @@ export const useReaderBookmarks = (
   const removeBookmark = useCallback(
     (page: number) => {
       if (!chapterId) return;
-      setBookmarks((prev) => {
-        const next = prev.filter((b) => b.page !== page);
-        AsyncStorage.setItem(
-          getBookmarksKey(userId, chapterId),
-          JSON.stringify(next)
-        ).catch(() => {});
-        return next;
-      });
+      const next = bookmarksRef.current.filter((b) => b.page !== page);
+      bookmarksRef.current = next;
+      setBookmarks(next);
+      AsyncStorage.setItem(
+        getBookmarksKey(userId, chapterId),
+        JSON.stringify(next)
+      ).catch(() => {});
     },
     [chapterId, userId]
   );

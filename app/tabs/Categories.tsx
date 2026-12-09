@@ -1,19 +1,23 @@
-import React, { useEffect, useState, useCallback, useMemo, useRef, memo } from "react";
+import React, {
+  useEffect,
+  useState,
+  useCallback,
+  useMemo,
+  useRef,
+  memo,
+} from "react";
 import {
   View,
   Text,
   StyleSheet,
+  FlatList,
   ScrollView,
   TouchableOpacity,
   Pressable,
   RefreshControl,
-  Dimensions,
   Vibration,
-  Animated,
-  LayoutAnimation,
   Platform,
-  UIManager,
-  Easing,
+  LayoutChangeEvent,
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { LinearGradient } from "expo-linear-gradient";
@@ -22,6 +26,15 @@ import { useNavigation } from "@react-navigation/native";
 import { NativeStackNavigationProp } from "@react-navigation/native-stack";
 import Svg, { Path } from "react-native-svg";
 import { createShimmerPlaceholder } from "react-native-shimmer-placeholder";
+import Animated, {
+  useSharedValue,
+  useAnimatedStyle,
+  withTiming,
+  Easing,
+  interpolate,
+  Extrapolation,
+  runOnJS,
+} from "react-native-reanimated";
 
 import { api, ROOT_API_BASE } from "../../lib/api";
 import CachedImage, {
@@ -30,254 +43,391 @@ import CachedImage, {
 } from "../../components/props/CachedImage";
 import { ICategory, ISubCategory } from "../../types/Category";
 import { RootStackParamList } from "../../components/nav/MainNavigation";
+import { useNetworkStatus } from "../../hooks/useNetwork";
 import pallete from "../../lib/Colors";
-
-// LayoutAnimation experimental flag disabled to maintain 60-120 FPS on Android
-
 
 const Shimmer = createShimmerPlaceholder(LinearGradient);
 const CACHE_KEY = "@cached_categories_tree";
+const GUTTER = 18;
+
+const SURFACE_BG = pallete.bgmain;
+const SURFACE_CARD = "#131722";
+const SURFACE_INSET = "#0f131d";
+const SURFACE_SUBTLE = "rgba(255, 255, 255, 0.05)";
+const BORDER_SUBTLE = "rgba(255, 255, 255, 0.08)";
+const BORDER_HAIRLINE = "rgba(255, 255, 255, 0.06)";
+const ACCENT_BLUE = "#38bdf8";
+const SHIMMER_COLORS = ["#161b28", "#202738", "#161b28"];
+
+const ESTIMATED_POPULATED_BODY_HEIGHT = 236;
+const ESTIMATED_EMPTY_BODY_HEIGHT = 172;
 
 type NavigationProp = NativeStackNavigationProp<RootStackParamList>;
 
-// Clean, bouncy-free LayoutAnimation preset
-const smoothExpandAnim = {
-  duration: 300,
-  create: {
-    type: LayoutAnimation.Types.easeInEaseOut,
-    property: LayoutAnimation.Properties.opacity,
-  },
-  update: {
-    type: LayoutAnimation.Types.easeInEaseOut,
-  },
-  delete: {
-    type: LayoutAnimation.Types.easeInEaseOut,
-    property: LayoutAnimation.Properties.opacity,
-  },
-};
+const ChevronDownIcon = memo(() => (
+  <Svg width={16} height={16} viewBox="0 0 24 24" fill="none">
+    <Path
+      d="M6 9L12 15L18 9"
+      stroke={ACCENT_BLUE}
+      strokeWidth={2.4}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  </Svg>
+));
 
-const CategoryCard = memo(({ 
-  category, 
-  isExpanded, 
-  onToggleExpand, 
-  onSubCategoryPress,
-  priority = "normal",
-}: { 
-  category: ICategory; 
-  isExpanded: boolean; 
-  onToggleExpand: (category: ICategory) => void; 
-  onSubCategoryPress: (category: ICategory, sub: ISubCategory) => void;
-  priority?: "low" | "normal" | "high";
-}) => {
-  const subCats = category.subCategories || [];
-  
-  // Only animate the rotation manually (LayoutAnimation handles the rest)
-  const rotateAnim = useRef(new Animated.Value(isExpanded ? 1 : 0)).current;
+const ChevronRightSmallIcon = memo(() => (
+  <Svg width={12} height={12} viewBox="0 0 24 24" fill="none">
+    <Path
+      d="M9 18L15 12L9 6"
+      stroke={ACCENT_BLUE}
+      strokeWidth={2.2}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  </Svg>
+));
 
-  const categoryImageUrl = isRenderableUrl(category.image) ? category.image : null;
+const EmptyFolderIcon = memo(() => (
+  <Svg
+    width={24}
+    height={24}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="#64748b"
+    strokeWidth={1.75}
+    strokeLinecap="round"
+    strokeLinejoin="round"
+  >
+    <Path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+    <Path d="M9 14l6-6" stroke="#64748b" strokeWidth={1.5} />
+  </Svg>
+));
 
-  // Chevron Rotation
-  useEffect(() => {
-    // Smooth bezier curve guarantees no bounce/spring
-    const smoothEasing = Easing.bezier(0.4, 0.0, 0.2, 1);
+const SubCatItemSeparator = memo(() => <View style={{ width: 12 }} />);
+const CardListSeparator = memo(() => <View style={{ height: 18 }} />);
 
-    Animated.timing(rotateAnim, {
-      toValue: isExpanded ? 1 : 0,
-      duration: 300,
-      easing: smoothEasing,
-      useNativeDriver: true,
-    }).start();
-  }, [isExpanded, rotateAnim]);
+const SubCategoryCardItem = memo(
+  ({
+    category,
+    sub,
+    onPress,
+  }: {
+    category: ICategory;
+    sub: ISubCategory;
+    onPress: (category: ICategory, sub: ISubCategory) => void;
+  }) => {
+    const handlePress = useCallback(() => {
+      onPress(category, sub);
+    }, [category, sub, onPress]);
 
-  const rotate = rotateAnim.interpolate({
-    inputRange: [0, 1],
-    outputRange: ["0deg", "180deg"],
-  });
-
-  return (
-    <View style={styles.cardContainer}>
-      <Pressable
-        style={styles.card}
-        android_ripple={{ color: "rgba(255,255,255,0.06)" }}
-        onPressIn={() => prefetchImages(subCats.map((sub) => sub.image))}
-        onPress={() => onToggleExpand(category)}>
-        <CachedImage
-          uri={categoryImageUrl}
-          label={category.name}
-          style={styles.cardImage}
-          priority={priority}
-          letterSize={64}
-        />
-
-        <LinearGradient
-          colors={[
-            "rgba(10, 6, 20, 0.15)",
-            "rgba(10, 6, 20, 0.75)",
-            "rgba(10, 6, 20, 0.98)",
-          ]}
-          style={styles.gradientOverlay}
-        />
-
-        <View style={styles.cardBody}>
-          <View style={styles.topMetaRow}>
-            <View style={styles.subCatCountBadge}>
-              <Text style={styles.subCatCountBadgeText}>
-                {subCats.length}{" "}
-                {subCats.length === 1 ? "SUB-CATEGORY" : "SUB-CATEGORIES"}
-              </Text>
-            </View>
-          </View>
-
-          <Text style={styles.categoryName} numberOfLines={2}>
-            {category.name}
-          </Text>
-
-          {category.description ? (
-            <Text style={styles.categoryDesc} numberOfLines={2}>
-              {category.description}
+    return (
+      <TouchableOpacity
+        style={styles.subCatCard169}
+        activeOpacity={0.82}
+        onPress={handlePress}
+      >
+        <View style={styles.subCatImageWrapper}>
+          <CachedImage
+            uri={isRenderableUrl(sub.image) ? sub.image : null}
+            label={sub.name}
+            style={styles.subCatImage169}
+            letterSize={34}
+          />
+          <LinearGradient
+            colors={["transparent", "rgba(9, 11, 16, 0.78)"]}
+            style={StyleSheet.absoluteFillObject}
+          />
+          <View style={styles.subCatPillBadge}>
+            <Text style={styles.subCatPillBadgeText}>
+              {sub.counts?.total || 0} ITEMS
             </Text>
-          ) : null}
-
-          <View style={styles.actionRow}>
-            <View style={{ flex: 1 }} />
-            <View style={styles.expandIconBtn}>
-              <Animated.View style={{ transform: [{ rotate }] }}>
-                <Svg width={16} height={16} viewBox="0 0 24 24" fill="none">
-                  <Path
-                    d="M6 9L12 15L18 9"
-                    stroke="#2dd4bf"
-                    strokeWidth={2.5}
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  />
-                </Svg>
-              </Animated.View>
-            </View>
           </View>
         </View>
-      </Pressable>
+        <View style={styles.subCatCardInfo}>
+          <Text style={styles.subCatCardTitle} numberOfLines={1}>
+            {sub.name}
+          </Text>
+          <View style={styles.subCatViewRow}>
+            <Text style={styles.subCatViewText}>Explore</Text>
+            <ChevronRightSmallIcon />
+          </View>
+        </View>
+      </TouchableOpacity>
+    );
+  }
+);
 
-      {/* Expanded Accordion Body */}
-      {isExpanded && (
-        <View style={styles.subCatSection}>
-          
-          {/* Deep static glassmorphic gradient overlay */}
-          <LinearGradient
-            colors={["rgba(16, 12, 30, 0.75)", "rgba(12, 8, 24, 0.98)"]}
-            style={StyleSheet.absoluteFillObject}
-            pointerEvents="none"
+const CategoryCard = memo(
+  ({
+    category,
+    isExpanded,
+    onToggleExpand,
+    onSubCategoryPress,
+    priority = "normal",
+  }: {
+    category: ICategory;
+    isExpanded: boolean;
+    onToggleExpand: (category: ICategory) => void;
+    onSubCategoryPress: (category: ICategory, sub: ISubCategory) => void;
+    priority?: "low" | "normal" | "high";
+  }) => {
+    const subCats = category.subCategories || [];
+    const hasSubCats = subCats.length > 0;
+    const categoryImageUrl = isRenderableUrl(category.image)
+      ? category.image
+      : null;
+
+    const [shouldRenderBody, setShouldRenderBody] = useState(isExpanded);
+    const progress = useSharedValue(isExpanded ? 1 : 0);
+    const bodyHeight = useSharedValue(
+      hasSubCats ? ESTIMATED_POPULATED_BODY_HEIGHT : ESTIMATED_EMPTY_BODY_HEIGHT
+    );
+
+    useEffect(() => {
+      if (isExpanded) {
+        setShouldRenderBody(true);
+        progress.value = withTiming(1, {
+          duration: 240,
+          easing: Easing.out(Easing.cubic),
+        });
+      } else {
+        progress.value = withTiming(
+          0,
+          {
+            duration: 200,
+            easing: Easing.in(Easing.cubic),
+          },
+          (finished) => {
+            if (finished) {
+              runOnJS(setShouldRenderBody)(false);
+            }
+          }
+        );
+      }
+    }, [isExpanded, progress]);
+
+    const handleBodyLayout = useCallback(
+      (e: LayoutChangeEvent) => {
+        const h = e.nativeEvent.layout.height;
+        if (h > 0) {
+          bodyHeight.value = h;
+        }
+      },
+      [bodyHeight]
+    );
+
+    const chevronAnimatedStyle = useAnimatedStyle(() => ({
+      transform: [
+        {
+          rotate: `${interpolate(
+            progress.value,
+            [0, 1],
+            [0, 180],
+            Extrapolation.CLAMP
+          )}deg`,
+        },
+      ],
+    }));
+
+    const accordionAnimatedStyle = useAnimatedStyle(() => ({
+      height: progress.value * bodyHeight.value,
+      opacity: interpolate(
+        progress.value,
+        [0, 0.25, 1],
+        [0, 0.5, 1],
+        Extrapolation.CLAMP
+      ),
+    }));
+
+    const handleCardPress = useCallback(() => {
+      onToggleExpand(category);
+    }, [category, onToggleExpand]);
+
+    const renderSubCatItem = useCallback(
+      ({ item }: { item: ISubCategory }) => (
+        <SubCategoryCardItem
+          category={category}
+          sub={item}
+          onPress={onSubCategoryPress}
+        />
+      ),
+      [category, onSubCategoryPress]
+    );
+
+    const subCatKeyExtractor = useCallback(
+      (item: ISubCategory, idx: number) => String(item._id || idx),
+      []
+    );
+
+    return (
+      <View style={styles.cardContainer}>
+        <Pressable
+          style={styles.card}
+          android_ripple={{ color: "rgba(255, 255, 255, 0.06)" }}
+          onPress={handleCardPress}
+        >
+          <CachedImage
+            uri={categoryImageUrl}
+            label={category.name}
+            style={styles.cardImage}
+            priority={priority}
+            letterSize={64}
           />
 
-          <View style={styles.subCatSectionHeader}>
-            <Text style={styles.subCatHeading}>SUB-CATEGORIES</Text>
-            <Text style={styles.subCatCountLabel}>
-              {subCats.length} {subCats.length === 1 ? "topic" : "topics"}
-            </Text>
-          </View>
+          <LinearGradient
+            colors={[
+              "rgba(9, 11, 16, 0.14)",
+              "rgba(9, 11, 16, 0.72)",
+              "rgba(15, 19, 29, 0.96)",
+            ]}
+            locations={[0, 0.55, 1]}
+            style={styles.gradientOverlay}
+          />
 
-          {subCats.length > 0 ? (
-            <ScrollView
-              horizontal
-              showsHorizontalScrollIndicator={false}
-              scrollEventThrottle={16}
-              contentContainerStyle={styles.subCatScroll}>
-              {subCats.map((sub: ISubCategory) => {
-                return (
-                  <TouchableOpacity
-                    key={sub._id}
-                    style={styles.subCatCard169}
-                    activeOpacity={0.85}
-                    onPress={() => onSubCategoryPress(category, sub)}>
-                    <View style={styles.subCatImageWrapper}>
-                      <CachedImage
-                        uri={isRenderableUrl(sub.image) ? sub.image : null}
-                        label={sub.name}
-                        style={styles.subCatImage169}
-                        letterSize={34}
-                      />
-                      <LinearGradient
-                        colors={["transparent", "rgba(10, 6, 20, 0.75)"]}
-                        style={StyleSheet.absoluteFillObject}
-                      />
-                      <View style={styles.subCatPillBadge}>
-                        <Text style={styles.subCatPillBadgeText}>
-                          {sub.counts?.total || 0} ITEMS
-                        </Text>
-                      </View>
-                    </View>
-                    <View style={styles.subCatCardInfo}>
-                      <Text style={styles.subCatCardTitle} numberOfLines={1}>
-                        {sub.name}
-                      </Text>
-                      <View style={styles.subCatViewRow}>
-                        <Text style={styles.subCatViewText}>Explore</Text>
-                        <Svg width={12} height={12} viewBox="0 0 24 24" fill="none">
-                          <Path
-                            d="M9 18L15 12L9 6"
-                            stroke="#2dd4bf"
-                            strokeWidth={2}
-                            strokeLinecap="round"
-                            strokeLinejoin="round"
-                          />
-                        </Svg>
-                      </View>
-                    </View>
-                  </TouchableOpacity>
-                );
-              })}
-            </ScrollView>
-          ) : (
-            <View style={styles.emptySubCatState}>
-              <View style={styles.grayscaleIconContainer}>
-                <Svg
-                  width={26}
-                  height={26}
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="#64748b"
-                  strokeWidth={1.75}
-                  strokeLinecap="round"
-                  strokeLinejoin="round">
-                  <Path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
-                  <Path d="M9 14l6-6" stroke="#64748b" strokeWidth={1.5} />
-                </Svg>
+          <View style={styles.cardBody}>
+            <View style={styles.topMetaRow}>
+              <View style={styles.subCatCountBadge}>
+                <Text style={styles.subCatCountBadgeText}>
+                  {subCats.length}{" "}
+                  {subCats.length === 1 ? "SUB-CATEGORY" : "SUB-CATEGORIES"}
+                </Text>
               </View>
-              <Text style={styles.emptySubCatTitle}>
-                No Sub-categories Available
-              </Text>
-              <Text style={styles.emptySubCatSubtitle}>
-                All content in this category is directly available
-              </Text>
             </View>
-          )}
-        </View>
-      )}
-    </View>
-  );
-});
 
-const augmentCategoryCounts = (cats: ICategory[], feedSeries: any[]): ICategory[] => {
-  if (!Array.isArray(cats) || !Array.isArray(feedSeries) || feedSeries.length === 0) {
+            <View style={styles.titleActionRow}>
+              <View style={styles.titleTextCol}>
+                <Text style={styles.categoryName} numberOfLines={2}>
+                  {category.name}
+                </Text>
+                {category.description ? (
+                  <Text style={styles.categoryDesc} numberOfLines={2}>
+                    {category.description}
+                  </Text>
+                ) : null}
+              </View>
+
+              <View
+                style={[
+                  styles.expandIconBtn,
+                  isExpanded && styles.expandIconBtnActive,
+                ]}
+              >
+                <Animated.View style={chevronAnimatedStyle}>
+                  <ChevronDownIcon />
+                </Animated.View>
+              </View>
+            </View>
+          </View>
+        </Pressable>
+
+        {shouldRenderBody && (
+          <Animated.View style={[styles.accordionClip, accordionAnimatedStyle]}>
+            <View
+              style={styles.subCatSection}
+              onLayout={handleBodyLayout}
+            >
+              <View style={styles.subCatSectionHeader}>
+                <Text style={styles.subCatHeading}>SUB-CATEGORIES</Text>
+                <Text style={styles.subCatCountLabel}>
+                  {subCats.length} {subCats.length === 1 ? "topic" : "topics"}
+                </Text>
+              </View>
+
+              {hasSubCats ? (
+                <FlatList
+                  data={subCats}
+                  renderItem={renderSubCatItem}
+                  keyExtractor={subCatKeyExtractor}
+                  horizontal
+                  showsHorizontalScrollIndicator={false}
+                  overScrollMode="never"
+                  ItemSeparatorComponent={SubCatItemSeparator}
+                  contentContainerStyle={styles.subCatScroll}
+                  initialNumToRender={3}
+                  maxToRenderPerBatch={3}
+                  windowSize={3}
+                  removeClippedSubviews={Platform.OS === "android"}
+                />
+              ) : (
+                <View style={styles.emptySubCatState}>
+                  <View style={styles.grayscaleIconContainer}>
+                    <EmptyFolderIcon />
+                  </View>
+                  <Text style={styles.emptySubCatTitle}>
+                    No Sub-categories Available
+                  </Text>
+                  <Text style={styles.emptySubCatSubtitle}>
+                    All content in this category is directly available
+                  </Text>
+                </View>
+              )}
+            </View>
+          </Animated.View>
+        )}
+      </View>
+    );
+  }
+);
+
+const augmentCategoryCounts = (
+  cats: ICategory[],
+  feedSeries: any[]
+): ICategory[] => {
+  if (
+    !Array.isArray(cats) ||
+    !Array.isArray(feedSeries) ||
+    feedSeries.length === 0
+  ) {
     return cats;
+  }
+
+  const seriesBySubId = new Map<string, Set<string>>();
+  const seriesBySubName = new Map<string, Set<string>>();
+
+  for (let i = 0; i < feedSeries.length; i++) {
+    const s = feedSeries[i];
+    const sid = String(s?._id || s?.id || i);
+    const sSubId = String(
+      s?.subCategory?._id || s?.subCategory || s?.subCategoryId || ""
+    ).trim();
+    const sSubName = String(s?.subCategory?.name || "").trim().toLowerCase();
+
+    if (sSubId) {
+      let bucket = seriesBySubId.get(sSubId);
+      if (!bucket) {
+        bucket = new Set();
+        seriesBySubId.set(sSubId, bucket);
+      }
+      bucket.add(sid);
+    }
+    if (sSubName) {
+      let bucket = seriesBySubName.get(sSubName);
+      if (!bucket) {
+        bucket = new Set();
+        seriesBySubName.set(sSubName, bucket);
+      }
+      bucket.add(sid);
+    }
   }
 
   return cats.map((cat) => {
     let catTotalExtra = 0;
-    const catId = String(cat._id || "");
 
     const augmentedSubCats = (cat.subCategories || []).map((sub) => {
-      const subId = String(sub._id || "");
+      const subId = String(sub._id || "").trim();
       const subName = (sub.name || "").trim().toLowerCase();
 
-      const matchingSeries = feedSeries.filter((s: any) => {
-        const sSubId = String(s?.subCategory?._id || s?.subCategory || s?.subCategoryId || "");
-        const sSubName = (s?.subCategory?.name || "").trim().toLowerCase();
-        return (subId && sSubId === subId) || (subName && sSubName === subName);
-      });
+      const matchedIds = new Set<string>();
+      const idMatches = subId ? seriesBySubId.get(subId) : undefined;
+      const nameMatches = subName ? seriesBySubName.get(subName) : undefined;
+
+      idMatches?.forEach((id) => matchedIds.add(id));
+      nameMatches?.forEach((id) => matchedIds.add(id));
 
       const currentTotal = sub.counts?.total || 0;
       const seriesAlreadyCounted = (sub.counts as any)?.series || 0;
-      const extraSeries = Math.max(0, matchingSeries.length - seriesAlreadyCounted);
+      const extraSeries = Math.max(0, matchedIds.size - seriesAlreadyCounted);
 
       if (extraSeries > 0) {
         catTotalExtra += extraSeries;
@@ -293,6 +443,8 @@ const augmentCategoryCounts = (cats: ICategory[], feedSeries: any[]): ICategory[
       }
       return sub;
     });
+
+    if (catTotalExtra === 0) return cat;
 
     return {
       ...cat,
@@ -310,6 +462,8 @@ const augmentCategoryCounts = (cats: ICategory[], feedSeries: any[]): ICategory[
 const Categories = () => {
   const insets = useSafeAreaInsets();
   const navigation = useNavigation<NavigationProp>();
+  const { isConnected } = useNetworkStatus();
+
   const warmMainCovers = useCallback((list: ICategory[]) => {
     prefetchImages(list.map((cat) => cat.image));
   }, []);
@@ -317,134 +471,202 @@ const Categories = () => {
   const [categories, setCategories] = useState<ICategory[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
-  const [selectedCategoryFilter, setSelectedCategoryFilter] = useState<string | null>(null);
-  const [expandedCategoryId, setExpandedCategoryId] = useState<string | null>(null);
+  const [selectedCategoryFilter, setSelectedCategoryFilter] = useState<
+    string | null
+  >(null);
+  const [expandedCategoryId, setExpandedCategoryId] = useState<string | null>(
+    null
+  );
+
   const isFetchingRef = useRef(false);
+  const isMountedRef = useRef(true);
+  const activeAbortRef = useRef<AbortController | null>(null);
+  const lastNavTapRef = useRef(0);
 
-  const loadCategories = useCallback(async (isPullToRefresh = false) => {
-    if (isFetchingRef.current && !isPullToRefresh) return;
-    isFetchingRef.current = true;
-    if (isPullToRefresh) setRefreshing(true);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      activeAbortRef.current?.abort();
+    };
+  }, []);
 
-    let cachedFeedSeries: any[] = [];
-    try {
-      const rawFeed = await AsyncStorage.getItem("cached_feed_data");
-      if (rawFeed) {
-        const parsed = JSON.parse(rawFeed);
-        if (Array.isArray(parsed?.series)) {
-          cachedFeedSeries = parsed.series;
-        }
-      }
-    } catch {}
+  const loadCategories = useCallback(
+    async (isPullToRefresh = false) => {
+      if (isFetchingRef.current) return;
+      isFetchingRef.current = true;
 
-    try {
-      if (!isPullToRefresh) {
-        const cached = await AsyncStorage.getItem(CACHE_KEY);
-        if (cached) {
+      activeAbortRef.current?.abort();
+      const controller = new AbortController();
+      activeAbortRef.current = controller;
+      const { signal } = controller;
+
+      if (isPullToRefresh) setRefreshing(true);
+
+      let cachedFeedSeries: any[] = [];
+      try {
+        const [[, rawFeed], [, cachedTree]] = await AsyncStorage.multiGet([
+          "cached_feed_data",
+          CACHE_KEY,
+        ]);
+        if (signal.aborted || !isMountedRef.current) return;
+
+        if (rawFeed) {
           try {
-            const parsed = JSON.parse(cached);
-            if (Array.isArray(parsed) && parsed.length > 0) {
-              const augmented = augmentCategoryCounts(parsed, cachedFeedSeries);
+            const parsedFeed = JSON.parse(rawFeed);
+            if (Array.isArray(parsedFeed?.series)) {
+              cachedFeedSeries = parsedFeed.series;
+            }
+          } catch {}
+        }
+
+        if (!isPullToRefresh && cachedTree) {
+          try {
+            const parsedTree = JSON.parse(cachedTree);
+            if (Array.isArray(parsedTree) && parsedTree.length > 0) {
+              const augmented = augmentCategoryCounts(
+                parsedTree,
+                cachedFeedSeries
+              );
               setCategories(augmented);
               setLoading(false);
               warmMainCovers(augmented);
             }
           } catch {}
         }
+      } catch {}
+
+      if (!isConnected) {
+        isFetchingRef.current = false;
+        if (!signal.aborted && isMountedRef.current) {
+          setLoading(false);
+          setRefreshing(false);
+        }
+        return;
       }
 
-      let res: any = null;
       try {
-        res = await api.get("/category", { timeout: 25000 });
-      } catch (userApiErr) {
+        let res: any = null;
         try {
-          res = await api.get(`${ROOT_API_BASE}/category`, { timeout: 25000 });
-        } catch {}
-      }
+          res = await api.get("/category", { timeout: 10000, signal });
+        } catch {
+          if (signal.aborted) return;
+          try {
+            res = await api.get(`${ROOT_API_BASE}/category`, {
+              timeout: 10000,
+              signal,
+            });
+          } catch {}
+        }
 
-      if (res?.data?.success && Array.isArray(res.data.data)) {
-        const freshList: ICategory[] = augmentCategoryCounts(res.data.data, cachedFeedSeries);
-        setCategories(freshList);
-        await AsyncStorage.setItem(CACHE_KEY, JSON.stringify(freshList));
-        warmMainCovers(freshList);
+        if (signal.aborted || !isMountedRef.current) return;
+
+        if (res?.data?.success && Array.isArray(res.data.data)) {
+          const rawFreshList: ICategory[] = res.data.data;
+          const augmentedFresh = augmentCategoryCounts(
+            rawFreshList,
+            cachedFeedSeries
+          );
+          setCategories(augmentedFresh);
+          AsyncStorage.setItem(CACHE_KEY, JSON.stringify(rawFreshList)).catch(
+            () => {}
+          );
+          warmMainCovers(augmentedFresh);
+        }
+      } catch (err: any) {
+        if (!signal.aborted && err?.message !== "canceled") {
+          console.warn(
+            "Categories fetch notice:",
+            err?.message || "Network request failed"
+          );
+        }
+      } finally {
+        isFetchingRef.current = false;
+        if (!signal.aborted && isMountedRef.current) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
-    } catch (err: any) {
-      if (err?.message !== "canceled") {
-        console.warn("Categories fetch notice:", err?.message || "Network request failed");
-      }
-    } finally {
-      isFetchingRef.current = false;
-      setLoading(false);
-      setRefreshing(false);
-    }
-  }, [warmMainCovers]);
+    },
+    [warmMainCovers, isConnected]
+  );
 
   useEffect(() => {
-    loadCategories();
+    loadCategories(false);
+  }, [loadCategories]);
+
+  const handleRefresh = useCallback(() => {
+    loadCategories(true);
   }, [loadCategories]);
 
   const handleToggleExpand = useCallback((category: ICategory) => {
     try {
-      Vibration.vibrate(8);
+      Vibration.vibrate(6);
     } catch {}
 
-    prefetchImages((category.subCategories || []).map((sub) => sub.image));
-
-    // Fire layout animation exactly before updating the state
-    LayoutAnimation.configureNext(smoothExpandAnim);
-    setExpandedCategoryId((prev) => (prev === category._id ? null : category._id));
+    setExpandedCategoryId((prev) => {
+      const willExpand = prev !== category._id;
+      if (willExpand && category.subCategories?.length) {
+        prefetchImages(category.subCategories.map((sub) => sub.image));
+      }
+      return willExpand ? category._id : null;
+    });
   }, []);
 
-  const handleSubCategoryPress = useCallback((category: ICategory, sub: ISubCategory) => {
-    try {
-      Vibration.vibrate(8);
-    } catch {}
+  const handleSubCategoryPress = useCallback(
+    (category: ICategory, sub: ISubCategory) => {
+      const now = Date.now();
+      if (now - lastNavTapRef.current < 450) return;
+      lastNavTapRef.current = now;
 
-    navigation.navigate("SubCategoryOverview", {
-      subCategoryId: sub._id,
-      categoryId: category._id,
-      categoryName: category.name,
-      subCategory: sub,
-    });
-  }, [navigation]);
+      try {
+        Vibration.vibrate(6);
+      } catch {}
+
+      navigation.navigate("SubCategoryOverview", {
+        subCategoryId: sub._id,
+        categoryId: category._id,
+        categoryName: category.name,
+        subCategory: sub,
+      });
+    },
+    [navigation]
+  );
+
+  const handleFilterPress = useCallback((catId: string) => {
+    try {
+      Vibration.vibrate(6);
+    } catch {}
+    setSelectedCategoryFilter((prev) => (prev === catId ? null : catId));
+  }, []);
 
   const filteredCategories = useMemo(() => {
     if (!selectedCategoryFilter) return categories;
     return categories.filter((c) => c._id === selectedCategoryFilter);
   }, [categories, selectedCategoryFilter]);
 
-  return (
-    <View style={[styles.container, { paddingTop: Math.max(insets.top + 16, 28) }]}>
-      <ScrollView
-        showsVerticalScrollIndicator={false}
-        scrollEventThrottle={16}
-        contentContainerStyle={[
-          styles.scrollContent,
-          { paddingBottom: 100 + insets.bottom },
-        ]}
-        refreshControl={
-          <RefreshControl
-            refreshing={refreshing}
-            onRefresh={() => loadCategories(true)}
-            tintColor="#01796F"
-            colors={["#01796F"]}
-          />
-        }>
-        
+  const listHeader = useMemo(
+    () => (
+      <View>
         <View style={styles.header}>
           <Text style={styles.headerTitle}>Explore Categories</Text>
           <Text style={styles.headerSubtitle}>
-            Dive deep into curated subjects, specialized topics, and interactive materials
+            Dive deep into curated subjects, specialized topics, and interactive
+            materials
           </Text>
         </View>
 
         {categories.length > 0 && (
           <View style={styles.chipsSection}>
-            <Text style={styles.popularCategoriesHeading}>Popular Categories</Text>
+            <Text style={styles.popularCategoriesHeading}>
+              Popular Categories
+            </Text>
             <ScrollView
               horizontal
               showsHorizontalScrollIndicator={false}
-              contentContainerStyle={styles.filterBar}>
+              overScrollMode="never"
+              contentContainerStyle={styles.filterBar}
+            >
               {categories.map((cat) => {
                 const isSelected = selectedCategoryFilter === cat._id;
                 return (
@@ -455,17 +677,14 @@ const Categories = () => {
                       isSelected && styles.filterChipActive,
                     ]}
                     activeOpacity={0.75}
-                    onPress={() => {
-                      try {
-                        Vibration.vibrate(8);
-                      } catch {}
-                      setSelectedCategoryFilter(isSelected ? null : cat._id);
-                    }}>
+                    onPress={() => handleFilterPress(cat._id)}
+                  >
                     <Text
                       style={[
                         styles.filterChipText,
                         isSelected && styles.filterChipTextActive,
-                      ]}>
+                      ]}
+                    >
                       {cat.name}
                     </Text>
                   </TouchableOpacity>
@@ -474,61 +693,110 @@ const Categories = () => {
             </ScrollView>
           </View>
         )}
+      </View>
+    ),
+    [categories, selectedCategoryFilter, handleFilterPress]
+  );
 
-        {loading && categories.length === 0 ? (
-          <View style={styles.skeletonContainer}>
-            {[1, 2, 3].map((key) => (
-              <View key={key} style={styles.skeletonCard}>
+  const listEmpty = useMemo(() => {
+    if (loading && categories.length === 0) {
+      return (
+        <View style={styles.skeletonContainer}>
+          {[1, 2, 3].map((key) => (
+            <View key={key} style={styles.skeletonCard}>
+              <Shimmer
+                shimmerColors={SHIMMER_COLORS}
+                style={styles.skeletonBanner}
+              />
+              <View style={styles.skeletonBody}>
                 <Shimmer
-                  shimmerColors={["#191525", "#262038", "#191525"]}
-                  style={styles.skeletonBanner}
+                  shimmerColors={SHIMMER_COLORS}
+                  style={styles.skeletonTitle}
                 />
-                <View style={styles.skeletonBody}>
+                <Shimmer
+                  shimmerColors={SHIMMER_COLORS}
+                  style={styles.skeletonDesc}
+                />
+                <View style={styles.skeletonRow}>
                   <Shimmer
-                    shimmerColors={["#191525", "#262038", "#191525"]}
-                    style={styles.skeletonTitle}
+                    shimmerColors={SHIMMER_COLORS}
+                    style={styles.skeletonPill}
                   />
-                  <Shimmer
-                    shimmerColors={["#191525", "#262038", "#191525"]}
-                    style={styles.skeletonDesc}
-                  />
-                  <View style={styles.skeletonRow}>
-                    <Shimmer
-                      shimmerColors={["#191525", "#262038", "#191525"]}
-                      style={styles.skeletonPill}
-                    />
-                  </View>
                 </View>
               </View>
-            ))}
-          </View>
-        ) : filteredCategories.length === 0 ? (
-          <View style={styles.emptyContainer}>
-            <Text style={styles.emptyTitle}>No categories found</Text>
-            <Text style={styles.emptySubtitle}>
-              Try refreshing or check your internet connection
-            </Text>
-            <TouchableOpacity
-              style={styles.retryBtn}
-              onPress={() => loadCategories(true)}>
-              <Text style={styles.retryBtnText}>Retry</Text>
-            </TouchableOpacity>
-          </View>
-        ) : (
-          <View style={styles.cardsList}>
-            {filteredCategories.map((category, index) => (
-              <CategoryCard
-                key={category._id}
-                category={category}
-                isExpanded={expandedCategoryId === category._id}
-                onToggleExpand={handleToggleExpand}
-                onSubCategoryPress={handleSubCategoryPress}
-                priority={index < 3 ? "high" : "normal"}
-              />
-            ))}
-          </View>
-        )}
-      </ScrollView>
+            </View>
+          ))}
+        </View>
+      );
+    }
+
+    return (
+      <View style={styles.emptyContainer}>
+        <Text style={styles.emptyTitle}>No categories found</Text>
+        <Text style={styles.emptySubtitle}>
+          Try refreshing or check your internet connection
+        </Text>
+        <TouchableOpacity
+          style={styles.retryBtn}
+          activeOpacity={0.8}
+          onPress={handleRefresh}
+        >
+          <Text style={styles.retryBtnText}>Retry</Text>
+        </TouchableOpacity>
+      </View>
+    );
+  }, [loading, categories.length, handleRefresh]);
+
+  const renderCategoryItem = useCallback(
+    ({ item, index }: { item: ICategory; index: number }) => (
+      <CategoryCard
+        category={item}
+        isExpanded={expandedCategoryId === item._id}
+        onToggleExpand={handleToggleExpand}
+        onSubCategoryPress={handleSubCategoryPress}
+        priority={index < 3 ? "high" : "normal"}
+      />
+    ),
+    [expandedCategoryId, handleToggleExpand, handleSubCategoryPress]
+  );
+
+  const categoryKeyExtractor = useCallback(
+    (item: ICategory) => String(item._id),
+    []
+  );
+
+  return (
+    <View
+      style={[styles.container, { paddingTop: Math.max(insets.top + 16, 28) }]}
+    >
+      <FlatList
+        data={filteredCategories}
+        renderItem={renderCategoryItem}
+        keyExtractor={categoryKeyExtractor}
+        extraData={expandedCategoryId}
+        ListHeaderComponent={listHeader}
+        ListEmptyComponent={listEmpty}
+        ItemSeparatorComponent={CardListSeparator}
+        showsVerticalScrollIndicator={false}
+        overScrollMode="never"
+        initialNumToRender={5}
+        maxToRenderPerBatch={4}
+        windowSize={7}
+        removeClippedSubviews={Platform.OS === "android"}
+        contentContainerStyle={[
+          styles.scrollContent,
+          { paddingBottom: 100 + insets.bottom },
+        ]}
+        refreshControl={
+          <RefreshControl
+            refreshing={refreshing}
+            onRefresh={handleRefresh}
+            tintColor={ACCENT_BLUE}
+            colors={[ACCENT_BLUE]}
+            progressBackgroundColor={SURFACE_CARD}
+          />
+        }
+      />
     </View>
   );
 };
@@ -536,10 +804,10 @@ const Categories = () => {
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: pallete.bgmain,
+    backgroundColor: SURFACE_BG,
   },
   scrollContent: {
-    paddingHorizontal: 16,
+    paddingHorizontal: GUTTER,
     paddingTop: 12,
   },
   header: {
@@ -549,48 +817,48 @@ const styles = StyleSheet.create({
     fontSize: 26,
     fontWeight: "800",
     color: "#ffffff",
-    letterSpacing: -0.5,
+    letterSpacing: -0.4,
   },
   headerSubtitle: {
-    fontSize: 13,
+    fontSize: 13.5,
     color: "#94a3b8",
-    marginTop: 4,
-    lineHeight: 18,
+    marginTop: 5,
+    lineHeight: 19,
   },
   chipsSection: {
-    marginBottom: 16,
+    marginBottom: 18,
   },
   popularCategoriesHeading: {
-    fontSize: 13,
+    fontSize: 12,
     fontWeight: "700",
     color: "#94a3b8",
-    letterSpacing: 0.3,
-    marginBottom: 8,
+    letterSpacing: 0.5,
+    marginBottom: 9,
     textTransform: "uppercase",
   },
   filterBar: {
     gap: 8,
-    paddingBottom: 4,
+    paddingBottom: 2,
   },
   filterChip: {
-    backgroundColor: "#15102a",
+    backgroundColor: SURFACE_CARD,
     paddingHorizontal: 14,
     paddingVertical: 8,
-    borderRadius: 20,
+    borderRadius: 18,
     borderWidth: 1,
-    borderColor: "rgba(255, 255, 255, 0.08)",
+    borderColor: BORDER_SUBTLE,
   },
   filterChipActive: {
-    backgroundColor: "rgba(1, 121, 111, 0.32)",
-    borderColor: "#01796F",
+    backgroundColor: "rgba(56, 189, 248, 0.16)",
+    borderColor: "rgba(56, 189, 248, 0.45)",
   },
   filterChipText: {
     color: "#94a3b8",
-    fontSize: 12,
+    fontSize: 12.5,
     fontWeight: "600",
   },
   filterChipTextActive: {
-    color: "#2dd4bf",
+    color: ACCENT_BLUE,
     fontWeight: "700",
   },
   skeletonContainer: {
@@ -598,15 +866,15 @@ const styles = StyleSheet.create({
   },
   skeletonCard: {
     height: 180,
-    borderRadius: 20,
+    borderRadius: 18,
     overflow: "hidden",
-    backgroundColor: "#130f24",
+    backgroundColor: SURFACE_CARD,
     borderWidth: 1,
-    borderColor: "rgba(255, 255, 255, 0.05)",
+    borderColor: BORDER_HAIRLINE,
   },
   skeletonBanner: {
     width: "100%",
-    height: 110,
+    height: 108,
   },
   skeletonBody: {
     padding: 12,
@@ -648,30 +916,28 @@ const styles = StyleSheet.create({
     color: "#94a3b8",
     textAlign: "center",
     marginBottom: 20,
+    lineHeight: 19,
   },
   retryBtn: {
-    backgroundColor: "#01796F",
+    backgroundColor: ACCENT_BLUE,
     paddingHorizontal: 24,
-    paddingVertical: 10,
-    borderRadius: 20,
+    paddingVertical: 11,
+    borderRadius: 12,
   },
   retryBtnText: {
-    color: "#ffffff",
+    color: "#090c14",
     fontSize: 14,
-    fontWeight: "600",
-  },
-  cardsList: {
-    gap: 20,
+    fontWeight: "700",
   },
   cardContainer: {
-    backgroundColor: "#120e24",
-    borderRadius: 20,
+    backgroundColor: SURFACE_CARD,
+    borderRadius: 18,
     borderWidth: 1,
-    borderColor: "rgba(255, 255, 255, 0.08)",
+    borderColor: BORDER_SUBTLE,
     overflow: "hidden",
   },
   card: {
-    minHeight: 185,
+    minHeight: 176,
     position: "relative",
     justifyContent: "flex-end",
   },
@@ -692,65 +958,80 @@ const styles = StyleSheet.create({
   topMetaRow: {
     flexDirection: "row",
     alignItems: "center",
-    marginBottom: 6,
+    marginBottom: 8,
   },
   subCatCountBadge: {
-    backgroundColor: "rgba(1, 121, 111, 0.4)",
+    backgroundColor: "rgba(15, 20, 30, 0.82)",
     paddingHorizontal: 9,
     paddingVertical: 4,
     borderRadius: 8,
     borderWidth: 1,
-    borderColor: "rgba(45, 212, 191, 0.35)",
+    borderColor: "rgba(56, 189, 248, 0.35)",
   },
   subCatCountBadgeText: {
-    color: "#2dd4bf",
+    color: ACCENT_BLUE,
     fontSize: 10,
     fontWeight: "700",
     letterSpacing: 0.6,
   },
+  titleActionRow: {
+    flexDirection: "row",
+    alignItems: "flex-end",
+    justifyContent: "space-between",
+    gap: 12,
+  },
+  titleTextCol: {
+    flex: 1,
+  },
   categoryName: {
-    fontSize: 21,
+    fontSize: 20,
     fontWeight: "800",
     color: "#ffffff",
-    textShadowColor: "rgba(0,0,0,0.85)",
-    textShadowOffset: { width: 0, height: 1 },
-    textShadowRadius: 3,
+    letterSpacing: -0.2,
+    lineHeight: 25,
   },
   categoryDesc: {
-    fontSize: 12,
+    fontSize: 12.5,
     color: "#cbd5e1",
-    marginTop: 2,
-    lineHeight: 16,
-  },
-  actionRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    marginTop: 8,
+    marginTop: 4,
+    lineHeight: 17,
   },
   expandIconBtn: {
-    width: 32,
-    height: 32,
-    borderRadius: 16,
-    backgroundColor: "rgba(255, 255, 255, 0.1)",
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    backgroundColor: "rgba(255, 255, 255, 0.08)",
     borderWidth: 1,
-    borderColor: "rgba(255, 255, 255, 0.15)",
+    borderColor: "rgba(255, 255, 255, 0.14)",
     alignItems: "center",
     justifyContent: "center",
+    flexShrink: 0,
+  },
+  expandIconBtnActive: {
+    backgroundColor: "rgba(56, 189, 248, 0.16)",
+    borderColor: "rgba(56, 189, 248, 0.4)",
+  },
+  accordionClip: {
+    overflow: "hidden",
+    backgroundColor: SURFACE_INSET,
   },
   subCatSection: {
-    position: "relative",
-    overflow: "hidden",
+    position: "absolute",
+    top: 0,
+    left: 0,
+    right: 0,
     paddingHorizontal: 16,
-    paddingTop: 16,
-    paddingBottom: 20,
+    paddingTop: 14,
+    paddingBottom: 18,
+    borderTopWidth: 1,
+    borderTopColor: BORDER_HAIRLINE,
+    backgroundColor: SURFACE_INSET,
   },
   subCatSectionHeader: {
     flexDirection: "row",
     justifyContent: "space-between",
     alignItems: "center",
-    marginBottom: 14,
-    zIndex: 2,
+    marginBottom: 12,
   },
   subCatHeading: {
     fontSize: 11,
@@ -764,22 +1045,21 @@ const styles = StyleSheet.create({
     fontWeight: "600",
   },
   subCatScroll: {
-    gap: 12,
-    zIndex: 2,
+    paddingRight: 4,
   },
   subCatCard169: {
-    width: 200,
-    backgroundColor: "rgba(20, 15, 38, 0.6)",
+    width: 196,
+    backgroundColor: SURFACE_CARD,
     borderRadius: 14,
     borderWidth: 1,
-    borderColor: "rgba(255, 255, 255, 0.1)",
+    borderColor: BORDER_SUBTLE,
     overflow: "hidden",
   },
   subCatImageWrapper: {
     width: "100%",
     aspectRatio: 16 / 9,
     position: "relative",
-    backgroundColor: "rgba(19, 15, 36, 0.5)",
+    backgroundColor: "#181e2c",
   },
   subCatImage169: {
     width: "100%",
@@ -791,16 +1071,16 @@ const styles = StyleSheet.create({
     position: "absolute",
     bottom: 6,
     left: 8,
-    backgroundColor: "rgba(0, 0, 0, 0.75)",
-    paddingHorizontal: 6,
-    paddingVertical: 2,
+    backgroundColor: "rgba(9, 11, 16, 0.82)",
+    paddingHorizontal: 7,
+    paddingVertical: 2.5,
     borderRadius: 6,
     borderWidth: 1,
-    borderColor: "rgba(255, 255, 255, 0.15)",
+    borderColor: "rgba(56, 189, 248, 0.3)",
   },
   subCatPillBadgeText: {
-    color: "#2dd4bf",
-    fontSize: 9,
+    color: ACCENT_BLUE,
+    fontSize: 9.5,
     fontWeight: "700",
     letterSpacing: 0.5,
   },
@@ -808,7 +1088,7 @@ const styles = StyleSheet.create({
     padding: 10,
   },
   subCatCardTitle: {
-    fontSize: 13,
+    fontSize: 13.5,
     fontWeight: "700",
     color: "#ffffff",
     marginBottom: 4,
@@ -819,27 +1099,26 @@ const styles = StyleSheet.create({
     gap: 2,
   },
   subCatViewText: {
-    fontSize: 11,
-    color: "#2dd4bf",
+    fontSize: 11.5,
+    color: ACCENT_BLUE,
     fontWeight: "600",
   },
   emptySubCatState: {
     alignItems: "center",
     justifyContent: "center",
-    paddingVertical: 24,
+    paddingVertical: 22,
     paddingHorizontal: 16,
-    backgroundColor: "rgba(14, 10, 26, 0.4)",
+    backgroundColor: SURFACE_CARD,
     borderRadius: 14,
     borderWidth: 1,
-    borderColor: "rgba(255, 255, 255, 0.1)",
+    borderColor: BORDER_SUBTLE,
     borderStyle: "dashed",
-    zIndex: 2,
   },
   grayscaleIconContainer: {
-    width: 44,
-    height: 44,
-    borderRadius: 22,
-    backgroundColor: "rgba(255, 255, 255, 0.06)",
+    width: 42,
+    height: 42,
+    borderRadius: 21,
+    backgroundColor: SURFACE_SUBTLE,
     alignItems: "center",
     justifyContent: "center",
     marginBottom: 8,
@@ -851,7 +1130,7 @@ const styles = StyleSheet.create({
     marginBottom: 3,
   },
   emptySubCatSubtitle: {
-    fontSize: 11,
+    fontSize: 11.5,
     color: "#94a3b8",
     textAlign: "center",
   },

@@ -7,6 +7,7 @@ import {
 import MainNavigation from "./components/nav/MainNavigation";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import Toast from "./components/state/Toast";
+import NetworkStatusBanner from "./components/state/NetworkStatusBanner";
 import Modal from "./components/state/Modal";
 import { DataProvider } from "./components/state/DataContext";
 import { SafeAreaProvider } from "react-native-safe-area-context";
@@ -30,6 +31,7 @@ export default function App() {
             <DataProvider>
               <MainNavigation />
               <AudioControls />
+              <NetworkStatusBanner />
               <Toast />
               <Modal />
               <StatusBar style="light" backgroundColor="#090314" animated={true} />

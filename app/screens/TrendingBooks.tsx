@@ -22,6 +22,8 @@ import { api } from '../../lib/api';
 import useAuth from '../../hooks/useAuth';
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { safeNavigate } from '../../lib/safeNav';
+import { useUser } from '../../hooks/useUser';
+import { checkAndOpenSeriesGateIfBlocked } from '../../lib/seriesAccessGuard';
 
 const { width } = Dimensions.get('window');
 const TAB_CONTAINER_WIDTH = width - 40; 
@@ -104,7 +106,7 @@ const ListSeparator = memo(() => <View style={styles.separator} />);
 interface BookCardProps {
   item: any;
   rank: number;
-  onPress: (id: string, type?: string) => void;
+  onPress: (id: string, type?: string, item?: any) => void;
 }
 
 const BookCard = memo(({ item, rank, onPress }: BookCardProps) => {
@@ -113,8 +115,8 @@ const BookCard = memo(({ item, rank, onPress }: BookCardProps) => {
 
   const handlePress = useCallback(() => {
     if (!item?._id) return;
-    onPress(String(item._id), item?.type);
-  }, [item?._id, item?.type, onPress]);
+    onPress(String(item._id), item?.type, item);
+  }, [item, onPress]);
 
   return (
     <Pressable 
@@ -230,6 +232,7 @@ export default function TrendingBooks() {
   const insets = useSafeAreaInsets();
   const navigation = useNavigation();
   const { accessToken } = useAuth();
+  const { user } = useUser();
   
   // Single atomic data state to prevent double-tick re-renders
   const [data, setData] = useState<{ books: any[]; series: any[] }>({
@@ -435,10 +438,16 @@ export default function TrendingBooks() {
     fetchTrendingData(true);
   }, [fetchTrendingData]);
 
-  const handleBookPress = useCallback((bookId: string, type?: string) => {
+  const handleBookPress = useCallback((bookId: string, type?: string, item?: any) => {
     if (!bookId) return;
-    safeNavigate(navigation, type === "audio" ? "AudioRdr" : "ReadBook", { bookId });
-  }, [navigation]);
+    if (item && checkAndOpenSeriesGateIfBlocked(item, user?.joinedSeries)) {
+      return;
+    }
+    safeNavigate(navigation, type === "audio" ? "AudioRdr" : "ReadBook", {
+      bookId,
+      ...(item ? { initialBookData: item } : {}),
+    });
+  }, [navigation, user?.joinedSeries]);
 
   const handleSeriesPress = useCallback((seriesId: string) => {
     safeNavigate(navigation, "SeriesOverview", { seriesId });

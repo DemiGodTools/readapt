@@ -144,7 +144,7 @@ export const SmoothAudioSlider = memo(
       if (rawDur > 0) {
         return Math.max(rawDur, maxTocSec > 0 ? maxTocSec * 1.02 : 0);
       }
-      return Math.max(currentTime || 0, maxTocSec > 0 ? maxTocSec * 1.05 : 180);
+      return Math.max(currentTime || 0, maxTocSec > 0 ? maxTocSec * 1.05 : 0);
     }, [liveDuration, duration, maxTocSec, currentTime]);
 
     const safeCurrentTime = Math.max(0, Math.min(currentTime || 0, effDuration));
@@ -202,7 +202,7 @@ export const SmoothAudioSlider = memo(
     }, [disabled, disabledShared]);
 
     const lastFormattedTimeRef = useRef(formatTime(currentTime || 0));
-    const lastFormattedDurRef = useRef(formatTime(duration || 180));
+    const lastFormattedDurRef = useRef(formatTime(duration || 0));
     const currentTimeInputRef = useRef<TextInput>(null);
     const durationTextInputRef = useRef<TextInput>(null);
 
@@ -214,12 +214,18 @@ export const SmoothAudioSlider = memo(
       }
     }, []);
 
+    useEffect(() => {
+      if (!isSeekingRef.current && !isSeekingShared.value) {
+        syncLiveTimeLabel(safeCurrentTime);
+      }
+    }, [safeCurrentTime, syncLiveTimeLabel, isSeekingShared]);
+
     // Stable single subscription: never tears down on parent re-renders
     useEffect(() => {
       if (!active) return;
       const unsubscribe = subscribeToPlaybackTime((liveTime: number, liveDur: number) => {
         const effDur =
-          liveDur > 0 ? liveDur : durationRef.current > 0 ? durationRef.current : 180;
+          liveDur > 0 ? liveDur : durationRef.current > 0 ? durationRef.current : 0;
         durationRef.current = effDur;
         durationShared.value = effDur;
 
@@ -298,7 +304,7 @@ export const SmoothAudioSlider = memo(
         setUserScrubbingActive(false);
         onScrubbingChange?.(false);
         const finalSec = finalRatio * durationRef.current;
-        pendingSeekGuardRef.current = { sec: finalSec, until: Date.now() + 2600 };
+        pendingSeekGuardRef.current = { sec: finalSec, until: Date.now() + 1200 };
         lastLiveTimeRef.current = finalSec;
         syncLiveTimeLabel(finalSec);
         triggerTactileHaptic("medium");
@@ -306,6 +312,20 @@ export const SmoothAudioSlider = memo(
       },
       [onSeek, onScrubbingChange, syncLiveTimeLabel]
     );
+
+    const onScrubCancel = useCallback(() => {
+      isSeekingRef.current = false;
+      setUserScrubbingActive(false);
+      onScrubbingChange?.(false);
+      const liveSec = lastLiveTimeRef.current;
+      const dur = durationRef.current;
+      if (dur > 0) {
+        ratioAnim.value = Math.max(0, Math.min(1, liveSec / dur));
+      }
+      syncLiveTimeLabel(liveSec);
+    }, [onScrubbingChange, ratioAnim, syncLiveTimeLabel]);
+
+    const didStartPan = useSharedValue(false);
 
     const panGesture = useMemo(
       () =>
@@ -315,12 +335,18 @@ export const SmoothAudioSlider = memo(
           .failOffsetY([-14, 14])
           .shouldCancelWhenOutside(false)
           .hitSlop({ top: 20, bottom: 20, left: 16, right: 16 })
-          .onBegin((e) => {
+          .onBegin(() => {
             "worklet";
             if (disabledShared.value) return;
+            didStartPan.value = false;
+            thumbScaleAnim.value = withTiming(1.25, { duration: 60 });
+          })
+          .onStart((e) => {
+            "worklet";
+            if (disabledShared.value) return;
+            didStartPan.value = true;
             cancelAnimation(ratioAnim);
             isSeekingShared.value = true;
-            thumbScaleAnim.value = withTiming(1.25, { duration: 60 });
             rippleScaleAnim.value = withTiming(1, { duration: 100 });
             rippleOpacityAnim.value = withTiming(0.8, { duration: 100 });
 
@@ -336,7 +362,7 @@ export const SmoothAudioSlider = memo(
           })
           .onUpdate((e) => {
             "worklet";
-            if (disabledShared.value) return;
+            if (disabledShared.value || !didStartPan.value) return;
             const w = trackWidth.value > 0 ? trackWidth.value : DEFAULT_TRACK_WIDTH;
             const safeX = Number.isFinite(e.x) ? e.x : 0;
             const r = clamp(safeX / w, 0, 1);
@@ -350,14 +376,21 @@ export const SmoothAudioSlider = memo(
               runOnJS(onLiveScrubSec)(sec);
             }
           })
-          .onFinalize((e) => {
+          .onFinalize((e, success) => {
             "worklet";
+            const wasActive = didStartPan.value;
+            didStartPan.value = false;
             isSeekingShared.value = false;
             lastReportedSec.value = -1;
             thumbScaleAnim.value = withTiming(1.0, { duration: 80 });
             rippleScaleAnim.value = withTiming(0.3, { duration: 120 });
             rippleOpacityAnim.value = withTiming(0, { duration: 120 });
-            if (disabledShared.value) return;
+            if (!wasActive || disabledShared.value) return;
+
+            if (!success) {
+              runOnJS(onScrubCancel)();
+              return;
+            }
 
             const w = trackWidth.value > 0 ? trackWidth.value : DEFAULT_TRACK_WIDTH;
             const safeX = Number.isFinite(e.x) ? e.x : 0;
@@ -368,9 +401,11 @@ export const SmoothAudioSlider = memo(
           }),
       [
         disabledShared,
+        didStartPan,
         onScrubStart,
         onLiveScrubSec,
         onScrubCommit,
+        onScrubCancel,
         isSeekingShared,
         thumbScaleAnim,
         rippleScaleAnim,
@@ -380,6 +415,30 @@ export const SmoothAudioSlider = memo(
         durationShared,
         lastReportedSec,
       ]
+    );
+
+    const tapGesture = useMemo(
+      () =>
+        Gesture.Tap()
+          .maxDistance(12)
+          .hitSlop({ top: 20, bottom: 20, left: 16, right: 16 })
+          .onEnd((e, success) => {
+            "worklet";
+            if (!success || disabledShared.value) return;
+            cancelAnimation(ratioAnim);
+            const w = trackWidth.value > 0 ? trackWidth.value : DEFAULT_TRACK_WIDTH;
+            const safeX = Number.isFinite(e.x) ? e.x : 0;
+            const finalRatio = clamp(safeX / w, 0, 1);
+            const safeFinal = Number.isFinite(finalRatio) ? finalRatio : 0;
+            ratioAnim.value = safeFinal;
+            runOnJS(onScrubCommit)(safeFinal);
+          }),
+      [disabledShared, trackWidth, ratioAnim, onScrubCommit]
+    );
+
+    const composedGesture = useMemo(
+      () => Gesture.Race(panGesture, tapGesture),
+      [panGesture, tapGesture]
     );
 
     const handleLayout = useCallback(
@@ -415,7 +474,7 @@ export const SmoothAudioSlider = memo(
 
     return (
       <View style={[styles.container, style]}>
-        <GestureDetector gesture={panGesture}>
+        <GestureDetector gesture={composedGesture}>
           <View
             onLayout={handleLayout}
             style={[styles.touchArea, isMini ? styles.touchAreaMini : styles.touchAreaFull, sliderStyle]}

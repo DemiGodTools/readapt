@@ -4,7 +4,7 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as FileSystem from "expo-file-system/legacy";
 import { api } from "../../lib/api";
 import { logAnalyticsBreadcrumb, trackEvent } from "../../lib/analytics";
-import { getSingleDownloaded } from "../../lib/downloadManager";
+import { getSingleDownloaded, getSingleDownloadedSync } from "../../lib/downloadManager";
 import { LikeManager } from "../../lib/likeManager";
 import {
   resolveCommentsCount,
@@ -94,9 +94,17 @@ export const usePdfDocumentLoader = ({
     return base;
   });
 
-  const initialRamUri = activeChapterId
-    ? PdfCacheManager.getRamUriByChapterSync(activeChapterId)
-    : null;
+  const initialRamUri = (() => {
+    if (!activeChapterId) return null;
+    const cacheRam = PdfCacheManager.getRamUriByChapterSync(activeChapterId);
+    if (cacheRam) return cacheRam;
+    const dlSync = getSingleDownloadedSync(activeChapterId, userId);
+    const dlUri = (dlSync as any)?.localUri || dlSync?.media;
+    if (dlUri && typeof dlUri === "string" && dlUri.startsWith("file://")) {
+      return dlUri;
+    }
+    return null;
+  })();
   const [pdfPath, setPdfPath] = useState<string | null>(initialRamUri);
   const pdfPathRef = useRef<string | null>(initialRamUri);
   const setPdfPathSynced = useCallback((nextPath: string | null) => {
@@ -216,10 +224,13 @@ export const usePdfDocumentLoader = ({
           }
         }
 
-        const [[, cachedChRaw], [, savedRealPages]] = await AsyncStorage.multiGet([
-          cachedChKey,
-          realPagesKey,
-        ]);
+        // Run disk metadata, downloaded chapter lookup, and LRU cache lookup in parallel
+        const [[[, cachedChRaw], [, savedRealPages]], downloaded, cachedHit] =
+          await Promise.all([
+            AsyncStorage.multiGet([cachedChKey, realPagesKey]),
+            getSingleDownloaded(targetId, userId),
+            PdfCacheManager.getCachedPdf(targetId),
+          ]);
 
         if (savedRealPages && Number(savedRealPages) > 0) {
           const trueCount = Number(savedRealPages);
@@ -242,7 +253,6 @@ export const usePdfDocumentLoader = ({
         }
 
         // 1. Check user-explicitly downloaded copy first
-        const downloaded = await getSingleDownloaded(targetId, userId);
         if (downloaded) {
           if (!cancelToken.current) {
             setBook((prev) => prev || (downloaded as unknown as BookPopulated));
@@ -256,17 +266,19 @@ export const usePdfDocumentLoader = ({
             const dlCheck = await verifyPdfFileIntegrity(dlUri);
             if (dlCheck.valid && !cancelToken.current) {
               mountedLocalUri = dlCheck.uri;
-              setPdfPathSynced(dlCheck.uri);
+              PdfCacheManager.setRamUriByChapterSync(userId || "guest", targetId, dlCheck.uri);
+              if (pdfPathRef.current !== dlCheck.uri) {
+                setPdfPathSynced(dlCheck.uri);
+              }
             }
           }
         }
 
-        // 2. Check bounded LRU PDF cache (user-scoped + %%EOF verified)
-        if (!mountedLocalUri) {
-          const cachedHit = await PdfCacheManager.getCachedPdf(targetId);
-          if (cachedHit?.uri && !cancelToken.current) {
-            mountedLocalUri = cachedHit.uri;
-            storedMediaUrl = storedMediaUrl || cachedHit.url;
+        // 2. Bounded LRU PDF cache hit
+        if (!mountedLocalUri && cachedHit?.uri && !cancelToken.current) {
+          mountedLocalUri = cachedHit.uri;
+          storedMediaUrl = storedMediaUrl || cachedHit.url;
+          if (pdfPathRef.current !== cachedHit.uri) {
             setPdfPathSynced(cachedHit.uri);
           }
         }
@@ -533,10 +545,17 @@ export const usePdfDocumentLoader = ({
     sessionCancelledRef.current = cancelToken;
     sessionAbortRef.current = controller;
 
-    const ramHit = PdfCacheManager.getRamUriByChapterSync(activeChapterId);
+    let initialUri = PdfCacheManager.getRamUriByChapterSync(activeChapterId);
+    if (!initialUri) {
+      const dlSync = getSingleDownloadedSync(activeChapterId, userId);
+      const dlUri = (dlSync as any)?.localUri || dlSync?.media;
+      if (dlUri && typeof dlUri === "string" && dlUri.startsWith("file://")) {
+        initialUri = dlUri;
+      }
+    }
     loadStartAtRef.current = Date.now();
     ttfpLoggedRef.current = false;
-    setPdfPathSynced(ramHit);
+    setPdfPathSynced(initialUri);
     setDownloadPercent(0);
     setLoadError(null);
     setSeriesData(null);

@@ -14,6 +14,7 @@ import {
   upsertDownloadedChapterInStore,
 } from '../lib/downloadManager';
 import { PdfCacheManager, verifyPdfFileIntegrity } from '../lib/pdfCacheManager';
+import { verifyAudioFileIntegrity } from './AudioCacheManager';
 
 export type { DownloadedChapter };
 
@@ -263,10 +264,10 @@ export const useDownloads = () => {
       }
 
       const integrity = isAudio
-        ? await FileSystem.getInfoAsync(finalDownloadedUri).then((i) => ({
-            valid: i.exists && (i.size ?? 0) > 512,
-            uri: i.uri,
-            size: 'size' in i ? Number(i.size || 0) : 0,
+        ? await verifyAudioFileIntegrity(finalDownloadedUri).then((r) => ({
+            valid: r.valid,
+            uri: finalDownloadedUri!,
+            size: r.sizeBytes,
           }))
         : await verifyPdfFileIntegrity(finalDownloadedUri);
 

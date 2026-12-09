@@ -1,27 +1,26 @@
-import React, { useState, useEffect, useRef, useCallback } from "react";
+import React, { useState, useEffect, useRef, useCallback, memo } from "react";
 import {
   View,
   Text,
   StyleSheet,
   TouchableOpacity,
+  Pressable,
   ScrollView,
-  TextInput,
-  Modal,
   ActivityIndicator,
   Alert,
   Vibration,
-  Platform,
   Linking,
-  KeyboardAvoidingView,
-  Keyboard,
-  Animated,
-  Easing,
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { LinearGradient } from "expo-linear-gradient";
 import Svg, { Path, Circle, Rect, Line, Polyline } from "react-native-svg";
 import { useNavigation } from "@react-navigation/native";
 import * as ImagePicker from "expo-image-picker";
+import Constants from "expo-constants";
+import AsyncStorage from "@react-native-async-storage/async-storage";
+import * as SecureStore from "expo-secure-store";
+
+import pallete from "../../lib/Colors";
 import CachedImage from "../../components/props/CachedImage";
 import { useUser } from "../../hooks/useUser";
 import { useToast } from "../../hooks/useToast";
@@ -30,34 +29,35 @@ import { useNetworkStatus } from "../../hooks/useNetwork";
 import UpgradeSheet from "../../components/props/UpgradeSheet";
 import ProfileEditSheet from "../../components/props/ProfileEditSheet";
 import { ProfessionIcon } from "../../components/props/ProfessionIcon";
-import { createAvatarVariants, uploadAvatarVariants, validateImageAsset } from "../../lib/imageUpload";
-import AsyncStorage from "@react-native-async-storage/async-storage";
-import * as SecureStore from "expo-secure-store";
+import {
+  createAvatarVariants,
+  uploadAvatarVariants,
+  validateImageAsset,
+} from "../../lib/imageUpload";
 import useAuth from "../../hooks/useAuth";
 
-const AnimatedCircle = Animated.createAnimatedComponent(Circle);
-
 /* --------------------------------------------------------------------------
- * READAPT Signature Teal & Deep Dark Palette
+ * Unified Matte Dark Palette (Consistent with Profile / SeriesOverview)
  * ----------------------------------------------------------------------- */
+const GUTTER = 18;
+const APP_VERSION = Constants.expoConfig?.version || "1.0.0";
+
 const THEME = {
-  bgMain: "#070B0D",
-  bgSurface: "#11171A",
-  bgCard: "#131B1F",
-  bgModal: "#0D1316",
+  bgMain: pallete.bgmain,
+  bgCard: "#131722",
+  bgCardPressed: "#191f2e",
+  bgSubtle: "rgba(255, 255, 255, 0.05)",
   border: "rgba(255, 255, 255, 0.08)",
-  borderTeal: "rgba(0, 210, 180, 0.28)",
-  tealLight: "#5EEAD4",
+  borderHairline: "rgba(255, 255, 255, 0.06)",
+  borderTeal: "rgba(0, 210, 180, 0.26)",
   tealPrimary: "#00D2B4",
-  tealMid: "#2DD4BF",
-  tealDeep: "#01796F",
-  tealSoftBg: "rgba(0, 210, 180, 0.11)",
+  tealSoftBg: "rgba(0, 210, 180, 0.12)",
   textPrimary: "#FFFFFF",
   textSecondary: "#94A3B8",
   textMuted: "#64748B",
-  textOnTeal: "#041614",
+  textOnTeal: "#090c14",
   errorColor: "#EF4444",
-  errorSoftBg: "rgba(239, 68, 68, 0.11)",
+  errorSoftBg: "rgba(239, 68, 68, 0.12)",
   amberAccent: "#FBBF24",
   amberSoftBg: "rgba(251, 191, 36, 0.12)",
   roseAccent: "#FB7185",
@@ -65,257 +65,112 @@ const THEME = {
 };
 
 type Visibility = "Public" | "Private";
-const NAME_MAX_LENGTH = 40;
-const RING_CIRCUMFERENCE = 289; // 2 * PI * 46
 
 /* --------------------------------------------------------------------------
- * Material Professional Vector Icons
+ * Memoized Vector Icons
  * ----------------------------------------------------------------------- */
-const MaterialIcons = {
-  BackChevron: ({ size = 24, color = "#FFFFFF" }) => (
-    <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth={2.4} strokeLinecap="round" strokeLinejoin="round">
-      <Polyline points="15 18 9 12 15 6" />
-    </Svg>
-  ),
-  EditPencil: ({ size = 15, color = THEME.textOnTeal }) => (
-    <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth={2.3} strokeLinecap="round" strokeLinejoin="round">
-      <Path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" />
-      <Path d="m15 5 4 4" />
-    </Svg>
-  ),
-  PublicGlobe: ({ size = 22, color = THEME.tealPrimary }) => (
-    <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
-      <Circle cx="12" cy="12" r="10" />
-      <Line x1="2" y1="12" x2="22" y2="12" />
-      <Path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" />
-    </Svg>
-  ),
-  PrivateLock: ({ size = 22, color = THEME.tealPrimary }) => (
-    <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
-      <Rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
-      <Path d="M7 11V7a5 5 0 0 1 10 0v4" />
-    </Svg>
-  ),
-  HistoryBook: ({ size = 20, color = THEME.tealPrimary }) => (
-    <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
-      <Path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z" />
-      <Path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z" />
-    </Svg>
-  ),
-  FavoriteHeart: ({ size = 20, color = THEME.roseAccent }) => (
-    <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
-      <Path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z" />
-    </Svg>
-  ),
-  InfoCircle: ({ size = 20, color = THEME.tealPrimary }) => (
-    <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
-      <Circle cx="12" cy="12" r="10" />
-      <Line x1="12" y1="16" x2="12" y2="12" />
-      <Line x1="12" y1="8" x2="12.01" y2="8" />
-    </Svg>
-  ),
-  HelpSupport: ({ size = 20, color = THEME.amberAccent }) => (
-    <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
-      <Circle cx="12" cy="12" r="10" />
-      <Path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3" />
-      <Line x1="12" y1="17" x2="12.01" y2="17" />
-    </Svg>
-  ),
-  LogoutExit: ({ size = 20, color = THEME.amberAccent }) => (
-    <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
-      <Path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
-      <Polyline points="16 17 21 12 16 7" />
-      <Line x1="21" y1="12" x2="9" y2="12" />
-    </Svg>
-  ),
-  DeleteTrash: ({ size = 20, color = THEME.errorColor }) => (
-    <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
-      <Polyline points="3 6 5 6 21 6" />
-      <Path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
-      <Line x1="10" y1="11" x2="10" y2="17" />
-      <Line x1="14" y1="11" x2="14" y2="17" />
-    </Svg>
-  ),
-  Camera: ({ size = 15, color = THEME.textOnTeal }) => (
-    <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth={2.3} strokeLinecap="round" strokeLinejoin="round">
-      <Path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z" />
-      <Circle cx="12" cy="13" r="4" />
-    </Svg>
-  ),
-  ChevronRight: ({ size = 18, color = THEME.textMuted }) => (
-    <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth={2.2} strokeLinecap="round" strokeLinejoin="round">
-      <Polyline points="9 18 15 12 9 6" />
-    </Svg>
-  ),
-  CloseX: ({ size = 20, color = THEME.textSecondary }) => (
-    <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth={2.3} strokeLinecap="round" strokeLinejoin="round">
-      <Line x1="18" y1="6" x2="6" y2="18" />
-      <Line x1="6" y1="6" x2="18" y2="18" />
-    </Svg>
-  ),
-  Check: ({ size = 18, color = THEME.tealPrimary }) => (
-    <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth={2.6} strokeLinecap="round" strokeLinejoin="round">
-      <Polyline points="20 6 9 17 4 12" />
-    </Svg>
-  ),
-  Mail: ({ size = 18, color = THEME.textOnTeal }) => (
-    <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth={2.3} strokeLinecap="round" strokeLinejoin="round">
-      <Rect x="2" y="4" width="20" height="16" rx="2" />
-      <Path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7" />
-    </Svg>
-  ),
-};
+const BackChevronIcon = memo(({ size = 22, color = "#FFFFFF" }: { size?: number; color?: string }) => (
+  <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth={2.4} strokeLinecap="round" strokeLinejoin="round">
+    <Polyline points="15 18 9 12 15 6" />
+  </Svg>
+));
+
+const EditPencilIcon = memo(({ size = 14, color = THEME.textOnTeal }: { size?: number; color?: string }) => (
+  <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth={2.3} strokeLinecap="round" strokeLinejoin="round">
+    <Path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" />
+    <Path d="m15 5 4 4" />
+  </Svg>
+));
+
+const PublicGlobeIcon = memo(({ size = 21, color = THEME.tealPrimary }: { size?: number; color?: string }) => (
+  <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
+    <Circle cx="12" cy="12" r="10" />
+    <Line x1="2" y1="12" x2="22" y2="12" />
+    <Path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" />
+  </Svg>
+));
+
+const PrivateLockIcon = memo(({ size = 21, color = THEME.tealPrimary }: { size?: number; color?: string }) => (
+  <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
+    <Rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+    <Path d="M7 11V7a5 5 0 0 1 10 0v4" />
+  </Svg>
+));
+
+const HistoryBookIcon = memo(({ size = 19, color = THEME.tealPrimary }: { size?: number; color?: string }) => (
+  <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
+    <Path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z" />
+    <Path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z" />
+  </Svg>
+));
+
+const FavoriteHeartIcon = memo(({ size = 19, color = THEME.roseAccent }: { size?: number; color?: string }) => (
+  <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
+    <Path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z" />
+  </Svg>
+));
+
+const InfoCircleIcon = memo(({ size = 19, color = THEME.tealPrimary }: { size?: number; color?: string }) => (
+  <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
+    <Circle cx="12" cy="12" r="10" />
+    <Line x1="12" y1="16" x2="12" y2="12" />
+    <Line x1="12" y1="8" x2="12.01" y2="8" />
+  </Svg>
+));
+
+const HelpSupportIcon = memo(({ size = 19, color = THEME.amberAccent }: { size?: number; color?: string }) => (
+  <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
+    <Circle cx="12" cy="12" r="10" />
+    <Path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3" />
+    <Line x1="12" y1="17" x2="12.01" y2="17" />
+  </Svg>
+));
+
+const LogoutExitIcon = memo(({ size = 19, color = THEME.amberAccent }: { size?: number; color?: string }) => (
+  <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
+    <Path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+    <Polyline points="16 17 21 12 16 7" />
+    <Line x1="21" y1="12" x2="9" y2="12" />
+  </Svg>
+));
+
+const DeleteTrashIcon = memo(({ size = 19, color = THEME.errorColor }: { size?: number; color?: string }) => (
+  <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
+    <Polyline points="3 6 5 6 21 6" />
+    <Path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+    <Line x1="10" y1="11" x2="10" y2="17" />
+    <Line x1="14" y1="11" x2="14" y2="17" />
+  </Svg>
+));
+
+const ChevronRightIcon = memo(({ size = 18, color = THEME.textMuted }: { size?: number; color?: string }) => (
+  <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth={2.2} strokeLinecap="round" strokeLinejoin="round">
+    <Polyline points="9 18 15 12 9 6" />
+  </Svg>
+));
+
+const MailIcon = memo(({ size = 17, color = THEME.textOnTeal }: { size?: number; color?: string }) => (
+  <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth={2.3} strokeLinecap="round" strokeLinejoin="round">
+    <Rect x="2" y="4" width="20" height="16" rx="2" />
+    <Path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7" />
+  </Svg>
+));
 
 /* --------------------------------------------------------------------------
- * Main Settings Screen Component
+ * Hoisted & Memoized SettingRow (Never Unmounts on Parent State Changes)
  * ----------------------------------------------------------------------- */
-const SettingsScreen = () => {
-  const insets = useSafeAreaInsets();
-  const navigation = useNavigation<any>();
-  const { user, updateUser, reload, logout } = useUser() as any;
-  const { accessToken } = useAuth();
-  const { showToast } = useToast();
-  const { isConnected } = useNetworkStatus();
+interface SettingRowProps {
+  icon: React.ReactNode;
+  iconBg?: string;
+  label: string;
+  value?: string;
+  onPress?: () => void;
+  isDanger?: boolean;
+  isLast?: boolean;
+}
 
-  // --- Edit Profile State ---
-  const [showEditModal, setShowEditModal] = useState(false);
-  const [isUploadingPhoto, setIsUploadingPhoto] = useState(false);
-
-  // --- Visibility State ---
-  const [visibility, setVisibility] = useState<Visibility>(
-    (user?.visibility as Visibility) || "Public"
-  );
-  const [isUpdatingVisibility, setIsUpdatingVisibility] = useState(false);
-
-  // --- Delete Account State ---
-  const [showDeleteSheet, setShowDeleteSheet] = useState(false);
-  const [deletingAccount, setDeletingAccount] = useState(false);
-
-  // --- Help Center State ---
-  const [showHelpSheet, setShowHelpSheet] = useState(false);
-
-  useEffect(() => {
-    if (user?.visibility) {
-      setVisibility(user.visibility as Visibility);
-    }
-  }, [user?.visibility]);
-
-  // --- Photo Upload Handling ---
-  const handlePickPhoto = async () => {
-    if (isUploadingPhoto) return;
-    try {
-      const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
-      if (!permission.granted) {
-        Alert.alert(
-          "Permission Required",
-          "Photo library access is required to update your photo."
-        );
-        return;
-      }
-
-      const result = await ImagePicker.launchImageLibraryAsync({
-        mediaTypes: ["images" as any],
-        allowsEditing: true,
-        aspect: [1, 1],
-        quality: 1,
-        exif: false,
-        selectionLimit: 1,
-      });
-
-      if (result.canceled || !result.assets?.[0]) return;
-
-      const asset = result.assets[0];
-      await validateImageAsset(asset);
-
-      setIsUploadingPhoto(true);
-
-      const { variants, previewUri, base64Fallback } = await createAvatarVariants(asset);
-      if (updateUser) updateUser({ image: previewUri } as any);
-
-      const uploaded = await uploadAvatarVariants(variants, {
-        base64Fallback,
-        timeoutMs: 30000,
-      });
-
-      if (uploaded.user && updateUser) {
-        updateUser(uploaded.user);
-      } else if (uploaded.urls && updateUser) {
-        updateUser(uploaded.urls as any);
-      }
-      showToast({ title: "Profile photo updated" });
-      if (reload) reload().catch(() => {});
-    } catch (err: any) {
-      showToast({ title: err?.message || "Failed to upload photo" });
-    } finally {
-      setIsUploadingPhoto(false);
-    }
-  };
-
-  // --- Change Visibility ---
-  const handleSelectVisibility = async (newVis: Visibility) => {
-    if (newVis === visibility || isUpdatingVisibility) return;
-    setIsUpdatingVisibility(true);
-    setVisibility(newVis);
-    try {
-      Vibration.vibrate(20);
-    } catch {}
-
-    try {
-      if (updateUser) updateUser({ visibility: newVis } as any);
-      const res = await api.post("/update/visibility", { visibility: newVis });
-      if (res.data?.success) {
-        showToast({ title: `Profile set to ${newVis}` });
-      }
-      if (reload) reload().catch(() => {});
-    } catch (err: any) {
-      console.warn("Visibility update error:", err?.message);
-    } finally {
-      setIsUpdatingVisibility(false);
-    }
-  };
-
-  // --- Schedule Deletion ---
-  const handleScheduleDeletion = async () => {
-    if (!isConnected) {
-      showToast({ title: "Please connect to the Internet." });
-      return;
-    }
-    setDeletingAccount(true);
-    try {
-      const headers = accessToken ? { Authorization: `Bearer ${accessToken}` } : {};
-      const res = await api.post("/deletion/request", { email: user?.email }, { headers });
-      if (res.data?.success) {
-        const { deletionToken, scheduledAt, email } = res.data;
-        if (deletionToken) {
-          await AsyncStorage.setItem(
-            "pending_deletion_info",
-            JSON.stringify({ token: deletionToken, scheduledAt, email })
-          );
-        }
-        if (logout) await logout();
-        else {
-          await SecureStore.deleteItemAsync("accessToken").catch(() => {});
-          await AsyncStorage.removeItem("accessToken").catch(() => {});
-        }
-        setShowDeleteSheet(false);
-        showToast({ title: "Account deletion scheduled (48h grace period)" });
-        const webUrl = getAccountDeletionUrl(deletionToken, user?.email);
-        Linking.openURL(webUrl).catch(() => {});
-        navigation.reset({ index: 0, routes: [{ name: "Login" }] });
-      } else {
-        showToast({ title: res.data?.message || "Failed to schedule deletion." });
-      }
-    } catch (err: any) {
-      Alert.alert(
-        "Deletion Request Failed",
-        err?.response?.data?.message || err?.message || "Error scheduling deletion."
-      );
-    } finally {
-      setDeletingAccount(false);
-    }
-  };
-
-  const SettingRow = ({
+const SettingRow = memo(
+  ({
     icon,
     iconBg = THEME.tealSoftBg,
     label,
@@ -323,19 +178,15 @@ const SettingsScreen = () => {
     onPress,
     isDanger = false,
     isLast = false,
-  }: {
-    icon: React.ReactNode;
-    iconBg?: string;
-    label: string;
-    value?: string;
-    onPress?: () => void;
-    isDanger?: boolean;
-    isLast?: boolean;
-  }) => (
-    <TouchableOpacity
-      activeOpacity={0.75}
+  }: SettingRowProps) => (
+    <Pressable
       onPress={onPress}
-      style={[styles.settingRow, isLast && styles.settingRowLast]}
+      android_ripple={{ color: "rgba(255, 255, 255, 0.06)" }}
+      style={({ pressed }) => [
+        styles.settingRow,
+        isLast && styles.settingRowLast,
+        pressed && styles.settingRowPressed,
+      ]}
     >
       <View style={styles.settingRowLeft}>
         <View
@@ -357,20 +208,393 @@ const SettingsScreen = () => {
       </View>
       <View style={styles.settingRowRight}>
         {value ? <Text style={styles.settingValue}>{value}</Text> : null}
-        <MaterialIcons.ChevronRight
+        <ChevronRightIcon
           size={18}
           color={isDanger ? "rgba(239, 68, 68, 0.7)" : THEME.textMuted}
         />
       </View>
+    </Pressable>
+  )
+);
+
+/* --------------------------------------------------------------------------
+ * Lazy-Mounted Sheet Bodies
+ * ----------------------------------------------------------------------- */
+const HelpCenterSheetContent = memo(({ onContact }: { onContact: () => void }) => (
+  <View style={styles.sheetBody}>
+    <Text style={styles.sheetText}>
+      Need assistance with your account, reading streaks, or audio playback?
+      {"\n\n"}•{" "}
+      <Text style={{ color: THEME.tealPrimary, fontWeight: "700" }}>
+        Email Support:
+      </Text>{" "}
+      readaptsupport@gmail.com
+      {"\n"}•{" "}
+      <Text style={{ color: THEME.tealPrimary, fontWeight: "700" }}>
+        Response Time:
+      </Text>{" "}
+      Within 24 hours
+      {"\n"}•{" "}
+      <Text style={{ color: THEME.tealPrimary, fontWeight: "700" }}>
+        Account Issues:
+      </Text>{" "}
+      Include your username in your request.
+    </Text>
+    <TouchableOpacity
+      style={styles.helpActionBtn}
+      activeOpacity={0.85}
+      onPress={onContact}
+    >
+      <MailIcon size={17} color={THEME.textOnTeal} />
+      <Text style={styles.helpActionBtnText}>Contact Support</Text>
     </TouchableOpacity>
+  </View>
+));
+
+const LogoutSheetContent = memo(
+  ({ onStay, onConfirm }: { onStay: () => void; onConfirm: () => void }) => (
+    <View style={styles.sheetBody}>
+      <View style={styles.sheetActions}>
+        <TouchableOpacity
+          style={[styles.sheetBtn, styles.sheetDismissBtn]}
+          activeOpacity={0.82}
+          onPress={onStay}
+        >
+          <Text style={styles.sheetDismissText}>Stay</Text>
+        </TouchableOpacity>
+        <TouchableOpacity
+          style={[styles.sheetBtn, styles.sheetConfirmBtn]}
+          activeOpacity={0.85}
+          onPress={onConfirm}
+        >
+          <Text style={styles.sheetConfirmText}>Log Out</Text>
+        </TouchableOpacity>
+      </View>
+    </View>
+  )
+);
+
+const DeleteAccountSheetContent = memo(
+  ({
+    deletingAccount,
+    onKeep,
+    onConfirm,
+  }: {
+    deletingAccount: boolean;
+    onKeep: () => void;
+    onConfirm: () => void;
+  }) => (
+    <View style={styles.sheetBody}>
+      <Text style={styles.sheetText}>
+        Your account will enter a{" "}
+        <Text style={{ color: THEME.amberAccent, fontWeight: "700" }}>
+          48-hour grace period
+        </Text>
+        .{"\n\n"}• Streaks, progress, bookmarks, and downloads will be{" "}
+        <Text style={{ color: THEME.errorColor, fontWeight: "700" }}>
+          permanently deleted
+        </Text>
+        .{"\n"}• Chapter comments will remain{" "}
+        <Text style={{ color: THEME.tealPrimary, fontWeight: "700" }}>
+          anonymized
+        </Text>
+        .{"\n"}• You can cancel anytime within 48 hours simply by logging back in.
+      </Text>
+      <View style={styles.sheetActions}>
+        <TouchableOpacity
+          style={[styles.sheetBtn, styles.sheetDismissBtn]}
+          activeOpacity={0.82}
+          disabled={deletingAccount}
+          onPress={onKeep}
+        >
+          <Text style={styles.sheetDismissText}>Keep Account</Text>
+        </TouchableOpacity>
+        <TouchableOpacity
+          style={[styles.sheetBtn, styles.sheetConfirmBtn]}
+          activeOpacity={0.85}
+          disabled={deletingAccount}
+          onPress={onConfirm}
+        >
+          {deletingAccount ? (
+            <ActivityIndicator color="#FFFFFF" size="small" />
+          ) : (
+            <Text style={styles.sheetConfirmText}>Schedule Deletion</Text>
+          )}
+        </TouchableOpacity>
+      </View>
+    </View>
+  )
+);
+
+/* --------------------------------------------------------------------------
+ * Main Settings Screen Component
+ * ----------------------------------------------------------------------- */
+const SettingsScreen = () => {
+  const insets = useSafeAreaInsets();
+  const navigation = useNavigation<any>();
+  const { user, updateUser, logout } = useUser() as any;
+  const { accessToken } = useAuth();
+  const { showToast } = useToast();
+  const { isConnected } = useNetworkStatus();
+
+  const [showEditModal, setShowEditModal] = useState(false);
+  const [isUploadingPhoto, setIsUploadingPhoto] = useState(false);
+  const [visibility, setVisibility] = useState<Visibility>(
+    (user?.visibility as Visibility) || "Public"
   );
+  const [showDeleteSheet, setShowDeleteSheet] = useState(false);
+  const [deletingAccount, setDeletingAccount] = useState(false);
+  const [showHelpSheet, setShowHelpSheet] = useState(false);
+  const [showLogoutSheet, setShowLogoutSheet] = useState(false);
+
+  // Synchronous ref-locks & cooldowns to protect free-tier DB & prevent double-taps
+  const isMountedRef = useRef(true);
+  const isUploadingPhotoRef = useRef(false);
+  const isUpdatingVisRef = useRef(false);
+  const isDeletingRef = useRef(false);
+  const isLoggingOutRef = useRef(false);
+  const lastNavTapRef = useRef(0);
+  const lastVisToggleRef = useRef(0);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (user?.visibility && !isUpdatingVisRef.current) {
+      setVisibility(user.visibility as Visibility);
+    }
+  }, [user?.visibility]);
+
+  const safeNavigateTo = useCallback(
+    (routeName: string) => {
+      const now = Date.now();
+      if (now - lastNavTapRef.current < 450) return;
+      lastNavTapRef.current = now;
+      navigation.navigate(routeName);
+    },
+    [navigation]
+  );
+
+  // --- Photo Upload Handling (Offline check + Rollback + Zero Redundant DB Read) ---
+  const handlePickPhoto = useCallback(async () => {
+    if (isUploadingPhotoRef.current) return;
+    if (!isConnected) {
+      showToast({ title: "Please connect to the Internet to change your photo." });
+      return;
+    }
+
+    const previousImage = user?.image;
+
+    try {
+      const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!permission.granted) {
+        if (!permission.canAskAgain) {
+          Alert.alert(
+            "Photo permission needed",
+            "Readapt needs access to your photos to update your profile picture.",
+            [
+              { text: "Not now", style: "cancel" },
+              {
+                text: "Open settings",
+                onPress: () => Linking.openSettings().catch(() => {}),
+              },
+            ]
+          );
+        } else {
+          showToast({ title: "Photo library permission is required." });
+        }
+        return;
+      }
+
+      const result = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ["images" as any],
+        allowsEditing: true,
+        aspect: [1, 1],
+        quality: 1,
+        exif: false,
+        selectionLimit: 1,
+      });
+
+      if (result.canceled || !result.assets?.[0]) return;
+
+      const asset = result.assets[0];
+      await validateImageAsset(asset);
+
+      isUploadingPhotoRef.current = true;
+      if (isMountedRef.current) setIsUploadingPhoto(true);
+
+      const { variants, previewUri, base64Fallback } = await createAvatarVariants(asset);
+      if (!isMountedRef.current) return;
+      updateUser?.({ image: previewUri } as any);
+
+      const uploaded = await uploadAvatarVariants(variants, {
+        base64Fallback,
+        timeoutMs: 30000,
+      });
+
+      if (!isMountedRef.current) return;
+
+      if (uploaded.user) {
+        updateUser?.(uploaded.user);
+      } else if (uploaded.urls) {
+        updateUser?.(uploaded.urls as any);
+      }
+      showToast({ title: "Profile photo updated" });
+    } catch (err: any) {
+      // Rollback local preview URI so broken cache path never persists
+      if (previousImage !== undefined) {
+        updateUser?.({ image: previousImage } as any);
+      }
+      if (isMountedRef.current) {
+        showToast({ title: err?.message || "Failed to upload photo" });
+      }
+    } finally {
+      isUploadingPhotoRef.current = false;
+      if (isMountedRef.current) setIsUploadingPhoto(false);
+    }
+  }, [isConnected, user?.image, updateUser, showToast]);
+
+  // --- Change Visibility (Offline check + 800ms Cooldown + Rollback + Zero Redundant DB Read) ---
+  const handleSelectVisibility = useCallback(
+    async (newVis: Visibility) => {
+      if (newVis === visibility || isUpdatingVisRef.current) return;
+
+      const now = Date.now();
+      if (now - lastVisToggleRef.current < 800) return;
+
+      if (!isConnected) {
+        showToast({ title: "You're offline. Connect to change visibility." });
+        return;
+      }
+
+      const prevVis = visibility;
+      lastVisToggleRef.current = now;
+      isUpdatingVisRef.current = true;
+      setVisibility(newVis);
+      updateUser?.({ visibility: newVis } as any);
+
+      try {
+        Vibration.vibrate(12);
+      } catch {}
+
+      try {
+        const res = await api.post(
+          "/update/visibility",
+          { visibility: newVis },
+          { timeout: 10000 }
+        );
+        if (!isMountedRef.current) return;
+
+        if (res.data?.success !== false) {
+          showToast({ title: `Profile set to ${newVis}` });
+        } else {
+          setVisibility(prevVis);
+          updateUser?.({ visibility: prevVis } as any);
+          showToast({ title: res.data?.message || "Could not update visibility." });
+        }
+      } catch (err: any) {
+        // Strict rollback so UI never drifts from database truth
+        if (isMountedRef.current) {
+          setVisibility(prevVis);
+          showToast({
+            title:
+              err?.response?.data?.message ||
+              "Could not update visibility. Please try again.",
+          });
+        }
+        updateUser?.({ visibility: prevVis } as any);
+      } finally {
+        isUpdatingVisRef.current = false;
+      }
+    },
+    [visibility, isConnected, updateUser, showToast]
+  );
+
+  // --- Logout (Ref-locked, Clean Sheet UX) ---
+  const handleConfirmLogout = useCallback(async () => {
+    if (isLoggingOutRef.current) return;
+    isLoggingOutRef.current = true;
+    setShowLogoutSheet(false);
+    try {
+      if (logout) await logout();
+    } catch {
+    } finally {
+      isLoggingOutRef.current = false;
+    }
+    navigation.reset({ index: 0, routes: [{ name: "Login" }] });
+  }, [logout, navigation]);
+
+  // --- Schedule Deletion (Ref-locked + Offline check) ---
+  const handleScheduleDeletion = useCallback(async () => {
+    if (isDeletingRef.current) return;
+    if (!isConnected) {
+      showToast({ title: "Please connect to the Internet." });
+      return;
+    }
+
+    isDeletingRef.current = true;
+    setDeletingAccount(true);
+    try {
+      const headers = accessToken ? { Authorization: `Bearer ${accessToken}` } : {};
+      const res = await api.post(
+        "/deletion/request",
+        { email: user?.email },
+        { headers, timeout: 15000 }
+      );
+      if (res.data?.success) {
+        const { deletionToken, scheduledAt, email } = res.data;
+        if (deletionToken) {
+          await AsyncStorage.setItem(
+            "pending_deletion_info",
+            JSON.stringify({ token: deletionToken, scheduledAt, email })
+          );
+        }
+        if (logout) {
+          await logout();
+        } else {
+          await SecureStore.deleteItemAsync("accessToken").catch(() => {});
+          await AsyncStorage.removeItem("accessToken").catch(() => {});
+        }
+        if (isMountedRef.current) setShowDeleteSheet(false);
+        showToast({ title: "Account deletion scheduled (48h grace period)" });
+        const webUrl = getAccountDeletionUrl(deletionToken, user?.email);
+        Linking.openURL(webUrl).catch(() => {});
+        navigation.reset({ index: 0, routes: [{ name: "Login" }] });
+      } else {
+        showToast({ title: res.data?.message || "Failed to schedule deletion." });
+      }
+    } catch (err: any) {
+      Alert.alert(
+        "Deletion Request Failed",
+        err?.response?.data?.message || err?.message || "Error scheduling deletion."
+      );
+    } finally {
+      isDeletingRef.current = false;
+      if (isMountedRef.current) setDeletingAccount(false);
+    }
+  }, [isConnected, accessToken, user?.email, logout, navigation, showToast]);
+
+  const handleGoBack = useCallback(() => navigation.goBack(), [navigation]);
+  const handleOpenRecentReads = useCallback(() => safeNavigateTo("RecentReads"), [safeNavigateTo]);
+  const handleOpenLikedContent = useCallback(() => safeNavigateTo("LikedContent"), [safeNavigateTo]);
+  const handleOpenAbout = useCallback(() => safeNavigateTo("About"), [safeNavigateTo]);
+  const handleOpenHelp = useCallback(() => setShowHelpSheet(true), []);
+  const handleOpenLogout = useCallback(() => setShowLogoutSheet(true), []);
+  const handleOpenDelete = useCallback(() => setShowDeleteSheet(true), []);
+  const handleContactSupport = useCallback(() => {
+    Linking.openURL("mailto:readaptsupport@gmail.com").catch(() => {});
+  }, []);
 
   return (
     <View style={[styles.container, { paddingTop: insets.top }]}>
-      {/* Ambient Top Teal Glow */}
+      {/* Ambient Top Teal Gradient Drop */}
       <LinearGradient
         colors={["rgba(0, 210, 180, 0.14)", "rgba(7, 11, 13, 0)"]}
-        locations={[0, 0.4]}
+        locations={[0, 0.45]}
         style={styles.ambientTopGlow}
         pointerEvents="none"
       />
@@ -378,12 +602,12 @@ const SettingsScreen = () => {
       {/* Header Bar */}
       <View style={styles.header}>
         <TouchableOpacity
-          onPress={() => navigation.goBack()}
+          onPress={handleGoBack}
           style={styles.backButton}
-          activeOpacity={0.75}
+          activeOpacity={0.7}
           hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
         >
-          <MaterialIcons.BackChevron size={24} color="#FFFFFF" />
+          <BackChevronIcon size={22} color="#FFFFFF" />
         </TouchableOpacity>
         <Text style={styles.headerTitle}>Settings</Text>
         <View style={styles.headerSpacer} />
@@ -391,12 +615,13 @@ const SettingsScreen = () => {
 
       <ScrollView
         showsVerticalScrollIndicator={false}
+        overScrollMode="never"
         contentContainerStyle={[
           styles.scrollContent,
           { paddingBottom: Math.max(insets.bottom + 28, 40) },
         ]}
       >
-        {/* Profile Card Summary & Edit Pill CTA */}
+        {/* Profile Summary Card */}
         <View style={styles.profileSummaryCard}>
           <CachedImage
             uri={user?.image}
@@ -427,18 +652,11 @@ const SettingsScreen = () => {
           </View>
           <TouchableOpacity
             style={styles.editProfileBtn}
-            activeOpacity={0.85}
+            activeOpacity={0.82}
             onPress={() => setShowEditModal(true)}
           >
-            <LinearGradient
-              colors={[THEME.tealLight, THEME.tealPrimary, THEME.tealDeep]}
-              start={{ x: 0.08, y: 0 }}
-              end={{ x: 0.92, y: 1 }}
-              style={styles.editProfileBtnGradient}
-            >
-              <MaterialIcons.EditPencil size={14} color={THEME.textOnTeal} />
-              <Text style={styles.editProfileBtnText}>Edit</Text>
-            </LinearGradient>
+            <EditPencilIcon size={14} color={THEME.textOnTeal} />
+            <Text style={styles.editProfileBtnText}>Edit</Text>
           </TouchableOpacity>
         </View>
 
@@ -446,12 +664,13 @@ const SettingsScreen = () => {
         <View style={styles.section}>
           <Text style={styles.sectionHeader}>PROFILE VISIBILITY</Text>
 
-          <TouchableOpacity
-            style={[
+          <Pressable
+            style={({ pressed }) => [
               styles.visibilityCard,
               visibility === "Public" && styles.visibilityCardActive,
+              pressed && styles.cardPressed,
             ]}
-            activeOpacity={0.78}
+            android_ripple={{ color: "rgba(255, 255, 255, 0.05)" }}
             onPress={() => handleSelectVisibility("Public")}
           >
             <View
@@ -460,8 +679,8 @@ const SettingsScreen = () => {
                 visibility === "Public" && styles.visIconBadgeActive,
               ]}
             >
-              <MaterialIcons.PublicGlobe
-                size={21}
+              <PublicGlobeIcon
+                size={20}
                 color={
                   visibility === "Public"
                     ? THEME.tealPrimary
@@ -483,14 +702,15 @@ const SettingsScreen = () => {
             >
               {visibility === "Public" && <View style={styles.radioInner} />}
             </View>
-          </TouchableOpacity>
+          </Pressable>
 
-          <TouchableOpacity
-            style={[
+          <Pressable
+            style={({ pressed }) => [
               styles.visibilityCard,
               visibility === "Private" && styles.visibilityCardActive,
+              pressed && styles.cardPressed,
             ]}
-            activeOpacity={0.78}
+            android_ripple={{ color: "rgba(255, 255, 255, 0.05)" }}
             onPress={() => handleSelectVisibility("Private")}
           >
             <View
@@ -499,8 +719,8 @@ const SettingsScreen = () => {
                 visibility === "Private" && styles.visIconBadgeActive,
               ]}
             >
-              <MaterialIcons.PrivateLock
-                size={21}
+              <PrivateLockIcon
+                size={20}
                 color={
                   visibility === "Private"
                     ? THEME.tealPrimary
@@ -522,7 +742,7 @@ const SettingsScreen = () => {
             >
               {visibility === "Private" && <View style={styles.radioInner} />}
             </View>
-          </TouchableOpacity>
+          </Pressable>
         </View>
 
         {/* Content & History Section */}
@@ -530,17 +750,17 @@ const SettingsScreen = () => {
           <Text style={styles.sectionHeader}>CONTENT &amp; HISTORY</Text>
           <View style={styles.cardGroup}>
             <SettingRow
-              icon={<MaterialIcons.HistoryBook size={19} color={THEME.tealPrimary} />}
+              icon={<HistoryBookIcon />}
               iconBg={THEME.tealSoftBg}
               label="Recent Reads"
-              onPress={() => navigation.navigate("RecentReads")}
+              onPress={handleOpenRecentReads}
             />
             <SettingRow
-              icon={<MaterialIcons.FavoriteHeart size={19} color={THEME.roseAccent} />}
+              icon={<FavoriteHeartIcon />}
               iconBg={THEME.roseSoftBg}
               label="Liked Content"
               isLast
-              onPress={() => navigation.navigate("LikedContent")}
+              onPress={handleOpenLikedContent}
             />
           </View>
         </View>
@@ -550,17 +770,17 @@ const SettingsScreen = () => {
           <Text style={styles.sectionHeader}>SUPPORT &amp; ABOUT</Text>
           <View style={styles.cardGroup}>
             <SettingRow
-              icon={<MaterialIcons.InfoCircle size={19} color={THEME.tealPrimary} />}
+              icon={<InfoCircleIcon />}
               iconBg={THEME.tealSoftBg}
               label="About this App"
-              onPress={() => navigation.navigate("About")}
+              onPress={handleOpenAbout}
             />
             <SettingRow
-              icon={<MaterialIcons.HelpSupport size={19} color={THEME.amberAccent} />}
+              icon={<HelpSupportIcon />}
               iconBg={THEME.amberSoftBg}
               label="Help Center"
               isLast
-              onPress={() => setShowHelpSheet(true)}
+              onPress={handleOpenHelp}
             />
           </View>
         </View>
@@ -570,41 +790,25 @@ const SettingsScreen = () => {
           <Text style={styles.sectionHeader}>ACCOUNT</Text>
           <View style={styles.cardGroup}>
             <SettingRow
-              icon={<MaterialIcons.LogoutExit size={19} color={THEME.amberAccent} />}
+              icon={<LogoutExitIcon />}
               iconBg={THEME.amberSoftBg}
               label="Log Out"
-              onPress={() => {
-                Alert.alert(
-                  "Log Out",
-                  "Are you sure you want to log out of READAPT?",
-                  [
-                    { text: "Cancel", style: "cancel" },
-                    {
-                      text: "Log Out",
-                      style: "destructive",
-                      onPress: async () => {
-                        if (logout) await logout();
-                        navigation.reset({ index: 0, routes: [{ name: "Login" }] });
-                      },
-                    },
-                  ]
-                );
-              }}
+              onPress={handleOpenLogout}
             />
             <SettingRow
-              icon={<MaterialIcons.DeleteTrash size={19} color={THEME.errorColor} />}
+              icon={<DeleteTrashIcon />}
               label="Delete Account"
               isDanger
               isLast
-              onPress={() => setShowDeleteSheet(true)}
+              onPress={handleOpenDelete}
             />
           </View>
         </View>
 
-        <Text style={styles.appVersion}>READAPT · Version 1.0.2</Text>
+        <Text style={styles.appVersion}>READAPT · Version {APP_VERSION}</Text>
       </ScrollView>
 
-      {/* Edit Profile Full-Screen Sheet */}
+      {/* Edit Profile Sheet */}
       <ProfileEditSheet
         visible={showEditModal}
         onClose={() => setShowEditModal(false)}
@@ -612,103 +816,51 @@ const SettingsScreen = () => {
         isUploadingPhoto={isUploadingPhoto}
       />
 
-      {/* Help Center Sheet */}
+      {/* Help Center Sheet (Lazy-mounted) */}
       <UpgradeSheet
         visible={showHelpSheet}
         onClose={() => setShowHelpSheet(false)}
         title="Help & Support"
       >
-        <View style={styles.sheetBody}>
-          <Text style={styles.sheetText}>
-            Need assistance with your account, reading streaks, or audio playback?
-            {"\n\n"}•{" "}
-            <Text style={{ color: THEME.tealPrimary, fontWeight: "700" }}>
-              Email Support:
-            </Text>{" "}
-            readaptsupport@gmail.com
-            {"\n"}•{" "}
-            <Text style={{ color: THEME.tealPrimary, fontWeight: "700" }}>
-              Response Time:
-            </Text>{" "}
-            Within 24 hours
-            {"\n"}•{" "}
-            <Text style={{ color: THEME.tealPrimary, fontWeight: "700" }}>
-              Account Issues:
-            </Text>{" "}
-            Include your username in your request.
-          </Text>
-          <TouchableOpacity
-            style={styles.helpActionBtn}
-            activeOpacity={0.86}
-            onPress={() => {
-              Linking.openURL("mailto:readaptsupport@gmail.com").catch(() => {});
-            }}
-          >
-            <LinearGradient
-              colors={[THEME.tealLight, THEME.tealPrimary, THEME.tealDeep]}
-              start={{ x: 0.08, y: 0 }}
-              end={{ x: 0.92, y: 1 }}
-              style={styles.saveBtnGradient}
-            >
-              <MaterialIcons.Mail size={17} color={THEME.textOnTeal} />
-              <Text style={styles.helpActionBtnText}>Contact Support</Text>
-            </LinearGradient>
-          </TouchableOpacity>
-        </View>
+        {showHelpSheet ? (
+          <HelpCenterSheetContent onContact={handleContactSupport} />
+        ) : null}
       </UpgradeSheet>
 
-      {/* Delete Account Confirmation Sheet */}
+      {/* Logout Confirmation Sheet (Lazy-mounted, consistent with Profile) */}
+      <UpgradeSheet
+        visible={showLogoutSheet}
+        onClose={() => setShowLogoutSheet(false)}
+        title="Are you sure you want to log out?"
+      >
+        {showLogoutSheet ? (
+          <LogoutSheetContent
+            onStay={() => setShowLogoutSheet(false)}
+            onConfirm={handleConfirmLogout}
+          />
+        ) : null}
+      </UpgradeSheet>
+
+      {/* Delete Account Confirmation Sheet (Lazy-mounted) */}
       <UpgradeSheet
         visible={showDeleteSheet}
         onClose={() => !deletingAccount && setShowDeleteSheet(false)}
         title="Delete Your Account?"
       >
-        <View style={styles.sheetBody}>
-          <Text style={styles.sheetText}>
-            Your account will enter a{" "}
-            <Text style={{ color: THEME.amberAccent, fontWeight: "700" }}>
-              48-hour grace period
-            </Text>
-            .{"\n\n"}• Streaks, progress, bookmarks, and downloads will be{" "}
-            <Text style={{ color: THEME.errorColor, fontWeight: "700" }}>
-              permanently deleted
-            </Text>
-            .{"\n"}• Chapter comments will remain{" "}
-            <Text style={{ color: THEME.tealPrimary, fontWeight: "700" }}>
-              anonymized
-            </Text>
-            .{"\n"}• You can cancel anytime within 48 hours simply by logging back in.
-          </Text>
-          <View style={styles.sheetActions}>
-            <TouchableOpacity
-              style={[styles.sheetBtn, styles.sheetDismissBtn]}
-              activeOpacity={0.8}
-              disabled={deletingAccount}
-              onPress={() => setShowDeleteSheet(false)}
-            >
-              <Text style={styles.sheetDismissText}>Keep Account</Text>
-            </TouchableOpacity>
-            <TouchableOpacity
-              style={[styles.sheetBtn, styles.sheetConfirmBtn]}
-              activeOpacity={0.85}
-              disabled={deletingAccount}
-              onPress={handleScheduleDeletion}
-            >
-              {deletingAccount ? (
-                <ActivityIndicator color="#FFFFFF" size="small" />
-              ) : (
-                <Text style={styles.sheetConfirmText}>Schedule Deletion</Text>
-              )}
-            </TouchableOpacity>
-          </View>
-        </View>
+        {showDeleteSheet ? (
+          <DeleteAccountSheetContent
+            deletingAccount={deletingAccount}
+            onKeep={() => setShowDeleteSheet(false)}
+            onConfirm={handleScheduleDeletion}
+          />
+        ) : null}
       </UpgradeSheet>
     </View>
   );
 };
 
 /* --------------------------------------------------------------------------
- * Styles (Consistent with READAPT Design System)
+ * Styles (Unified Matte Dark Design System)
  * ----------------------------------------------------------------------- */
 const styles = StyleSheet.create({
   container: {
@@ -720,34 +872,36 @@ const styles = StyleSheet.create({
     top: 0,
     left: 0,
     right: 0,
-    height: 280,
+    height: 260,
   },
   header: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    paddingHorizontal: 22,
-    paddingVertical: 14,
+    paddingHorizontal: GUTTER,
+    paddingVertical: 12,
   },
   backButton: {
-    width: 40,
-    height: 40,
-    borderRadius: 20,
+    width: 38,
+    height: 38,
+    borderRadius: 19,
     alignItems: "center",
     justifyContent: "center",
-    backgroundColor: "rgba(255, 255, 255, 0.06)",
+    backgroundColor: THEME.bgSubtle,
+    borderWidth: 1,
+    borderColor: THEME.border,
   },
   headerTitle: {
-    fontSize: 18.5,
+    fontSize: 18,
     fontWeight: "800",
     color: THEME.textPrimary,
     letterSpacing: -0.2,
   },
   headerSpacer: {
-    width: 40,
+    width: 38,
   },
   scrollContent: {
-    paddingHorizontal: 22,
+    paddingHorizontal: GUTTER,
     paddingTop: 10,
   },
 
@@ -756,27 +910,27 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     backgroundColor: THEME.bgCard,
-    borderWidth: 1.2,
+    borderWidth: 1,
     borderColor: THEME.borderTeal,
-    borderRadius: 20,
-    padding: 16,
-    marginBottom: 24,
+    borderRadius: 16,
+    padding: 15,
+    marginBottom: 22,
   },
   summaryAvatar: {
-    width: 54,
-    height: 54,
-    borderRadius: 27,
+    width: 52,
+    height: 52,
+    borderRadius: 26,
     borderWidth: 2,
     borderColor: THEME.tealPrimary,
   },
   summaryInfo: {
     flex: 1,
-    marginLeft: 14,
+    marginLeft: 13,
     marginRight: 10,
   },
   summaryName: {
     color: THEME.textPrimary,
-    fontSize: 17,
+    fontSize: 16.5,
     fontWeight: "800",
     marginBottom: 2,
   },
@@ -789,9 +943,9 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     alignSelf: "flex-start",
-    backgroundColor: "rgba(0, 210, 180, 0.12)",
+    backgroundColor: THEME.tealSoftBg,
     borderWidth: 1,
-    borderColor: "rgba(0, 210, 180, 0.28)",
+    borderColor: THEME.borderTeal,
     borderRadius: 8,
     paddingHorizontal: 8,
     paddingVertical: 3,
@@ -804,21 +958,13 @@ const styles = StyleSheet.create({
     fontWeight: "700",
   },
   editProfileBtn: {
-    height: 38,
-    borderRadius: 19,
-    overflow: "hidden",
-    shadowColor: THEME.tealPrimary,
-    shadowOffset: { width: 0, height: 3 },
-    shadowOpacity: 0.28,
-    shadowRadius: 8,
-    elevation: 4,
-  },
-  editProfileBtnGradient: {
-    flex: 1,
+    height: 36,
+    borderRadius: 12,
+    backgroundColor: THEME.tealPrimary,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
-    paddingHorizontal: 15,
+    paddingHorizontal: 14,
     gap: 6,
   },
   editProfileBtnText: {
@@ -829,44 +975,47 @@ const styles = StyleSheet.create({
 
   /* Sections & Card Groups */
   section: {
-    marginBottom: 22,
+    marginBottom: 20,
   },
   sectionHeader: {
-    fontSize: 11.5,
+    fontSize: 11,
     fontWeight: "800",
     color: THEME.textSecondary,
     letterSpacing: 0.9,
-    marginBottom: 10,
-    marginLeft: 4,
+    marginBottom: 9,
+    marginLeft: 2,
   },
   cardGroup: {
     backgroundColor: THEME.bgCard,
-    borderWidth: 1.2,
+    borderWidth: 1,
     borderColor: THEME.border,
-    borderRadius: 20,
+    borderRadius: 16,
     overflow: "hidden",
   },
   settingRow: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    paddingVertical: 15,
-    paddingHorizontal: 16,
+    paddingVertical: 14,
+    paddingHorizontal: 15,
     borderBottomWidth: 1,
-    borderBottomColor: "rgba(255, 255, 255, 0.05)",
+    borderBottomColor: THEME.borderHairline,
   },
   settingRowLast: {
     borderBottomWidth: 0,
   },
+  settingRowPressed: {
+    backgroundColor: THEME.bgCardPressed,
+  },
   settingRowLeft: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 14,
+    gap: 13,
   },
   iconWrap: {
-    width: 38,
-    height: 38,
-    borderRadius: 12,
+    width: 36,
+    height: 36,
+    borderRadius: 11,
     alignItems: "center",
     justifyContent: "center",
   },
@@ -891,21 +1040,25 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     backgroundColor: THEME.bgCard,
-    borderWidth: 1.2,
+    borderWidth: 1,
     borderColor: THEME.border,
-    borderRadius: 18,
-    padding: 16,
-    marginBottom: 11,
+    borderRadius: 16,
+    padding: 15,
+    marginBottom: 10,
+    overflow: "hidden",
   },
   visibilityCardActive: {
     borderColor: THEME.tealPrimary,
-    backgroundColor: "rgba(0, 210, 180, 0.09)",
+    backgroundColor: "rgba(0, 210, 180, 0.08)",
+  },
+  cardPressed: {
+    opacity: 0.9,
   },
   visIconBadge: {
-    width: 40,
-    height: 40,
-    borderRadius: 12,
-    backgroundColor: "rgba(255, 255, 255, 0.05)",
+    width: 38,
+    height: 38,
+    borderRadius: 11,
+    backgroundColor: THEME.bgSubtle,
     alignItems: "center",
     justifyContent: "center",
   },
@@ -914,13 +1067,13 @@ const styles = StyleSheet.create({
   },
   visTextWrap: {
     flex: 1,
-    paddingHorizontal: 14,
+    paddingHorizontal: 13,
   },
   visTitle: {
     color: THEME.textPrimary,
-    fontSize: 15.5,
+    fontSize: 15,
     fontWeight: "700",
-    marginBottom: 3,
+    marginBottom: 2,
   },
   visDesc: {
     color: THEME.textSecondary,
@@ -928,9 +1081,9 @@ const styles = StyleSheet.create({
     lineHeight: 17.5,
   },
   radioBtn: {
-    width: 22,
-    height: 22,
-    borderRadius: 11,
+    width: 21,
+    height: 21,
+    borderRadius: 10.5,
     borderWidth: 2,
     borderColor: THEME.border,
     alignItems: "center",
@@ -946,229 +1099,11 @@ const styles = StyleSheet.create({
     backgroundColor: THEME.tealPrimary,
   },
   appVersion: {
-    fontSize: 12,
+    fontSize: 11.5,
     color: THEME.textMuted,
     textAlign: "center",
     marginTop: 6,
     fontWeight: "500",
-  },
-
-  /* Edit Profile Bottom Modal */
-  modalBackdrop: {
-    flex: 1,
-    backgroundColor: "rgba(0, 0, 0, 0.72)",
-    justifyContent: "flex-end",
-  },
-  modalSheet: {
-    backgroundColor: THEME.bgModal,
-    borderTopLeftRadius: 28,
-    borderTopRightRadius: 28,
-    borderTopWidth: 1.2,
-    borderTopColor: THEME.borderTeal,
-    paddingHorizontal: 22,
-    paddingTop: 10,
-    maxHeight: "90%",
-  },
-  modalHandleWrap: {
-    alignItems: "center",
-    paddingVertical: 6,
-  },
-  modalHandle: {
-    width: 42,
-    height: 4.5,
-    borderRadius: 999,
-    backgroundColor: "rgba(255, 255, 255, 0.22)",
-  },
-  modalHeader: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    marginTop: 4,
-    marginBottom: 20,
-    paddingBottom: 14,
-    borderBottomWidth: 1,
-    borderBottomColor: "rgba(255, 255, 255, 0.07)",
-  },
-  modalHeaderTitle: {
-    color: THEME.textPrimary,
-    fontSize: 18.5,
-    fontWeight: "800",
-  },
-  modalCloseBtn: {
-    width: 34,
-    height: 34,
-    borderRadius: 17,
-    backgroundColor: "rgba(255, 255, 255, 0.06)",
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  photoPickerContainer: {
-    alignItems: "center",
-    marginBottom: 22,
-  },
-  photoPickerWrapper: {
-    width: 100,
-    height: 100,
-    borderRadius: 50,
-    alignItems: "center",
-    justifyContent: "center",
-    position: "relative",
-  },
-  editAvatarImage: {
-    width: 86,
-    height: 86,
-    borderRadius: 43,
-  },
-  staticPhotoRing: {
-    position: "absolute",
-    width: 96,
-    height: 96,
-    borderRadius: 48,
-    borderWidth: 2.5,
-    borderColor: THEME.tealPrimary,
-  },
-  photoOverlayBadge: {
-    position: "absolute",
-    bottom: 2,
-    right: 2,
-    backgroundColor: THEME.tealPrimary,
-    width: 28,
-    height: 28,
-    borderRadius: 14,
-    alignItems: "center",
-    justifyContent: "center",
-    borderWidth: 2.5,
-    borderColor: THEME.bgModal,
-  },
-  spinnerRing: {
-    position: "absolute",
-    width: 100,
-    height: 100,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  changePhotoText: {
-    color: THEME.textSecondary,
-    fontSize: 12.5,
-    fontWeight: "600",
-    marginTop: 8,
-  },
-  fieldGroup: {
-    marginBottom: 18,
-  },
-  fieldLabel: {
-    color: THEME.textSecondary,
-    fontSize: 11.5,
-    fontWeight: "800",
-    marginBottom: 8,
-    marginLeft: 4,
-    letterSpacing: 0.7,
-  },
-  nameInputCard: {
-    flexDirection: "row",
-    alignItems: "center",
-    backgroundColor: THEME.bgCard,
-    borderWidth: 1.2,
-    borderColor: THEME.border,
-    borderRadius: 18,
-    paddingHorizontal: 18,
-    height: 56,
-  },
-  nameTextInput: {
-    flex: 1,
-    color: THEME.textPrimary,
-    fontSize: 16,
-    fontWeight: "500",
-    paddingVertical: 14,
-  },
-  inlineCharCounter: {
-    color: THEME.textMuted,
-    fontSize: 12,
-    fontWeight: "600",
-    marginLeft: 10,
-  },
-  inputRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    backgroundColor: THEME.bgCard,
-    borderWidth: 1.2,
-    borderColor: THEME.border,
-    borderRadius: 18,
-    paddingHorizontal: 18,
-    height: 56,
-  },
-  inputError: {
-    borderColor: THEME.errorColor,
-    backgroundColor: "rgba(239, 68, 68, 0.06)",
-  },
-  inputSuccess: {
-    borderColor: THEME.tealPrimary,
-    backgroundColor: "rgba(0, 210, 180, 0.06)",
-  },
-  fixedAt: {
-    color: THEME.tealPrimary,
-    fontSize: 16.5,
-    fontWeight: "700",
-    marginRight: 6,
-  },
-  inputFlex: {
-    flex: 1,
-    color: THEME.textPrimary,
-    fontSize: 16,
-    fontWeight: "500",
-    paddingVertical: 14,
-  },
-  availIconWrap: {
-    marginLeft: 8,
-    width: 22,
-    alignItems: "center",
-  },
-  feedbackText: {
-    fontSize: 12.5,
-    fontWeight: "600",
-    marginTop: 7,
-    paddingHorizontal: 6,
-    color: THEME.textSecondary,
-  },
-  saveProfileBtn: {
-    height: 54,
-    borderRadius: 27,
-    overflow: "hidden",
-    marginTop: 8,
-    marginBottom: 12,
-    shadowColor: THEME.tealPrimary,
-    shadowOffset: { width: 0, height: 5 },
-    shadowOpacity: 0.3,
-    shadowRadius: 12,
-    elevation: 6,
-  },
-  saveBtnGradient: {
-    flex: 1,
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 8,
-  },
-  disabledBtnInner: {
-    flex: 1,
-    backgroundColor: "#141D21",
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  saveProfileBtnDisabled: {
-    shadowOpacity: 0,
-    elevation: 0,
-  },
-  saveProfileBtnText: {
-    color: THEME.textOnTeal,
-    fontSize: 16.5,
-    fontWeight: "800",
-    letterSpacing: 0.25,
-  },
-  saveProfileBtnTextDisabled: {
-    color: THEME.textMuted,
-    fontSize: 16.5,
-    fontWeight: "700",
   },
 
   /* UpgradeSheet Inner Bodies */
@@ -1179,33 +1114,37 @@ const styles = StyleSheet.create({
   sheetText: {
     fontSize: 14,
     lineHeight: 22,
-    color: "#D1D5DB",
+    color: "#cbd5e1",
   },
   helpActionBtn: {
-    height: 52,
-    borderRadius: 26,
-    overflow: "hidden",
-    marginTop: 22,
+    height: 48,
+    borderRadius: 14,
+    backgroundColor: THEME.tealPrimary,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 8,
+    marginTop: 20,
   },
   helpActionBtnText: {
     color: THEME.textOnTeal,
-    fontSize: 15.5,
+    fontSize: 15,
     fontWeight: "800",
   },
   sheetActions: {
     flexDirection: "row",
     gap: 12,
-    marginTop: 24,
+    marginTop: 20,
   },
   sheetBtn: {
     flex: 1,
-    height: 50,
-    borderRadius: 25,
+    height: 48,
+    borderRadius: 12,
     alignItems: "center",
     justifyContent: "center",
   },
   sheetDismissBtn: {
-    backgroundColor: "rgba(255, 255, 255, 0.07)",
+    backgroundColor: THEME.bgSubtle,
     borderWidth: 1,
     borderColor: THEME.border,
   },
