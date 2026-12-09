@@ -31,6 +31,7 @@ import Svg, {
   Text as SvgText,
 } from "react-native-svg";
 import { api } from "../../lib/api";
+import { fetchFeedShared } from "../../lib/feedClient";
 import { prefetchImages } from "../../components/props/CachedImage";
 import ChapterCardSkelly from "../../components/props/ChapterCardSkelly";
 import SeriesCardSkelly from "../../components/props/SeriesCardSkelly";
@@ -433,25 +434,14 @@ const HomeScreen = () => {
 
   const fetchFeed = useCallback(async () => {
     try {
-      const headers: Record<string, string> = {};
-      let token = accessToken;
-      if (!token) {
-        try {
-          const stored = await AsyncStorage.getItem("accessToken");
-          if (stored) {
-            token = JSON.parse(stored)?.token || stored;
-          }
-        } catch {}
-      }
-      if (token && typeof token === "string" && token.trim()) {
-        headers.Authorization = `Bearer ${token.trim()}`;
-      }
-      const res = await api.get("/feed", { headers, timeout: 15000 });
-      const payload = res?.data?.data ?? res?.data;
+      const payload = await fetchFeedShared({
+        accessToken,
+        force: false,
+        timeoutMs: 15000,
+      });
       if (payload) {
         lastFeedFetchRef.current = Date.now();
         setFeedData(payload);
-        AsyncStorage.setItem("cached_feed_data", JSON.stringify(payload)).catch(() => {});
 
         // Pre-warm / prefetch book & banner cover images so they paint instantly without flicker
         const coversToWarm: string[] = [];
@@ -869,8 +859,6 @@ const HomeScreen = () => {
           paddingBottom: 110,
         }}
       >
-        <HomeCountdownPill />
-
         <View style={styles.hero}>
           <View style={styles.heroTopRow}>
             <HeroGradientTitle
@@ -883,6 +871,7 @@ const HomeScreen = () => {
         </View>
 
         <SectionHeader title="Something New" icon={<FeaturedIcon />} />
+        <HomeCountdownPill />
         <BannerSlider banners={bannerList} loading={loading} />
 
         {joinedSeriesId && seriesData && (

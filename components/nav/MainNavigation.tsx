@@ -33,6 +33,7 @@ import {
   snoozeOptionalUpdate,
   VersionInfo,
 } from "../../lib/versionCheck";
+import { checkAndFetchOtaUpdate } from "../../lib/otaUpdates";
 import ForceUpdateModal from "../props/ForceUpdateModal";
 import SeriesGateSheet from "../props/SeriesGateSheet";
 import {
@@ -140,7 +141,16 @@ export default function MainNavigation() {
       setVersionInfo(result.versionInfo);
       setOptionalUpdateActive(true);
     }
-  }, []);
+
+    // Background OTA check (prod-only, 30-min cooldown, never interrupts active reading)
+    void checkAndFetchOtaUpdate().then(({ downloaded }) => {
+      if (downloaded) {
+        showToast({
+          title: "Update ready — restart app anytime to apply",
+        });
+      }
+    });
+  }, [showToast]);
 
   useEffect(() => {
     void trackEvent("app_open");

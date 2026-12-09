@@ -164,3 +164,44 @@ export async function syncRemoteConfig(forceRefresh = false): Promise<AppRemoteC
 export function getCachedRemoteConfig(): AppRemoteConfigValues | null {
   return cachedSnapshot;
 }
+
+/**
+ * Foreground-only real-time Firebase Remote Config listener.
+ * Activates published changes immediately while app is open, and returns an unsubscribe
+ * function so caller can tear it down in background (zero background battery drain).
+ */
+export function subscribeForegroundRemoteConfig(
+  onUpdate: (values: AppRemoteConfigValues) => void
+): () => void {
+  try {
+    const rcModule = require("@react-native-firebase/remote-config");
+    const rc = rcModule.getRemoteConfig();
+    rc.defaultConfig = DEFAULT_VALUES;
+
+    const unsubscribe = rcModule.onConfigUpdate(rc, {
+      next: async () => {
+        try {
+          await rcModule.activate(rc);
+          const snapshot = readSnapshot(rcModule, rc, "firebase");
+          cachedSnapshot = snapshot;
+          lastSyncAt = Date.now();
+          onUpdate(snapshot);
+        } catch (err) {
+          if (__DEV__) {
+            console.warn("[RemoteConfig] Real-time activate failed:", err);
+          }
+        }
+      },
+      error: (err: any) => {
+        if (__DEV__) {
+          console.warn("[RemoteConfig] onConfigUpdate error:", err);
+        }
+      },
+      complete: () => {},
+    });
+
+    return typeof unsubscribe === "function" ? unsubscribe : () => {};
+  } catch {
+    return () => {};
+  }
+}

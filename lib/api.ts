@@ -41,6 +41,13 @@ export const api = axios.create({
   timeout: 25000,
 });
 
+// Public unauthenticated client for CDN-cached endpoints (/trending, /search-index, etc.).
+// Never attaches Authorization or x-user-email headers so Vercel Edge CDN can cache hits.
+export const publicApi = axios.create({
+  baseURL: ROOT_API_BASE,
+  timeout: 12000,
+});
+
 let isConnected = true;
 let showToast: ((message: string) => void) | null = null;
 let cachedUserEmail: string | null = null;
@@ -76,8 +83,10 @@ export const getIsNetworkConnected = () => isConnected;
 
 api.interceptors.request.use(async (config) => {
   const method = config.method?.toLowerCase();
+  const reqUrl = String(config.url || "");
+  const isAuthLoginReq = reqUrl.includes("/auth/login");
 
-  if (!isConnected && method !== "get") {
+  if (!isConnected && method !== "get" && !isAuthLoginReq) {
     const isSilentOffline = Boolean(
       (config.headers as any)?.["x-silent-offline"] ||
       (config.headers?.get && config.headers.get("x-silent-offline"))
@@ -228,12 +237,26 @@ api.interceptors.response.use(
       }
     }
 
-    // Auto-retry once for GET requests on transient network drops
+    // Auto-retry once for GET requests and idempotent /auth/login on transient network drops
+    // Never retry canceled/aborted requests, offline requests, or timeouts (prevents retry storms)
+    const reqMethod = originalRequest?.method?.toLowerCase();
+    const skipRetry = Boolean(
+      (originalRequest?.headers as any)?.["x-skip-retry"] ||
+        (originalRequest?.headers?.get && originalRequest.headers.get("x-skip-retry"))
+    );
+    const isRetryableEndpoint =
+      reqMethod === "get" ||
+      (reqMethod === "post" && String(originalRequest?.url || "").includes("/auth/login"));
+
     if (
       originalRequest &&
       !originalRequest._hasRetried &&
-      originalRequest.method?.toLowerCase() === "get" &&
-      (error.message === "Network Error" || error.code === "ERR_NETWORK" || error.code === "ECONNABORTED")
+      !skipRetry &&
+      isConnected &&
+      !axios.isCancel(error) &&
+      !originalRequest.signal?.aborted &&
+      isRetryableEndpoint &&
+      (error.message === "Network Error" || error.code === "ERR_NETWORK")
     ) {
       originalRequest._hasRetried = true;
       try {

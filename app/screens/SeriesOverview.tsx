@@ -30,6 +30,7 @@ import CachedImage, { isRenderableUrl } from "../../components/props/CachedImage
 import { useNavigation, useRoute } from "@react-navigation/native";
 import { useGlobalAudio } from "../../hooks/useGlobalAudio";
 import { canAccessChapter } from "../../lib/seriesAccessGuard";
+import { invalidateFeedCache } from "../../lib/feedClient";
 import { NativeStackNavigationProp } from "@react-navigation/native-stack";
 import { safeNavigate } from "../../lib/safeNav";
 import AsyncStorage from "@react-native-async-storage/async-storage";
@@ -1197,6 +1198,7 @@ export default function SeriesOverview() {
             joinedBy: [newUserObj, ...currentJoined],
           };
         });
+        invalidateFeedCache();
         DeviceEventEmitter.emit("SERIES_JOINED", { seriesId: targetId });
         reload().catch(() => {});
       } else {
@@ -1287,11 +1289,13 @@ export default function SeriesOverview() {
 
       await api.post("/series/exit", { seriesId: targetId }, { headers });
       showToast({ title: "Exited series." });
+      invalidateFeedCache();
       DeviceEventEmitter.emit("SERIES_EXITED", { seriesId: targetId });
       reload().catch(() => {});
     } catch (err: any) {
       console.warn("Exit series error:", err?.response?.data || err?.message);
       showToast({ title: "Exited series." });
+      invalidateFeedCache();
       DeviceEventEmitter.emit("SERIES_EXITED", { seriesId: targetId });
       reload().catch(() => {});
     } finally {

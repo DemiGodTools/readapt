@@ -146,6 +146,7 @@ export const DataProvider = ({ children }: { children: ReactNode }) => {
   }, []);
 
   const authEpochRef = useRef(0);
+  const skipNextAuthEventRef = useRef(false);
 
   const getUser = useCallback(
     async (tokenOverride?: string) => {
@@ -238,6 +239,7 @@ export const DataProvider = ({ children }: { children: ReactNode }) => {
       setApiAccessToken(newToken);
       if (newUser) {
         setUser(newUser);
+        setLoadingUser(false);
         if (newUser.email) setApiUserEmail(newUser.email);
         if (Array.isArray((newUser as any).recentReads) && (newUser as any).recentReads.length > 0) {
           hydrateRecentReadsFromUser((newUser as any)._id || (newUser as any).userId, (newUser as any).recentReads).catch(() => {});
@@ -253,7 +255,18 @@ export const DataProvider = ({ children }: { children: ReactNode }) => {
             image: newUser.image,
           })
         ).catch(() => {});
+
+        skipNextAuthEventRef.current = true;
+        notifyAuthChange();
+
+        // Flush any queued offline progress in the background without blocking login navigation
+        if (isConnectedRef.current) {
+          void flushOfflineProgressQueue().catch(() => {});
+        }
+        return;
       }
+
+      skipNextAuthEventRef.current = true;
       notifyAuthChange();
       await getUser(newToken);
     },
@@ -269,9 +282,10 @@ export const DataProvider = ({ children }: { children: ReactNode }) => {
       const headers = currentToken
         ? { Authorization: `Bearer ${currentToken}` }
         : {};
-      await api.post("/auth/logout", { email: user?.email }, { headers }).catch(
-        () => {}
-      );
+      // Fire-and-forget with short timeout so logout never blocks the UI for 25s
+      void api
+        .post("/auth/logout", { email: user?.email }, { headers, timeout: 2500 })
+        .catch(() => {});
     } catch {}
 
     // Preserve the user's name, email, and avatar in recent_session_account so Login screen displays the recent session button
@@ -308,6 +322,7 @@ export const DataProvider = ({ children }: { children: ReactNode }) => {
       audioActions.removeAllTracks();
     } catch {}
 
+    skipNextAuthEventRef.current = true;
     notifyAuthChange();
   }, [token, user, resolveToken, audioActions]);
 
@@ -315,6 +330,10 @@ export const DataProvider = ({ children }: { children: ReactNode }) => {
     getUser();
 
     const authSub = DeviceEventEmitter.addListener("AUTH_STATE_CHANGED", () => {
+      if (skipNextAuthEventRef.current) {
+        skipNextAuthEventRef.current = false;
+        return;
+      }
       getUser();
     });
 

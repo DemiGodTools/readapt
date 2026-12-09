@@ -34,6 +34,7 @@ import Animated, {
 } from "react-native-reanimated";
 import pallete from "../../lib/Colors";
 import { api, ROOT_API_BASE } from "../../lib/api";
+import { fetchFeedShared, invalidateFeedCache } from "../../lib/feedClient";
 import useAuth from "../../hooks/useAuth";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { RootStackParamList } from "../../components/nav/MainNavigation";
@@ -104,11 +105,18 @@ const getOptimizedThumb = (url?: string) => {
 
 // Joined member count extraction
 const getSeriesJoinedCount = (s: any): number => {
-  if (Array.isArray(s?.joinedBy)) return s.joinedBy.length;
-  if (typeof s?.joinedBy === "number") return s.joinedBy;
-  if (Array.isArray(s?.usersJoined)) return s.usersJoined.length;
-  if (typeof s?.joinedCount === "number") return s.joinedCount;
-  return 0;
+  const arrLen = Array.isArray(s?.joinedBy)
+    ? s.joinedBy.length
+    : Array.isArray(s?.usersJoined)
+      ? s.usersJoined.length
+      : 0;
+  const numCount =
+    typeof s?.joinedCount === "number" && Number.isFinite(s.joinedCount)
+      ? Math.max(0, s.joinedCount)
+      : typeof s?.joinedBy === "number" && Number.isFinite(s.joinedBy)
+        ? Math.max(0, s.joinedBy)
+        : 0;
+  return Math.max(numCount, arrLen);
 };
 
 // Total chapter/level count extraction
@@ -165,12 +173,13 @@ export default function AllSeries() {
       }
 
       let seriesResult: any[] = [];
-      const headers: Record<string, string> = {};
-      if (accessToken) headers.Authorization = `Bearer ${accessToken}`;
 
       try {
-        const res = await api.get("/feed", { headers, timeout: 25000 });
-        const payload = res?.data?.data ?? res?.data;
+        const payload = await fetchFeedShared({
+          accessToken,
+          force: isPull,
+          timeoutMs: 25000,
+        });
         if (Array.isArray(payload?.series)) {
           seriesResult = payload.series;
         }
@@ -205,9 +214,13 @@ export default function AllSeries() {
   );
 
   useEffect(() => {
-    const sub1 = DeviceEventEmitter.addListener("SERIES_JOINED", () => fetchSeries());
-    const sub2 = DeviceEventEmitter.addListener("SERIES_EXITED", () => fetchSeries());
-    const sub3 = DeviceEventEmitter.addListener("CHAPTER_QNA_COMPLETED", () => fetchSeries());
+    const refreshAfterChange = () => {
+      invalidateFeedCache();
+      fetchSeries(true);
+    };
+    const sub1 = DeviceEventEmitter.addListener("SERIES_JOINED", refreshAfterChange);
+    const sub2 = DeviceEventEmitter.addListener("SERIES_EXITED", refreshAfterChange);
+    const sub3 = DeviceEventEmitter.addListener("CHAPTER_QNA_COMPLETED", refreshAfterChange);
     return () => {
       sub1.remove();
       sub2.remove();

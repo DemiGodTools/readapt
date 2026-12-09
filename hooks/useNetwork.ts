@@ -11,14 +11,14 @@ export const useNetworkStatus = () => {
     Network.getNetworkStateAsync()
       .then((state) => {
         if (isMounted) {
-          setIsConnected(Boolean(state.isConnected && state.isInternetReachable !== false));
+          setIsConnected(state.isConnected !== false);
         }
       })
       .catch(() => {});
 
     subscription = Network.addNetworkStateListener((state) => {
       if (isMounted) {
-        setIsConnected(Boolean(state.isConnected && state.isInternetReachable !== false));
+        setIsConnected(state.isConnected !== false);
       }
     });
 

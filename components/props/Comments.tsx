@@ -65,24 +65,72 @@ const CONFIRM_SHEET_HEIGHT = 280;
 const MAX_CACHED_COMMENTS = 30;
 const MAX_CACHED_THREADS = 20;
 const SEND_COOLDOWN_MS = 1000;
+const POSTING_VISUAL_CAP_MS = 1800; // Max 1.8s "Posting..." before flipping to "Just now"
+const SHIMMER_HARD_CAP_MS = 4500; // Never trap user in infinite shimmer on cold start
 
-// Unified Matte Dark Surface Tokens
-const SURFACE_DRAWER = "#111520";
-const SURFACE_CARD = "#131722";
-const SURFACE_INSET = "#0f131d";
-const SURFACE_SUBTLE = "rgba(255, 255, 255, 0.05)";
+// Pure Dark Palette (Matches original dark Comments drawer)
+const SURFACE_DRAWER = "#0f0f0f";
+const SURFACE_INPUT_BAR = "#141414";
+const SURFACE_CARD = "#1a1a1a";
+const SURFACE_CONFIRM = "#141416";
+const SURFACE_SUBTLE = "rgba(255, 255, 255, 0.06)";
 const BORDER_SUBTLE = "rgba(255, 255, 255, 0.08)";
 const BORDER_HAIRLINE = "rgba(255, 255, 255, 0.06)";
 const ACCENT = "#00D2B4";
 const DANGER = "#ef4444";
 
 const Shimmer = createShimmerPlaceholder(LinearGradient);
-const SKELETON_COLORS: string[] = ["#161b28", "#202738", "#161b28"];
+const SKELETON_COLORS: string[] = ["#1a1a1a", "#262626", "#1a1a1a"];
 const COMMENTS_STORAGE_PREFIX = "@comments_";
 
 // Bounded LRU RAM cache (caps memory to 20 threads across long reading sessions)
 const commentsMemoryCache = new Map<string, Comment[]>();
 const prefetchInFlight = new Set<string>();
+
+// Module-level pending posts survive drawer close/reopen while Vercel cold-starts
+const pendingPostsMap = new Map<string, Comment[]>();
+const cancelledTempIds = new Set<string>();
+const mutationQueueMap = new Map<string, Promise<void>>();
+
+const enqueueThreadMutation = (
+  queueKey: string,
+  task: () => Promise<void>
+) => {
+  const prev = mutationQueueMap.get(queueKey) || Promise.resolve();
+  const next = prev.catch(() => {}).then(task);
+  mutationQueueMap.set(queueKey, next);
+  next.finally(() => {
+    if (mutationQueueMap.get(queueKey) === next) {
+      mutationQueueMap.delete(queueKey);
+    }
+  });
+  return next;
+};
+
+const addPendingPost = (cacheKey: string, comment: Comment) => {
+  const list = pendingPostsMap.get(cacheKey) || [];
+  pendingPostsMap.set(cacheKey, [comment, ...list.filter((c) => c._id !== comment._id)]);
+};
+
+const updatePendingPostVisual = (cacheKey: string, tempId: string) => {
+  const list = pendingPostsMap.get(cacheKey);
+  if (!list) return;
+  pendingPostsMap.set(
+    cacheKey,
+    list.map((c) => (c._id === tempId ? { ...c, isPosting: false } : c))
+  );
+};
+
+const removePendingPost = (cacheKey: string, tempId: string) => {
+  const list = pendingPostsMap.get(cacheKey);
+  if (!list) return;
+  const next = list.filter((c) => c._id !== tempId);
+  if (next.length === 0) pendingPostsMap.delete(cacheKey);
+  else pendingPostsMap.set(cacheKey, next);
+};
+
+const getPendingPosts = (cacheKey: string): Comment[] =>
+  pendingPostsMap.get(cacheKey) || [];
 
 const setMemoryCache = (key: string, list: Comment[]) => {
   if (commentsMemoryCache.has(key)) {
@@ -115,6 +163,22 @@ const stripTempComments = (list: Comment[]): Comment[] =>
       !String(c._id).startsWith("posting_")
   );
 
+const mergeWithPending = (cacheKey: string, confirmed: Comment[]): Comment[] => {
+  const pending = getPendingPosts(cacheKey);
+  if (pending.length === 0) return confirmed;
+  const confirmedIds = new Set(confirmed.map((c) => String(c._id)));
+  const confirmedReqIds = new Set(
+    confirmed.map((c) => c.clientRequestId).filter(Boolean)
+  );
+  const activePending = pending.filter(
+    (p) =>
+      !cancelledTempIds.has(p._id) &&
+      !confirmedIds.has(String(p._id)) &&
+      (!p.clientRequestId || !confirmedReqIds.has(p.clientRequestId))
+  );
+  return [...activePending, ...confirmed];
+};
+
 const areCommentListsEqual = (a: Comment[], b: Comment[]): boolean => {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) {
@@ -122,6 +186,7 @@ const areCommentListsEqual = (a: Comment[], b: Comment[]): boolean => {
     const cb = b[i];
     if (
       String(ca?._id) !== String(cb?._id) ||
+      Boolean(ca?.isPosting) !== Boolean(cb?.isPosting) ||
       ca?.text !== cb?.text ||
       ca?.by?.name !== cb?.by?.name ||
       ca?.by?.imageSm !== cb?.by?.imageSm ||
@@ -494,7 +559,7 @@ const CommentInputBar = memo(
             <TextInput
               style={styles.inputField}
               placeholder="Say something..."
-              placeholderTextColor="rgba(148, 163, 184, 0.5)"
+              placeholderTextColor="rgba(156, 163, 175, 0.5)"
               value={text}
               onChangeText={setText}
               multiline={true}
@@ -585,10 +650,8 @@ const CommentsDrawer = ({
   const totalCountRef = useRef(totalCount);
   totalCountRef.current = totalCount;
   const deletingIdsRef = useRef<Set<string>>(new Set());
-  const inFlightTempIdsRef = useRef<Set<string>>(new Set());
-  const cancelledTempIdsRef = useRef<Set<string>>(new Set());
-  const mutationQueueRef = useRef>>(new Map());
   const fetchAbortRef = useRef<AbortController | null>(null);
+  const shimmerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastSendTapRef = useRef(0);
   const isAtTopRef = useRef(true);
 
@@ -598,22 +661,6 @@ const CommentsDrawer = ({
   initialTotalRef.current = initialTotalCount;
   const onCommentCountChangeRef = useRef(onCommentCountChange);
   onCommentCountChangeRef.current = onCommentCountChange;
-
-  // Serializes BOTH POST and DELETE per thread so cache & server never race
-  const enqueueMutation = useCallback(
-    (queueKey: string, task: () => Promise<void>) => {
-      const prev = mutationQueueRef.current.get(queueKey) || Promise.resolve();
-      const next = prev.catch(() => {}).then(task);
-      mutationQueueRef.current.set(queueKey, next);
-      next.finally(() => {
-        if (mutationQueueRef.current.get(queueKey) === next) {
-          mutationQueueRef.current.delete(queueKey);
-        }
-      });
-      return next;
-    },
-    []
-  );
 
   const updateTotalCount = useCallback((next: number) => {
     const safe = Math.max(0, next);
@@ -627,6 +674,7 @@ const CommentsDrawer = ({
     return () => {
       mountedRef.current = false;
       fetchAbortRef.current?.abort();
+      if (shimmerTimerRef.current) clearTimeout(shimmerTimerRef.current);
     };
   }, []);
 
@@ -768,53 +816,12 @@ const CommentsDrawer = ({
     }
   }, [visible, user?.image, reloadUser]);
 
-  // Hydrate instant cache on open
-  useEffect(() => {
-    if (!visible) return;
-    if (!chapterId) {
-      setComments([]);
-      setLoading(false);
-      return;
-    }
-
-    const cacheKey = commentsCacheKey(chapterId, isQuestion);
-    const fallbackInit = initialCommentsRef.current;
-    const memHit = getMemoryCache(cacheKey);
-
-    if (memHit) {
-      const memory = stripTempComments(memHit);
-      setMemoryCache(cacheKey, memory);
-      setComments(memory);
-      setLoading(false);
-    } else if (Array.isArray(fallbackInit) && fallbackInit.length > 0) {
-      const valid = stripTempComments(fallbackInit);
-      if (valid.length > 0) {
-        setComments(valid);
-        setMemoryCache(cacheKey, valid);
-        setLoading(false);
-      } else {
-        setLoading(true);
-      }
-    } else {
-      setLoading(true);
-      AsyncStorage.getItem(`${COMMENTS_STORAGE_PREFIX}${cacheKey}`)
-        .then((raw) => {
-          if (!mountedRef.current || !raw) return;
-          const parsed = JSON.parse(raw);
-          if (!Array.isArray(parsed)) return;
-          const valid = stripTempComments(parsed);
-          if (valid.length > 0) {
-            setMemoryCache(cacheKey, valid);
-            setComments(valid);
-            setLoading(false);
-          }
-        })
-        .catch(() => {});
-    }
-  }, [visible, chapterId, isQuestion]);
-
   const fetchComments = useCallback(
-    async (cursorId: string | null = null, append = false) => {
+    async (
+      cursorId: string | null = null,
+      append = false,
+      hasHydratedCache = false
+    ) => {
       if (!chapterId) {
         setLoading(false);
         setLoadingMore(false);
@@ -823,9 +830,9 @@ const CommentsDrawer = ({
 
       const cacheKey = commentsCacheKey(chapterId, isQuestion);
       const hasKnownData =
+        hasHydratedCache ||
         commentsMemoryCache.has(cacheKey) ||
-        (Array.isArray(initialCommentsRef.current) &&
-          initialCommentsRef.current.length > 0);
+        getPendingPosts(cacheKey).length > 0;
 
       if (!isConnected) {
         setLoading(false);
@@ -838,8 +845,13 @@ const CommentsDrawer = ({
 
       if (!append) {
         fetchAbortRef.current?.abort();
+        if (shimmerTimerRef.current) {
+          clearTimeout(shimmerTimerRef.current);
+          shimmerTimerRef.current = null;
+        }
         setFetchError(null);
       }
+
       const controller = new AbortController();
       fetchAbortRef.current = controller;
 
@@ -847,6 +859,13 @@ const CommentsDrawer = ({
         setLoadingMore(true);
       } else if (!hasKnownData) {
         setLoading(true);
+        // Hard shimmer cap: never stay stuck in skeleton on Vercel cold starts
+        shimmerTimerRef.current = setTimeout(() => {
+          if (mountedRef.current && fetchAbortRef.current === controller) {
+            setLoading(false);
+            setFetchError("error");
+          }
+        }, SHIMMER_HARD_CAP_MS);
       }
 
       try {
@@ -886,26 +905,12 @@ const CommentsDrawer = ({
               ];
             });
           } else {
-            setComments((prev) => {
-              const serverReqIds = new Set(
-                valid.map((c) => c.clientRequestId).filter(Boolean)
-              );
-              const serverIds = new Set(valid.map((c) => String(c._id)));
-              const pendingOptimistic = prev.filter(
-                (c) =>
-                  inFlightTempIdsRef.current.has(String(c._id)) &&
-                  !serverIds.has(String(c._id)) &&
-                  (!c.clientRequestId || !serverReqIds.has(c.clientRequestId))
-              );
-              const prevNonPending = prev.filter(
-                (c) => !inFlightTempIdsRef.current.has(String(c._id))
-              );
-              persistCommentsCache(cacheKey, valid, onCommentsUpdated);
-              if (areCommentListsEqual(prevNonPending, valid)) {
-                return prev;
-              }
-              return [...pendingOptimistic, ...valid];
-            });
+            // Persist even empty [] so reopening a 0-comment chapter paints immediately
+            persistCommentsCache(cacheKey, valid, onCommentsUpdated);
+            const merged = mergeWithPending(cacheKey, valid);
+            setComments((prev) =>
+              areCommentListsEqual(prev, merged) ? prev : merged
+            );
           }
 
           nextCursorRef.current =
@@ -916,10 +921,11 @@ const CommentsDrawer = ({
           setHasMore(
             serverHasMore && Boolean(nextCursorRef.current || valid.length > 0)
           );
+          const pendingCount = getPendingPosts(cacheKey).length;
           if (serverTotal !== null) {
-            updateTotalCount(Math.max(serverTotal, valid.length));
+            updateTotalCount(Math.max(serverTotal + pendingCount, valid.length + pendingCount));
           } else if (!append) {
-            updateTotalCount(Math.max(valid.length, totalCountRef.current));
+            updateTotalCount(Math.max(valid.length + pendingCount, totalCountRef.current));
           }
         } else if (!append && !hasKnownData) {
           setFetchError("error");
@@ -933,6 +939,10 @@ const CommentsDrawer = ({
           setFetchError("error");
         }
       } finally {
+        if (shimmerTimerRef.current) {
+          clearTimeout(shimmerTimerRef.current);
+          shimmerTimerRef.current = null;
+        }
         if (mountedRef.current && fetchAbortRef.current === controller) {
           setLoading(false);
           setLoadingMore(false);
@@ -950,28 +960,16 @@ const CommentsDrawer = ({
     ]
   );
 
-  // Open/close animation & fresh fetch
+  // Unified open/hydrate/fetch lifecycle (eliminates 0-comment shimmer race condition)
   useEffect(() => {
-    if (visible) {
-      translateY.value = drawerHeight;
-      translateY.value = withTiming(0, {
-        duration: 240,
-        easing: Easing.out(Easing.cubic),
-      });
-      nextCursorRef.current = null;
-      setHasMore(false);
-      setFetchError(null);
-      const resetCount =
-        typeof initialTotalRef.current === "number"
-          ? Math.max(0, initialTotalRef.current)
-          : 0;
-      totalCountRef.current = resetCount;
-      setTotalCount(resetCount);
-      void fetchComments(null, false);
-    } else {
+    if (!visible) {
       setLoading(false);
       setLoadingMore(false);
       fetchAbortRef.current?.abort();
+      if (shimmerTimerRef.current) {
+        clearTimeout(shimmerTimerRef.current);
+        shimmerTimerRef.current = null;
+      }
       translateY.value = withTiming(drawerHeight, {
         duration: 180,
         easing: Easing.in(Easing.cubic),
@@ -980,7 +978,90 @@ const CommentsDrawer = ({
       setActiveMenu(null);
       setConfirmComment(null);
       setShowProfileSheet(false);
+      return;
     }
+
+    translateY.value = drawerHeight;
+    translateY.value = withTiming(0, {
+      duration: 240,
+      easing: Easing.out(Easing.cubic),
+    });
+    nextCursorRef.current = null;
+    setHasMore(false);
+    setFetchError(null);
+
+    if (!chapterId) {
+      setComments([]);
+      setLoading(false);
+      return;
+    }
+
+    const cacheKey = commentsCacheKey(chapterId, isQuestion);
+    const resetCount =
+      typeof initialTotalRef.current === "number"
+        ? Math.max(0, initialTotalRef.current)
+        : 0;
+    totalCountRef.current = resetCount;
+    setTotalCount(resetCount);
+
+    const memHit = getMemoryCache(cacheKey);
+    const fallbackInit = initialCommentsRef.current;
+    const pendingNow = getPendingPosts(cacheKey);
+
+    if (memHit !== undefined) {
+      const clean = stripTempComments(memHit);
+      setComments(mergeWithPending(cacheKey, clean));
+      setLoading(false);
+      void fetchComments(null, false, true);
+      return;
+    }
+
+    if (Array.isArray(fallbackInit) && fallbackInit.length > 0) {
+      const valid = stripTempComments(fallbackInit);
+      setMemoryCache(cacheKey, valid);
+      setComments(mergeWithPending(cacheKey, valid));
+      setLoading(false);
+      void fetchComments(null, false, true);
+      return;
+    }
+
+    if (pendingNow.length > 0) {
+      setComments(pendingNow);
+      setLoading(false);
+      void fetchComments(null, false, true);
+      return;
+    }
+
+    // Check AsyncStorage (accepts even empty [] as valid cached state) before showing shimmer
+    let cancelled = false;
+    setLoading(true);
+    AsyncStorage.getItem(`${COMMENTS_STORAGE_PREFIX}${cacheKey}`)
+      .then((raw) => {
+        if (cancelled || !mountedRef.current) return;
+        let hydratedFromDisk = false;
+        if (raw) {
+          try {
+            const parsed = JSON.parse(raw);
+            if (Array.isArray(parsed)) {
+              const valid = stripTempComments(parsed);
+              setMemoryCache(cacheKey, valid);
+              setComments(mergeWithPending(cacheKey, valid));
+              setLoading(false);
+              hydratedFromDisk = true;
+            }
+          } catch {}
+        }
+        void fetchComments(null, false, hydratedFromDisk);
+      })
+      .catch(() => {
+        if (!cancelled && mountedRef.current) {
+          void fetchComments(null, false, false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
   }, [visible, chapterId, isQuestion]);
 
   // Android keyboard sync without double-jump layout fights
@@ -1084,7 +1165,6 @@ const CommentsDrawer = ({
 
   const nativeScrollGesture = useMemo(() => Gesture.Native(), []);
 
-  // Stable pan gesture (never torn down when activeMenu opens/closes)
   const panGesture = useMemo(
     () =>
       Gesture.Pan()
@@ -1137,7 +1217,6 @@ const CommentsDrawer = ({
     ]
   );
 
-  // Memoized confirm sheet pan gesture (single close animation, zero double-delay)
   const confirmPanGesture = useMemo(
     () =>
       Gesture.Pan()
@@ -1335,18 +1414,18 @@ const CommentsDrawer = ({
       const commentIdToDelete = targetComment._id;
       if (deletingIdsRef.current.has(commentIdToDelete)) return;
 
+      const cacheKey = commentsCacheKey(chapterId, isQuestion);
       const isPendingOptimistic =
         Boolean(targetComment.isPosting) ||
         String(commentIdToDelete).startsWith("posting_") ||
-        inFlightTempIdsRef.current.has(commentIdToDelete);
+        getPendingPosts(cacheKey).some((c) => c._id === commentIdToDelete);
 
       if (isPendingOptimistic) {
-        cancelledTempIdsRef.current.add(commentIdToDelete);
-        inFlightTempIdsRef.current.delete(commentIdToDelete);
+        cancelledTempIds.add(commentIdToDelete);
+        removePendingPost(cacheKey, commentIdToDelete);
         closeConfirmSheet();
         triggerHaptic(12);
         setComments((prev) => prev.filter((c) => c._id !== commentIdToDelete));
-        // Properly decrement count when deleting a still-posting comment
         updateTotalCount(totalCountRef.current - 1);
         showToast({ title: "Comment deleted" });
         return;
@@ -1362,7 +1441,6 @@ const CommentsDrawer = ({
       closeConfirmSheet();
       triggerHaptic(12);
 
-      const cacheKey = commentsCacheKey(chapterId, isQuestion);
       let removedIndex = 0;
 
       setComments((prev) => {
@@ -1374,7 +1452,7 @@ const CommentsDrawer = ({
       });
       updateTotalCount(totalCountRef.current - 1);
 
-      await enqueueMutation(cacheKey, async () => {
+      await enqueueThreadMutation(cacheKey, async () => {
         try {
           const headers = await buildAuthHeaders(accessToken, user?.email);
           const payload = { commentId: commentIdToDelete, chapterId };
@@ -1442,14 +1520,13 @@ const CommentsDrawer = ({
       accessToken,
       user?.email,
       closeConfirmSheet,
-      enqueueMutation,
       onCommentsUpdated,
       showToast,
       updateTotalCount,
     ]
   );
 
-  // Serialized optimistic POST with 1s anti-spam cooldown
+  // Instant optimistic POST with 1.8s max "Posting..." cap & background sync
   const handleSend = useCallback(
     async (submittedText: string) => {
       const now = Date.now();
@@ -1505,16 +1582,28 @@ const CommentsDrawer = ({
       };
 
       const cacheKey = commentsCacheKey(validChapterId, isQuestion);
-      inFlightTempIdsRef.current.add(tempId);
+      addPendingPost(cacheKey, optimisticComment);
       setFetchError(null);
       setComments((prev) => [optimisticComment, ...prev]);
       updateTotalCount(totalCountRef.current + 1);
       triggerHaptic(10);
 
-      void enqueueMutation(cacheKey, async () => {
+      // Hard 1.8s visual cap: flip "Posting..." -> "Just now" even if Vercel cold-starts
+      const visualCapTimer = setTimeout(() => {
+        updatePendingPostVisual(cacheKey, tempId);
+        if (mountedRef.current) {
+          setComments((prev) =>
+            prev.map((c) =>
+              c._id === tempId && c.isPosting ? { ...c, isPosting: false } : c
+            )
+          );
+        }
+      }, POSTING_VISUAL_CAP_MS);
+
+      void enqueueThreadMutation(cacheKey, async () => {
         try {
-          if (cancelledTempIdsRef.current.has(tempId)) {
-            cancelledTempIdsRef.current.delete(tempId);
+          if (cancelledTempIds.has(tempId)) {
+            cancelledTempIds.delete(tempId);
             return;
           }
 
@@ -1559,8 +1648,9 @@ const CommentsDrawer = ({
           }
           const realId = String(realComment._id);
 
-          if (cancelledTempIdsRef.current.has(tempId)) {
-            cancelledTempIdsRef.current.delete(tempId);
+          // If user deleted this comment while Vercel POST was still in-flight
+          if (cancelledTempIds.has(tempId)) {
+            cancelledTempIds.delete(tempId);
             await api
               .post(
                 "/chapter/comment/remove",
@@ -1596,6 +1686,8 @@ const CommentsDrawer = ({
             is_qna: Boolean(isQuestion),
           });
 
+          removePendingPost(cacheKey, tempId);
+
           if (mountedRef.current) {
             setComments((prev) => {
               const withoutDup = prev.filter(
@@ -1629,8 +1721,9 @@ const CommentsDrawer = ({
             persistCommentsCache(cacheKey, updatedCache, onCommentsUpdated);
           }
         } catch (err: any) {
-          if (cancelledTempIdsRef.current.has(tempId)) {
-            cancelledTempIdsRef.current.delete(tempId);
+          removePendingPost(cacheKey, tempId);
+          if (cancelledTempIds.has(tempId)) {
+            cancelledTempIds.delete(tempId);
             return;
           }
           const msg =
@@ -1643,14 +1736,14 @@ const CommentsDrawer = ({
             "Could not post comment";
           console.error("Comment post error:", err);
           recordCrashlyticsError(err, `comment_post:${validChapterId}`);
+          updateTotalCount(totalCountRef.current - 1);
           if (mountedRef.current) {
-            updateTotalCount(totalCountRef.current - 1);
             setComments((prev) => prev.filter((c) => c._id !== tempId));
             setRestoreDraftSignal({ id: Date.now(), text: trimmed });
-            showToast({ title: msg });
           }
+          showToast({ title: msg });
         } finally {
-          inFlightTempIdsRef.current.delete(tempId);
+          clearTimeout(visualCapTimer);
         }
       });
     },
@@ -1661,7 +1754,6 @@ const CommentsDrawer = ({
       user,
       cachedUserAvatar,
       accessToken,
-      enqueueMutation,
       onCommentsUpdated,
       showToast,
       updateTotalCount,
@@ -1715,7 +1807,6 @@ const CommentsDrawer = ({
     []
   );
 
-  // Only write to SharedValue when crossing the top threshold (eliminates per-frame bridge noise)
   const handleListScroll = useCallback(
     (e: any) => {
       const y = e.nativeEvent.contentOffset.y;
@@ -1730,7 +1821,7 @@ const CommentsDrawer = ({
 
   const handleEndReached = useCallback(() => {
     if (hasMore && !loading && !loadingMore && nextCursorRef.current) {
-      void fetchComments(nextCursorRef.current, true);
+      void fetchComments(nextCursorRef.current, true, true);
     }
   }, [hasMore, loading, loadingMore, fetchComments]);
 
@@ -1740,7 +1831,7 @@ const CommentsDrawer = ({
 
   const handleRetryFetch = useCallback(() => {
     setFetchError(null);
-    void fetchComments(null, false);
+    void fetchComments(null, false, false);
   }, [fetchComments]);
 
   if (!visible) return null;
@@ -2043,7 +2134,7 @@ const styles = StyleSheet.create({
     opacity: 0.6,
   },
   textSubtleGray: {
-    color: "#94a3b8",
+    color: "#9ca3af",
   },
   commentItemSelected: {
     backgroundColor: "rgba(255, 255, 255, 0.06)",
@@ -2085,21 +2176,21 @@ const styles = StyleSheet.create({
   userName: {
     fontSize: 13.5,
     fontWeight: "600",
-    color: "#f1f5f9",
+    color: "#e5e7eb",
   },
   userHandle: {
     fontSize: 11.5,
     fontWeight: "500",
-    color: "#94a3b8",
+    color: "#9ca3af",
   },
   commentDate: {
     fontSize: 11,
-    color: "#64748b",
+    color: "#6b7280",
   },
   commentText: {
     fontSize: 14,
     lineHeight: 20,
-    color: "#cbd5e1",
+    color: "#d1d5db",
   },
   skeletonList: {
     paddingTop: 2,
@@ -2155,13 +2246,13 @@ const styles = StyleSheet.create({
   },
   emptyTitleText: {
     textAlign: "center",
-    color: "#f1f5f9",
+    color: "#e5e7eb",
     fontWeight: "700",
     fontSize: 16.5,
   },
   emptyText: {
     textAlign: "center",
-    color: "#94a3b8",
+    color: "#9ca3af",
     fontSize: 13,
     lineHeight: 19,
   },
@@ -2181,12 +2272,12 @@ const styles = StyleSheet.create({
     paddingHorizontal: 18,
     paddingTop: 10,
     paddingBottom: Platform.OS === "ios" ? 36 : 18,
-    backgroundColor: SURFACE_INSET,
+    backgroundColor: SURFACE_INPUT_BAR,
     borderTopWidth: 1,
     borderTopColor: BORDER_SUBTLE,
   },
   inputBox: {
-    backgroundColor: SURFACE_CARD,
+    backgroundColor: SURFACE_SUBTLE,
     borderWidth: 1,
     borderColor: BORDER_SUBTLE,
     borderRadius: 22,
@@ -2226,9 +2317,9 @@ const styles = StyleSheet.create({
     position: "absolute",
     zIndex: 10002,
     elevation: 12,
-    backgroundColor: SURFACE_CARD,
+    backgroundColor: "#1c1c1e",
     borderWidth: 1,
-    borderColor: BORDER_SUBTLE,
+    borderColor: "rgba(255, 255, 255, 0.12)",
     borderRadius: 16,
   },
   floatingDeleteInner: {
@@ -2259,7 +2350,7 @@ const styles = StyleSheet.create({
     right: 0,
     bottom: 0,
     minHeight: CONFIRM_SHEET_HEIGHT,
-    backgroundColor: SURFACE_DRAWER,
+    backgroundColor: SURFACE_CONFIRM,
     borderTopLeftRadius: 22,
     borderTopRightRadius: 22,
     borderTopWidth: 1,
@@ -2302,7 +2393,7 @@ const styles = StyleSheet.create({
   },
   confirmSubtitle: {
     fontSize: 13,
-    color: "#94a3b8",
+    color: "#9ca3af",
     textAlign: "center",
     lineHeight: 19,
     paddingHorizontal: 14,
@@ -2336,7 +2427,7 @@ const styles = StyleSheet.create({
     justifyContent: "center",
   },
   confirmCancelBtnText: {
-    color: "#cbd5e1",
+    color: "#d1d5db",
     fontSize: 14.5,
     fontWeight: "600",
   },

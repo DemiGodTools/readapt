@@ -131,7 +131,7 @@ export function computeRemaining(
 
   const formatted =
     days > 0
-      ? `${pad(days)}d : ${pad(hours)}h : ${pad(mins)}m`
+      ? `${pad(days)}d : ${pad(hours)}h : ${pad(mins)}m : ${pad(secs)}s`
       : `${pad(hours)}h : ${pad(mins)}m : ${pad(secs)}s`;
 
   return { isActive: true, formatted, remainingMs };

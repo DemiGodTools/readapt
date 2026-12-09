@@ -147,6 +147,23 @@ const Login = ({ navigation }: Props) => {
 
   const isLoadingUi = activeAuthMode !== null;
   const isHandlingLoginRef = useRef(false);
+  const isAuthInFlightRef = useRef(false);
+
+  const withTimeout = <T,>(promise: Promise<T>, ms: number, timeoutMessage: string): Promise<T> => {
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(timeoutMessage)), ms);
+      promise.then(
+        (val) => {
+          clearTimeout(timer);
+          resolve(val);
+        },
+        (err) => {
+          clearTimeout(timer);
+          reject(err);
+        }
+      );
+    });
+  };
 
   const checkPendingDeletion = useCallback(async () => {
     try {
@@ -242,23 +259,36 @@ const Login = ({ navigation }: Props) => {
   }, [isLoading, isLoggedIn, navigation]);
 
   const handleGoogleSignIn = async (useAnotherAccount = false) => {
-    if (isLoadingUi) return;
+    if (isAuthInFlightRef.current || isLoadingUi) return;
+    isAuthInFlightRef.current = true;
 
     try {
       setActiveAuthMode(useAnotherAccount ? "new" : "cached");
-      await GoogleSignin.hasPlayServices({
-        showPlayServicesUpdateDialog: true,
-      });
+      await withTimeout(
+        GoogleSignin.hasPlayServices({
+          showPlayServicesUpdateDialog: true,
+        }),
+        10000,
+        "Google Play Services check timed out. Please try again."
+      );
 
       if (useAnotherAccount) {
         try {
-          await GoogleSignin.signOut();
+          await withTimeout(
+            GoogleSignin.signOut(),
+            5000,
+            "Google sign-out timed out."
+          );
         } catch (e) {
           console.log("Already signed out:", e);
         }
       }
 
-      const response: any = await GoogleSignin.signIn();
+      const response: any = await withTimeout(
+        GoogleSignin.signIn(),
+        35000,
+        "Google Sign-In timed out. Please try again."
+      );
       if (response?.type === "cancelled") {
         setActiveAuthMode(null);
         return;
@@ -266,11 +296,17 @@ const Login = ({ navigation }: Props) => {
 
       const idToken = response?.data?.idToken || response?.idToken;
       let accessToken: string | undefined;
-      try {
-        const tokens = await GoogleSignin.getTokens();
-        accessToken = tokens?.accessToken;
-      } catch (tokenErr) {
-        console.log("Could not get Google access token:", tokenErr);
+      if (!idToken) {
+        try {
+          const tokens = await withTimeout(
+            GoogleSignin.getTokens(),
+            10000,
+            "Failed to retrieve Google tokens in time."
+          );
+          accessToken = tokens?.accessToken;
+        } catch (tokenErr) {
+          console.log("Could not get Google access token:", tokenErr);
+        }
       }
 
       if (idToken || accessToken) {
@@ -298,6 +334,7 @@ const Login = ({ navigation }: Props) => {
         );
       }
     } finally {
+      isAuthInFlightRef.current = false;
       setActiveAuthMode(null);
     }
   };
@@ -306,16 +343,21 @@ const Login = ({ navigation }: Props) => {
     idToken?: string;
     googleAccessToken?: string;
   }): Promise<void> => {
-    if (!isConnected) {
+    if (isConnected === false) {
       showToast({ title: "No internet connection. Please check your network." });
       return;
     }
     isHandlingLoginRef.current = true;
+    let persistedToken = false;
     try {
       const { data } = await api.post(BACKEND_LOGIN_URL, {
         provider: "google",
         ...payload,
       });
+
+      if (!data?.token) {
+        throw new Error(data?.message || "Invalid authentication response from server.");
+      }
 
       // Synchronously set memory tokens so subsequent requests carry auth headers instantly
       setApiAccessToken(data.token);
@@ -329,6 +371,7 @@ const Login = ({ navigation }: Props) => {
       });
       await SecureStore.setItemAsync("accessToken", tokenData);
       await AsyncStorage.setItem("accessToken", tokenData);
+      persistedToken = true;
 
       if (data?.user) {
         await AsyncStorage.setItem(
@@ -375,9 +418,14 @@ const Login = ({ navigation }: Props) => {
       }
     } catch (err: any) {
       isHandlingLoginRef.current = false;
+      if (persistedToken) {
+        setApiAccessToken(null);
+        await SecureStore.deleteItemAsync("accessToken").catch(() => {});
+        await AsyncStorage.removeItem("accessToken").catch(() => {});
+      }
       const errorMsg =
         err.response?.data?.message ||
-        (err.message === "Network Error"
+        (err.message === "Network Error" || err.code === "ERR_NETWORK" || err.code === "ECONNABORTED"
           ? "Unable to reach server. Please check your internet connection and try again."
           : err.message) ||
         "Authentication failed. Please try again.";

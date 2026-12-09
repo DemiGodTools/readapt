@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { memo, useCallback, useEffect, useState } from "react";
 import {
   AppState,
   Dimensions,
@@ -8,11 +8,12 @@ import {
   ScrollView,
   StyleSheet,
   Text,
+  TextStyle,
   TouchableOpacity,
   View,
 } from "react-native";
 import { LinearGradient } from "expo-linear-gradient";
-import Svg, { Line, Rect } from "react-native-svg";
+import Svg, { Line, Path, Rect } from "react-native-svg";
 import {
   Gesture,
   GestureDetector,
@@ -35,10 +36,14 @@ import {
   readCachedCountdown,
   ResolvedCountdownState,
 } from "../../lib/countdown";
+import {
+  CountdownConfig,
+  subscribeForegroundRemoteConfig,
+} from "../../lib/remoteConfig";
 
 const { height: SCREEN_HEIGHT } = Dimensions.get("window");
 
-const CalendarTealIcon = ({ size = 20 }: { size?: number }) => (
+const HourglassTealIcon = memo(({ size = 24 }: { size?: number }) => (
   <Svg
     width={size}
     height={size}
@@ -49,27 +54,89 @@ const CalendarTealIcon = ({ size = 20 }: { size?: number }) => (
     strokeLinecap="round"
     strokeLinejoin="round"
   >
-    <Rect x="3" y="4" width="18" height="18" rx="3" />
-    <Line x1="16" y1="2" x2="16" y2="6" />
-    <Line x1="8" y1="2" x2="8" y2="6" />
-    <Line x1="3" y1="10" x2="21" y2="10" />
+    <Path d="M5 22h14" />
+    <Path d="M5 2h14" />
+    <Path d="M17 22v-4.172a2 2 0 0 0-.586-1.414L12 12l-4.414 4.414A2 2 0 0 0 7 17.828V22" />
+    <Path d="M7 2v4.172a2 2 0 0 0 .586 1.414L12 12l4.414-4.414A2 2 0 0 0 17 6.172V2" />
   </Svg>
+));
+
+interface CountdownTextProps {
+  config: CountdownConfig;
+  serverTimeOffsetMs: number;
+  active: boolean;
+  style: TextStyle;
+  onExpire?: () => void;
+}
+
+/**
+ * Isolated leaf timer component: only this <Text> node updates every second,
+ * keeping Home.tsx, gradients, icons, and sheet completely free of per-second re-renders.
+ * Uses wall-clock alignment so seconds tick accurately with zero drift.
+ */
+const CountdownText = memo(
+  ({ config, serverTimeOffsetMs, active, style, onExpire }: CountdownTextProps) => {
+    const [formatted, setFormatted] = useState(
+      () => computeRemaining(config, serverTimeOffsetMs, Date.now()).formatted
+    );
+
+    useEffect(() => {
+      const syncNow = () => {
+        const res = computeRemaining(config, serverTimeOffsetMs, Date.now());
+        if (!res.isActive) {
+          setFormatted("");
+          onExpire?.();
+          return false;
+        }
+        setFormatted(res.formatted);
+        return true;
+      };
+
+      if (!syncNow() || !active) return;
+
+      let timeoutId: ReturnType<typeof setTimeout> | null = null;
+      let cancelled = false;
+
+      const scheduleNext = () => {
+        if (cancelled) return;
+        const delay = Math.max(50, 1000 - (Date.now() % 1000) + 10);
+        timeoutId = setTimeout(() => {
+          if (cancelled) return;
+          if (syncNow()) {
+            scheduleNext();
+          }
+        }, delay);
+      };
+
+      scheduleNext();
+
+      return () => {
+        cancelled = true;
+        if (timeoutId) clearTimeout(timeoutId);
+      };
+    }, [config, serverTimeOffsetMs, active, onExpire]);
+
+    if (!formatted) return null;
+    return <Text style={style}>{formatted}</Text>;
+  }
 );
 
 interface CountdownInfoSheetProps {
   visible: boolean;
-  label: string;
-  formattedTime: string;
-  infoText: string;
+  config: CountdownConfig;
+  serverTimeOffsetMs: number;
+  active: boolean;
   onClose: () => void;
+  onExpire: () => void;
 }
 
 function CountdownInfoSheet({
   visible,
-  label,
-  formattedTime,
-  infoText,
+  config,
+  serverTimeOffsetMs,
+  active,
   onClose,
+  onExpire,
 }: CountdownInfoSheetProps) {
   const insets = useSafeAreaInsets();
   const [modalOpen, setModalOpen] = useState(false);
@@ -99,12 +166,13 @@ function CountdownInfoSheet({
   }, [translateY, onClose]);
 
   const panGesture = Gesture.Pan()
+    .activeOffsetY([-8, 8])
     .onStart(() => {
       startY.value = translateY.value;
     })
     .onUpdate((e) => {
       const next = startY.value + e.translationY;
-      translateY.value = next < 0 ? next * 0.2 : next;
+      translateY.value = next < 0 ? Math.max(-28, next * 0.2) : next;
     })
     .onEnd((e) => {
       if (e.translationY > 90 || e.velocityY > 750) {
@@ -147,7 +215,10 @@ function CountdownInfoSheet({
             style={[
               styles.sheetContainer,
               sheetStyle,
-              { paddingBottom: Math.max(insets.bottom + 18, 28) },
+              {
+                paddingBottom: Math.max(insets.bottom + 18, 28) + 36,
+                marginBottom: -36,
+              },
             ]}
           >
             {/* Drag Handle */}
@@ -158,11 +229,17 @@ function CountdownInfoSheet({
             {/* Compact Header Pill */}
             <View style={styles.sheetHeaderRow}>
               <View style={styles.sheetIconCircle}>
-                <CalendarTealIcon size={20} />
+                <HourglassTealIcon size={20} />
               </View>
               <View style={styles.sheetTitleWrap}>
-                <Text style={styles.sheetLabel}>{label}</Text>
-                <Text style={styles.sheetTimer}>{formattedTime}</Text>
+                <Text style={styles.sheetLabel}>{config.label || "Launching in"}</Text>
+                <CountdownText
+                  config={config}
+                  serverTimeOffsetMs={serverTimeOffsetMs}
+                  active={active && visible}
+                  style={styles.sheetTimer}
+                  onExpire={onExpire}
+                />
               </View>
             </View>
 
@@ -173,7 +250,7 @@ function CountdownInfoSheet({
               showsVerticalScrollIndicator={false}
             >
               <Text style={styles.sheetInfoText}>
-                {infoText ||
+                {config.infoText ||
                   "Stay tuned — something special is on the way in READAPT."}
               </Text>
             </ScrollView>
@@ -194,41 +271,45 @@ function CountdownInfoSheet({
 
 /**
  * Minimal, zero-hammering Home Countdown Pill matched to READAPT's dark teal design.
- * Automatically hides once expired. Opens a draggable dark bottom sheet on tap.
+ * - Isolated per-second leaf timer (zero lag, zero parent re-renders)
+ * - Foreground-only real-time Firebase Remote Config listener (zero background battery drain)
+ * - Automatically hides once expired
  */
 export default function HomeCountdownPill() {
   const isFocused = useIsFocused();
   const [resolved, setResolved] = useState<ResolvedCountdownState | null>(null);
-  const [tick, setTick] = useState(() => Date.now());
+  const [expired, setExpired] = useState(false);
   const [sheetVisible, setSheetVisible] = useState(false);
-  const appActiveRef = useRef(AppState.currentState === "active");
   const [appActive, setAppActive] = useState(AppState.currentState === "active");
+
+  const applyResolved = useCallback((next: ResolvedCountdownState | null) => {
+    if (!next) return;
+    const check = computeRemaining(next.config, next.serverTimeOffsetMs, Date.now());
+    setResolved(next);
+    setExpired(!check.isActive);
+  }, []);
 
   const refreshState = useCallback(async () => {
     const fresh = await loadCountdownConfig(false);
-    if (fresh) {
-      setResolved(fresh);
-      setTick(Date.now());
-    }
-  }, []);
+    applyResolved(fresh);
+  }, [applyResolved]);
 
   // Load instant cache first, then sync Remote Config / fallback
   useEffect(() => {
     let mounted = true;
     readCachedCountdown().then((cached) => {
-      if (mounted && cached) setResolved(cached);
+      if (mounted && cached) applyResolved(cached);
     });
     void refreshState();
     return () => {
       mounted = false;
     };
-  }, [refreshState]);
+  }, [applyResolved, refreshState]);
 
-  // Listen to AppState so we pause ticks in background & refresh on foreground
+  // Track AppState for foreground-only ticks and foreground refresh
   useEffect(() => {
     const sub = AppState.addEventListener("change", (nextState) => {
       const active = nextState === "active";
-      appActiveRef.current = active;
       setAppActive(active);
       if (active) {
         void refreshState();
@@ -237,31 +318,39 @@ export default function HomeCountdownPill() {
     return () => sub.remove();
   }, [refreshState]);
 
-  const remaining = computeRemaining(
-    resolved?.config,
-    resolved?.serverTimeOffsetMs || 0,
-    tick
-  );
-
-  // Tick every second only while visible, focused, and foregrounded
+  // Foreground-only real-time Firebase Remote Config listener (unsubscribes in background)
   useEffect(() => {
-    if (!remaining.isActive || !isFocused || !appActive) return;
-    const id = setInterval(() => {
-      setTick(Date.now());
-    }, 1000);
-    return () => clearInterval(id);
-  }, [remaining.isActive, isFocused, appActive]);
+    if (!appActive) return;
+    const unsubscribe = subscribeForegroundRemoteConfig((values) => {
+      applyResolved({
+        config: values.countdown,
+        serverTimeOffsetMs: 0,
+      });
+    });
+    return () => unsubscribe();
+  }, [appActive, applyResolved]);
 
-  // Close sheet automatically if countdown expires while open
-  useEffect(() => {
-    if (!remaining.isActive && sheetVisible) {
-      setSheetVisible(false);
-    }
-  }, [remaining.isActive, sheetVisible]);
+  const handleExpire = useCallback(() => {
+    setExpired(true);
+    setSheetVisible(false);
+  }, []);
 
-  if (!remaining.isActive || !resolved?.config) {
+  const remaining = resolved?.config
+    ? computeRemaining(resolved.config, resolved.serverTimeOffsetMs, Date.now())
+    : null;
+
+  const isVisible = Boolean(!expired && resolved?.config && remaining?.isActive);
+
+  if (!isVisible || !resolved?.config || !remaining) {
     return null;
   }
+
+  // Smooth progress ratio (clamped between 8% and 96% so bar always looks balanced)
+  const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
+  const progressRatio = Math.max(
+    0.08,
+    Math.min(0.96, 1 - remaining.remainingMs / sevenDaysMs)
+  );
 
   return (
     <View style={styles.wrapper}>
@@ -269,31 +358,44 @@ export default function HomeCountdownPill() {
         activeOpacity={0.86}
         onPress={() => setSheetVisible(true)}
         accessibilityRole="button"
-        accessibilityLabel={`${resolved.config.label} ${remaining.formatted}`}
+        accessibilityLabel={resolved.config.label || "Until Something New"}
       >
-        <LinearGradient
-          colors={["#061414", "#092020"]}
-          start={{ x: 0, y: 0.5 }}
-          end={{ x: 1, y: 0.5 }}
-          style={styles.pill}
-        >
-          <CalendarTealIcon size={20} />
-          <View style={styles.divider} />
-          <View style={styles.textBlock}>
-            <Text style={styles.labelText} numberOfLines={1}>
-              {resolved.config.label || "Launching in"}
-            </Text>
-            <Text style={styles.timeText}>{remaining.formatted}</Text>
+        <View style={styles.pillCard}>
+          <View style={styles.pillTopRow}>
+            <HourglassTealIcon size={24} />
+            <View style={styles.divider} />
+            <View style={styles.textBlock}>
+              <CountdownText
+                config={resolved.config}
+                serverTimeOffsetMs={resolved.serverTimeOffsetMs}
+                active={isFocused && appActive}
+                style={styles.timeText}
+                onExpire={handleExpire}
+              />
+              <Text style={styles.labelText} numberOfLines={1}>
+                {resolved.config.label || "Until Something New"}
+              </Text>
+            </View>
           </View>
-        </LinearGradient>
+
+          <View style={styles.progressTrack}>
+            <LinearGradient
+              colors={["#00E5C4", "#0D9488"]}
+              start={{ x: 0, y: 0.5 }}
+              end={{ x: 1, y: 0.5 }}
+              style={[styles.progressFill, { width: `${Math.round(progressRatio * 100)}%` }]}
+            />
+          </View>
+        </View>
       </TouchableOpacity>
 
       <CountdownInfoSheet
         visible={sheetVisible}
-        label={resolved.config.label || "Launching in"}
-        formattedTime={remaining.formatted}
-        infoText={resolved.config.infoText}
+        config={resolved.config}
+        serverTimeOffsetMs={resolved.serverTimeOffsetMs}
+        active={isFocused && appActive}
         onClose={() => setSheetVisible(false)}
+        onExpire={handleExpire}
       />
     </View>
   );
@@ -301,41 +403,55 @@ export default function HomeCountdownPill() {
 
 const styles = StyleSheet.create({
   wrapper: {
-    alignItems: "center",
-    justifyContent: "center",
-    marginBottom: 14,
-    paddingHorizontal: 16,
+    marginHorizontal: 24,
+    marginBottom: 16,
   },
-  pill: {
+  pillCard: {
+    backgroundColor: "#0B0D14",
+    borderRadius: 16,
+    paddingHorizontal: 18,
+    paddingVertical: 14,
+    borderWidth: 1,
+    borderColor: "rgba(255, 255, 255, 0.06)",
+    gap: 12,
+  },
+  pillTopRow: {
     flexDirection: "row",
     alignItems: "center",
-    borderRadius: 999,
-    paddingHorizontal: 20,
-    paddingVertical: 10,
-    borderWidth: 1,
-    borderColor: "rgba(0, 210, 180, 0.36)",
     gap: 14,
   },
   divider: {
     width: 1,
-    height: 26,
-    backgroundColor: "rgba(255, 255, 255, 0.14)",
+    height: 32,
+    backgroundColor: "rgba(148, 163, 184, 0.25)",
   },
   textBlock: {
+    flex: 1,
     justifyContent: "center",
-  },
-  labelText: {
-    color: "#94A3B8",
-    fontSize: 11.5,
-    fontWeight: "500",
-    marginBottom: 1,
   },
   timeText: {
     color: "#FFFFFF",
-    fontSize: 16,
+    fontSize: 18,
     fontWeight: "700",
     fontVariant: ["tabular-nums"],
     letterSpacing: 0.3,
+    marginBottom: 2,
+  },
+  labelText: {
+    color: "#94A3B8",
+    fontSize: 13,
+    fontWeight: "500",
+  },
+  progressTrack: {
+    width: "100%",
+    height: 3.5,
+    borderRadius: 999,
+    backgroundColor: "rgba(148, 163, 184, 0.16)",
+    overflow: "hidden",
+  },
+  progressFill: {
+    height: "100%",
+    borderRadius: 999,
   },
 
   /* Draggable Dark Bottom Sheet */
