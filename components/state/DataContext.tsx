@@ -12,7 +12,7 @@ import * as SecureStore from "expo-secure-store";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { GoogleSignin } from "@react-native-google-signin/google-signin";
 import { IUser } from "../../types/User";
-import { notifyAuthChange } from "../../hooks/useAuth";
+import { notifyAuthChange, resetAuthState } from "../../hooks/useAuth";
 import { api, setApiUserEmail, setApiAccessToken } from "../../lib/api";
 import {
   hydrateRecentReadsFromUser,
@@ -322,6 +322,7 @@ export const DataProvider = ({ children }: { children: ReactNode }) => {
       audioActions.removeAllTracks();
     } catch {}
 
+    resetAuthState();
     skipNextAuthEventRef.current = true;
     notifyAuthChange();
   }, [token, user, resolveToken, audioActions]);

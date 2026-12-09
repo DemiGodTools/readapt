@@ -28,6 +28,15 @@ const publishAuthState = (next: AuthSnapshot) => {
   authSubscribers.forEach((cb) => cb(next));
 };
 
+export const resetAuthState = () => {
+  inFlightAuthCheck = null;
+  publishAuthState({
+    isLoggedIn: false,
+    accessToken: "",
+    isLoading: false,
+  });
+};
+
 const runSharedCheckLogin = async (): Promise<AuthSnapshot> => {
   if (inFlightAuthCheck) return inFlightAuthCheck;
 
