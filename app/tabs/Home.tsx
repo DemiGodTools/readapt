@@ -21,6 +21,7 @@ import Carousel from "react-native-reanimated-carousel";
 import ContentCard from "../../components/props/ContentCard";
 import SeriesCard from "../../components/props/SeriesCard";
 import BannerSlider from "../../components/props/BannerSlider";
+import ThoughtReactionDock from "../../components/props/ThoughtReactionDock";
 import Svg, {
   Path,
   Rect,
@@ -868,6 +869,9 @@ const HomeScreen = () => {
           <Text style={styles.heroSubtitle}>
             {feedData?.thought?.desc || "Discover stories that matter. Continue where you left off."}
           </Text>
+          <ThoughtReactionDock
+            thoughtId={feedData?.thought?._id || "daily_thought_default"}
+          />
         </View>
 
         <SectionHeader title="Something New" icon={<FeaturedIcon />} />

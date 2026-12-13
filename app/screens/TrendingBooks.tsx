@@ -7,7 +7,6 @@ import {
   useWindowDimensions,
   ActivityIndicator,
   FlatList,
-  Animated,
   ScrollView,
   Platform,
   RefreshControl,
@@ -18,6 +17,12 @@ import { useNavigation, useFocusEffect } from "@react-navigation/native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import Svg, { Path } from "react-native-svg";
 import AsyncStorage from "@react-native-async-storage/async-storage";
+import Animated, {
+  useSharedValue,
+  useAnimatedStyle,
+  withTiming,
+  Easing,
+} from "react-native-reanimated";
 
 import * as Network from "expo-network";
 import axios from "axios";
@@ -37,6 +42,7 @@ import { getChapterStats, resolveCommentsCount } from "../../lib/chapterStats";
 
 // Unified Matte Dark Tokens
 const GUTTER = 18;
+const TAB_BAR_INSET = 3;
 const SURFACE_BG = pallete.bgmain;
 const SURFACE_CARD = "#131722";
 const SURFACE_CARD_PRESSED = "#191f2e";
@@ -53,7 +59,8 @@ const LIST_PADDING_TOP = 6;
 const FEED_SWR_MS = 60_000;
 const TRENDING_CACHE_KEY = "cached_trending_data";
 const REQUEST_TIMEOUT_MS = 12_000;
-const MAX_REFRESH_SPINNER_MS = 13_500;
+const MAX_REFRESH_SPINNER_MS = 3_500;
+const TAB_EASING = Easing.out(Easing.cubic);
 
 // --- Clean Memoized SVG Icons ---
 const BackIcon = memo(() => (
@@ -401,7 +408,8 @@ const EmptyListState = memo(
 
 export default function TrendingBooks() {
   const { width } = useWindowDimensions();
-  const tabWidth = (width - GUTTER * 2) / 2;
+  const innerBarWidth = Math.max(0, width - GUTTER * 2 - TAB_BAR_INSET * 2);
+  const tabSegmentWidth = innerBarWidth / 2;
   const insets = useSafeAreaInsets();
   const navigation = useNavigation();
   const { accessToken } = useAuth();
@@ -431,6 +439,20 @@ export default function TrendingBooks() {
   const activeTabRef = useRef<0 | 1>(0);
   const booksListRef = useRef<FlatList>(null);
   const seriesListRef = useRef<FlatList>(null);
+  const pagerRef = useRef<ScrollView>(null);
+
+  // UI-thread non-bouncy Reanimated indicator (0 = left tab, 1 = right tab)
+  const tabProgress = useSharedValue(0);
+  const trackWidthSV = useSharedValue(tabSegmentWidth);
+
+  useEffect(() => {
+    trackWidthSV.value = tabSegmentWidth;
+  }, [tabSegmentWidth, trackWidthSV]);
+
+  const indicatorStyle = useAnimatedStyle(() => ({
+    width: trackWidthSV.value,
+    transform: [{ translateX: tabProgress.value * trackWidthSV.value }],
+  }));
 
   const likedIdsSet = useMemo(
     () => new Set(((user as any)?.likes || []).map((id: any) => String(id?._id || id))),
@@ -439,24 +461,27 @@ export default function TrendingBooks() {
   const likedIdsSetRef = useRef(likedIdsSet);
   likedIdsSetRef.current = likedIdsSet;
 
-  // 100% Native-Driver Tab Bar & Pager Animations
-  const scrollX = useRef(new Animated.Value(0)).current;
-  const pagerRef = useRef<ScrollView>(null);
-
-  const onPagerScroll = useRef(
-    Animated.event([{ nativeEvent: { contentOffset: { x: scrollX } } }], {
-      useNativeDriver: true,
-    })
-  ).current;
+  const onPagerScroll = useCallback(
+    (e: any) => {
+      const offsetX = e?.nativeEvent?.contentOffset?.x ?? 0;
+      const safeW = Math.max(width, 1);
+      tabProgress.value = Math.max(0, Math.min(1, offsetX / safeW));
+    },
+    [width, tabProgress]
+  );
 
   const onPagerMomentumEnd = useCallback(
     (e: any) => {
       const offsetX = e?.nativeEvent?.contentOffset?.x ?? 0;
-      const nextIndex: 0 | 1 = Math.round(offsetX / Math.max(width, 1)) >= 1 ? 1 : 0;
-      activeTabRef.current = nextIndex;
-      setActiveTab(nextIndex);
+      const safeW = Math.max(width, 1);
+      const nextIndex: 0 | 1 = Math.round(offsetX / safeW) >= 1 ? 1 : 0;
+      tabProgress.value = withTiming(nextIndex, { duration: 140, easing: TAB_EASING });
+      if (activeTabRef.current !== nextIndex) {
+        activeTabRef.current = nextIndex;
+        setActiveTab(nextIndex);
+      }
     },
-    [width]
+    [width, tabProgress]
   );
 
   const switchTab = useCallback(
@@ -468,9 +493,10 @@ export default function TrendingBooks() {
       }
       activeTabRef.current = index;
       setActiveTab(index);
+      tabProgress.value = withTiming(index, { duration: 180, easing: TAB_EASING });
       pagerRef.current?.scrollTo({ x: index * width, y: 0, animated: true });
     },
-    [width]
+    [width, tabProgress]
   );
 
   useEffect(() => {
@@ -480,43 +506,6 @@ export default function TrendingBooks() {
       animated: false,
     });
   }, [width]);
-
-  const {
-    indicatorTranslateX,
-    chaptersActiveOpacity,
-    chaptersInactiveOpacity,
-    seriesActiveOpacity,
-    seriesInactiveOpacity,
-  } = useMemo(() => {
-    const safeWidth = Math.max(width, 1);
-    return {
-      indicatorTranslateX: scrollX.interpolate({
-        inputRange: [0, safeWidth],
-        outputRange: [0, tabWidth],
-        extrapolate: "clamp",
-      }),
-      chaptersActiveOpacity: scrollX.interpolate({
-        inputRange: [0, safeWidth],
-        outputRange: [1, 0],
-        extrapolate: "clamp",
-      }),
-      chaptersInactiveOpacity: scrollX.interpolate({
-        inputRange: [0, safeWidth],
-        outputRange: [0, 1],
-        extrapolate: "clamp",
-      }),
-      seriesActiveOpacity: scrollX.interpolate({
-        inputRange: [0, safeWidth],
-        outputRange: [0, 1],
-        extrapolate: "clamp",
-      }),
-      seriesInactiveOpacity: scrollX.interpolate({
-        inputRange: [0, safeWidth],
-        outputRange: [1, 0],
-        extrapolate: "clamp",
-      }),
-    };
-  }, [scrollX, width, tabWidth]);
 
   const stopRefreshSpinner = useCallback(() => {
     if (refreshTimerRef.current) {
@@ -535,7 +524,6 @@ export default function TrendingBooks() {
     };
   }, []);
 
-  // Strict standalone book filter
   const isStrictlyStandalone = useCallback(
     (item: any, seriesChapterIdsSet: Set<string>): boolean => {
       if (!item || !item._id) return false;
@@ -712,7 +700,6 @@ export default function TrendingBooks() {
     async (force = false, isPull = false) => {
       if (isFetchingRef.current && !isPull) return;
 
-      // Hydrate disk cache once on cold mount (prefer compact /trending cache, fallback to legacy feed cache)
       if (!hasHydratedDiskRef.current) {
         hasHydratedDiskRef.current = true;
         try {
@@ -725,14 +712,12 @@ export default function TrendingBooks() {
         } catch {}
       }
 
-      // 60s SWR cooldown for non-forced focus re-entries (protects free-tier DB)
       if (!force && Date.now() - lastFetchedAtRef.current < FEED_SWR_MS && hasDataRef.current) {
         syncLocalBookStats();
         if (isMountedRef.current) setLoading(false);
         return;
       }
 
-      // Verify actual network state directly to avoid cold-mount initial isConnected=true race
       let online = isConnectedRef.current;
       try {
         const netState = await Network.getNetworkStateAsync();
@@ -749,7 +734,6 @@ export default function TrendingBooks() {
         return;
       }
 
-      // Abort any overlapping fetch so concurrent requests never pile up
       abortControllerRef.current?.abort();
       const controller = new AbortController();
       abortControllerRef.current = controller;
@@ -768,7 +752,6 @@ export default function TrendingBooks() {
       try {
         let payload: any = null;
         try {
-          // Public unauthenticated CDN-cached endpoint (/api/trending): zero User DB lookup, <15KB
           const res = await publicApi.get("/trending", {
             timeout: REQUEST_TIMEOUT_MS,
             signal: controller.signal,
@@ -778,7 +761,6 @@ export default function TrendingBooks() {
           if (controller.signal.aborted || axios.isCancel(trendingErr)) {
             throw trendingErr;
           }
-          // Backwards-compatible fallback if /api/trending is not yet deployed on backend
           if (trendingErr?.response?.status === 404) {
             payload = await fetchFeedShared({
               accessToken,
@@ -843,26 +825,22 @@ export default function TrendingBooks() {
     useCallback(() => {
       syncLocalBookStats();
       void fetchTrendingData(false, false);
-      // Dismiss Android SwipeRefreshLayout on screen blur so it never freezes stuck
       return () => {
         stopRefreshSpinner();
       };
     }, [fetchTrendingData, stopRefreshSpinner, syncLocalBookStats])
   );
 
-  // Auto-recover if user was offline on mount and regains connectivity
   useEffect(() => {
     if (isConnected && fetchError === "offline" && !hasDataRef.current) {
       void fetchTrendingData(true, false);
     }
   }, [isConnected, fetchError, fetchTrendingData]);
 
-  // Keep local liked state aligned if user profile finishes hydrating after mount
   useEffect(() => {
     syncLocalBookStats();
   }, [likedIdsSet, syncLocalBookStats]);
 
-  // Real-time optimistic like, comment stats, and series membership sync
   useEffect(() => {
     const likeSub = DeviceEventEmitter.addListener(
       "like-updated",
@@ -1012,7 +990,7 @@ export default function TrendingBooks() {
       <View style={[styles.header, { paddingTop: Math.max(insets.top + 12, 34) }]}>
         <Pressable
           onPress={() => navigation.goBack()}
-          style={({ pressed }) => [styles.backButton, pressed && { opacity: 0.7 }]}
+          style={({ pressed }) => [styles.backButton, pressed && { opacity: 0.72 }]}
           hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
           android_ripple={{ color: "rgba(255,255,255,0.1)", borderless: true, radius: 20 }}
         >
@@ -1031,79 +1009,65 @@ export default function TrendingBooks() {
         <View style={{ width: 38 }} />
       </View>
 
-      {/* 100% NATIVE-DRIVEN TAB BAR */}
+      {/* NATIVE-FEEL SEGMENTED TAB BAR (Non-Bouncy UI Thread Timing) */}
       <View style={styles.filterContainer} accessibilityRole="tablist">
-        <Animated.View
-          style={[
-            styles.activeTabIndicator,
-            {
-              width: tabWidth,
-              transform: [{ translateX: indicatorTranslateX }],
-            },
-          ]}
-        />
+        <View style={styles.filterInnerTrack}>
+          <Animated.View pointerEvents="none" style={[styles.activeTabIndicator, indicatorStyle]} />
 
-        <Pressable
-          style={styles.filterTab}
-          onPress={() => switchTab(0)}
-          accessibilityRole="tab"
-          accessibilityLabel="Trending Chapters"
-          accessibilityState={{ selected: activeTab === 0 }}
-        >
-          <View style={styles.tabTextWrapper}>
-            <Animated.Text
-              style={[styles.filterTextActive, { opacity: chaptersActiveOpacity }]}
+          <Pressable
+            style={styles.filterTab}
+            onPress={() => switchTab(0)}
+            accessibilityRole="tab"
+            accessibilityLabel="Trending Chapters"
+            accessibilityState={{ selected: activeTab === 0 }}
+          >
+            <Text
+              style={[
+                styles.filterTabText,
+                activeTab === 0 && styles.filterTabTextActive,
+              ]}
+              numberOfLines={1}
               maxFontSizeMultiplier={1.15}
             >
               Chapters
-            </Animated.Text>
-            <Animated.Text
-              style={[styles.filterTextInactive, { opacity: chaptersInactiveOpacity }]}
-              maxFontSizeMultiplier={1.15}
-            >
-              Chapters
-            </Animated.Text>
-          </View>
-        </Pressable>
+            </Text>
+          </Pressable>
 
-        <Pressable
-          style={styles.filterTab}
-          onPress={() => switchTab(1)}
-          accessibilityRole="tab"
-          accessibilityLabel="Trending Series"
-          accessibilityState={{ selected: activeTab === 1 }}
-        >
-          <View style={styles.tabTextWrapper}>
-            <Animated.Text
-              style={[styles.filterTextActive, { opacity: seriesActiveOpacity }]}
+          <Pressable
+            style={styles.filterTab}
+            onPress={() => switchTab(1)}
+            accessibilityRole="tab"
+            accessibilityLabel="Trending Series"
+            accessibilityState={{ selected: activeTab === 1 }}
+          >
+            <Text
+              style={[
+                styles.filterTabText,
+                activeTab === 1 && styles.filterTabTextActive,
+              ]}
+              numberOfLines={1}
               maxFontSizeMultiplier={1.15}
             >
               Series
-            </Animated.Text>
-            <Animated.Text
-              style={[styles.filterTextInactive, { opacity: seriesInactiveOpacity }]}
-              maxFontSizeMultiplier={1.15}
-            >
-              Series
-            </Animated.Text>
-          </View>
-        </Pressable>
+            </Text>
+          </Pressable>
+        </View>
       </View>
 
-      {/* HORIZONTAL PAGER DRIVEN ON NATIVE THREAD */}
+      {/* HORIZONTAL PAGER */}
       {loading ? (
         <View style={styles.loadingContainer}>
           <ActivityIndicator size="large" color={ACCENT} />
         </View>
       ) : (
-        <Animated.ScrollView
+        <ScrollView
           ref={pagerRef}
           horizontal
           pagingEnabled
           showsHorizontalScrollIndicator={false}
           bounces={false}
           overScrollMode="never"
-          decelerationRate="fast"
+          decelerationRate={0.99}
           scrollEventThrottle={16}
           directionalLockEnabled={true}
           onScroll={onPagerScroll}
@@ -1183,7 +1147,7 @@ export default function TrendingBooks() {
               removeClippedSubviews={Platform.OS === "ios"}
             />
           </View>
-        </Animated.ScrollView>
+        </ScrollView>
       )}
     </View>
   );
@@ -1230,50 +1194,49 @@ const styles = StyleSheet.create({
     color: "#94a3b8",
   },
 
-  // Tabs
+  // Segmented Pill Tab Bar
   filterContainer: {
-    flexDirection: "row",
     marginHorizontal: GUTTER,
     marginBottom: 14,
     height: 44,
+    padding: TAB_BAR_INSET,
     backgroundColor: SURFACE_CARD,
     borderWidth: 1,
     borderColor: BORDER_SUBTLE,
-    borderRadius: 14,
+    borderRadius: 15,
+  },
+  filterInnerTrack: {
+    flex: 1,
+    flexDirection: "row",
     position: "relative",
-    overflow: "hidden",
+    alignItems: "center",
   },
   activeTabIndicator: {
     position: "absolute",
     top: 0,
+    bottom: 0,
     left: 0,
-    height: "100%",
-    backgroundColor: "rgba(0, 210, 180, 0.12)",
-    borderRadius: 13,
+    backgroundColor: "rgba(0, 210, 180, 0.14)",
+    borderRadius: 12,
     borderWidth: 1,
-    borderColor: "rgba(0, 210, 180, 0.4)",
+    borderColor: "rgba(0, 210, 180, 0.42)",
   },
   filterTab: {
     flex: 1,
+    height: "100%",
     justifyContent: "center",
     alignItems: "center",
+    paddingHorizontal: 8,
     zIndex: 1,
   },
-  tabTextWrapper: {
-    position: "relative",
-    justifyContent: "center",
-    alignItems: "center",
+  filterTabText: {
+    fontSize: 13.5,
+    fontWeight: "600",
+    color: "#94a3b8",
   },
-  filterTextActive: {
-    fontSize: 14,
+  filterTabTextActive: {
     fontWeight: "700",
     color: ACCENT,
-  },
-  filterTextInactive: {
-    fontSize: 14,
-    fontWeight: "700",
-    color: "#94a3b8",
-    position: "absolute",
   },
 
   // List States
