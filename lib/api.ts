@@ -94,7 +94,9 @@ api.interceptors.request.use(async (config) => {
     if (showToast && !isSilentOffline) {
       showToast("You are offline. Action cannot be completed.");
     }
-    return Promise.reject(new axios.Cancel("Offline request blocked."));
+    const cancelErr: any = new axios.Cancel("Offline request blocked.");
+    cancelErr.isOfflineBlocked = true;
+    return Promise.reject(cancelErr);
   }
 
   try {
@@ -215,6 +217,7 @@ api.interceptors.response.use(
     ) {
       const currentUrl = originalRequest.baseURL || originalRequest.url || "";
       if (
+        currentUrl.includes("10.192.224.142") ||
         currentUrl.includes("10.192.52.142") ||
         currentUrl.includes("localhost") ||
         currentUrl.includes("127.0.0.1") ||
@@ -248,6 +251,11 @@ api.interceptors.response.use(
       reqMethod === "get" ||
       (reqMethod === "post" && String(originalRequest?.url || "").includes("/auth/login"));
 
+    const isTransientFailure =
+      error.message === "Network Error" ||
+      error.code === "ERR_NETWORK" ||
+      (reqMethod === "get" && error.code === "ECONNABORTED");
+
     if (
       originalRequest &&
       !originalRequest._hasRetried &&
@@ -256,7 +264,7 @@ api.interceptors.response.use(
       !axios.isCancel(error) &&
       !originalRequest.signal?.aborted &&
       isRetryableEndpoint &&
-      (error.message === "Network Error" || error.code === "ERR_NETWORK")
+      isTransientFailure
     ) {
       originalRequest._hasRetried = true;
       try {

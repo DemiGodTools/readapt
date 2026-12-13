@@ -1,5 +1,5 @@
-import React, { memo, useEffect, useState } from "react";
-import { StyleSheet, Text, View, type StyleProp, type ViewStyle } from "react-native";
+import React, { memo, useEffect, useRef, useState } from "react";
+import { AppState, StyleSheet, Text, View, type StyleProp, type ViewStyle } from "react-native";
 import { Image as ExpoImage, type ImageContentFit } from "expo-image";
 import { LinearGradient } from "expo-linear-gradient";
 
@@ -125,14 +125,41 @@ const CachedImage = ({
 }: CachedImageProps) => {
   const [failed, setFailed] = useState(false);
   const [loaded, setLoaded] = useState(false);
+  const [retryCount, setRetryCount] = useState(0);
+  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [from, to] = gradientFor(label || "readapt");
   const initial = label.trim().charAt(0).toUpperCase();
 
   // A new source deserves a fresh attempt even if the previous one failed.
   useEffect(() => {
+    if (retryTimerRef.current) {
+      clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
     setFailed(false);
     setLoaded(false);
+    setRetryCount(0);
+    return () => {
+      if (retryTimerRef.current) {
+        clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+    };
   }, [uri]);
+
+  // Recover failed images when the app returns to foreground so transient
+  // first-login / offline errors don't stay stuck on the initial placeholder.
+  useEffect(() => {
+    if (!failed || !isRenderableUrl(uri)) return;
+    const sub = AppState.addEventListener("change", (state) => {
+      if (state === "active") {
+        setFailed(false);
+        setLoaded(false);
+        setRetryCount((c) => c + 1);
+      }
+    });
+    return () => sub.remove();
+  }, [failed, uri]);
 
   const showImage = isRenderableUrl(uri) && !failed;
   const showPlaceholder = !showImage || !loaded;
@@ -158,13 +185,14 @@ const CachedImage = ({
 
       {showImage ? (
         <ExpoImage
+          key={`${uri}-${retryCount}`}
           source={headers ? { uri: uri as string, headers } : { uri: uri as string }}
           style={StyleSheet.absoluteFillObject}
           contentFit={contentFit}
           cachePolicy={IMAGE_CACHE_POLICY}
           transition={transition}
           priority={priority}
-          recyclingKey={uri as string}
+          recyclingKey={`${uri}-${retryCount}`}
           allowDownscaling
           blurRadius={blurRadius}
           onLoad={() => {
@@ -172,8 +200,19 @@ const CachedImage = ({
             onLoad?.();
           }}
           onError={() => {
-            setFailed(true);
-            onError?.();
+            if (retryCount < 2) {
+              const delay = retryCount === 0 ? 1500 : 3500;
+              setFailed(true);
+              if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+              retryTimerRef.current = setTimeout(() => {
+                setRetryCount((c) => c + 1);
+                setFailed(false);
+                setLoaded(false);
+              }, delay);
+            } else {
+              setFailed(true);
+              onError?.();
+            }
           }}
         />
       ) : null}

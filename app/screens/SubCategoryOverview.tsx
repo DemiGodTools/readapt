@@ -243,23 +243,23 @@ const SubCategoryOverview: React.FC<any> = () => {
         setRefreshing(true);
       }
 
-      // 1. FAST PATH: Instant paint from disk cache on cold mount
-      if (!isPullToRefresh) {
-        try {
-          const cachedRaw = await AsyncStorage.getItem(contentCacheKey);
-          if (signal.aborted || !isMountedRef.current) return;
-          if (cachedRaw) {
-            const parsed = JSON.parse(cachedRaw);
-            if (Array.isArray(parsed?.books) || Array.isArray(parsed?.series)) {
-              setBooks(parsed.books || []);
-              setSeries(parsed.series || []);
-              setLoading(false);
-            }
-          }
-        } catch {}
-      }
-
       try {
+        // 1. FAST PATH: Instant paint from disk cache on cold mount
+        if (!isPullToRefresh) {
+          try {
+            const cachedRaw = await AsyncStorage.getItem(contentCacheKey);
+            if (signal.aborted || !isMountedRef.current) return;
+            if (cachedRaw) {
+              const parsed = JSON.parse(cachedRaw);
+              if (Array.isArray(parsed?.books) || Array.isArray(parsed?.series)) {
+                setBooks(parsed.books || []);
+                setSeries(parsed.series || []);
+                setLoading(false);
+              }
+            }
+          } catch {}
+        }
+
         let fetchedBooks: any[] = [];
         let fetchedSeries: any[] = [];
         let networkFetchSuccess = false;
@@ -271,7 +271,7 @@ const SubCategoryOverview: React.FC<any> = () => {
             : `${ROOT_API_BASE}/category/${effectiveCategoryId}/content`;
 
           try {
-            const res = await api.get(url, { timeout: 8000, signal });
+            const res = await api.get(url, { timeout: 15000, signal });
             if (signal.aborted || !isMountedRef.current) return;
             networkFetchSuccess = true;
             const data = res?.data?.data;

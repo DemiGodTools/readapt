@@ -22,7 +22,7 @@ import {
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { LinearGradient } from "expo-linear-gradient";
 import AsyncStorage from "@react-native-async-storage/async-storage";
-import { useNavigation } from "@react-navigation/native";
+import { useFocusEffect, useNavigation } from "@react-navigation/native";
 import { NativeStackNavigationProp } from "@react-navigation/native-stack";
 import Svg, { Path } from "react-native-svg";
 import { createShimmerPlaceholder } from "react-native-shimmer-placeholder";
@@ -481,6 +481,7 @@ const Categories = () => {
   const isFetchingRef = useRef(false);
   const isMountedRef = useRef(true);
   const activeAbortRef = useRef<AbortController | null>(null);
+  const lastFetchedRef = useRef(0);
   const lastNavTapRef = useRef(0);
 
   useEffect(() => {
@@ -493,7 +494,7 @@ const Categories = () => {
 
   const loadCategories = useCallback(
     async (isPullToRefresh = false) => {
-      if (isFetchingRef.current) return;
+      if (isFetchingRef.current && !isPullToRefresh) return;
       isFetchingRef.current = true;
 
       activeAbortRef.current?.abort();
@@ -505,55 +506,50 @@ const Categories = () => {
 
       let cachedFeedSeries: any[] = [];
       try {
-        const [[, rawFeed], [, cachedTree]] = await AsyncStorage.multiGet([
-          "cached_feed_data",
-          CACHE_KEY,
-        ]);
-        if (signal.aborted || !isMountedRef.current) return;
+        try {
+          const [[, rawFeed], [, cachedTree]] = await AsyncStorage.multiGet([
+            "cached_feed_data",
+            CACHE_KEY,
+          ]);
+          if (signal.aborted || !isMountedRef.current) return;
 
-        if (rawFeed) {
-          try {
-            const parsedFeed = JSON.parse(rawFeed);
-            if (Array.isArray(parsedFeed?.series)) {
-              cachedFeedSeries = parsedFeed.series;
-            }
-          } catch {}
+          if (rawFeed) {
+            try {
+              const parsedFeed = JSON.parse(rawFeed);
+              if (Array.isArray(parsedFeed?.series)) {
+                cachedFeedSeries = parsedFeed.series;
+              }
+            } catch {}
+          }
+
+          if (!isPullToRefresh && cachedTree) {
+            try {
+              const parsedTree = JSON.parse(cachedTree);
+              if (Array.isArray(parsedTree) && parsedTree.length > 0) {
+                const augmented = augmentCategoryCounts(
+                  parsedTree,
+                  cachedFeedSeries
+                );
+                setCategories(augmented);
+                setLoading(false);
+                warmMainCovers(augmented);
+              }
+            } catch {}
+          }
+        } catch {}
+
+        if (!isConnected) {
+          return;
         }
 
-        if (!isPullToRefresh && cachedTree) {
-          try {
-            const parsedTree = JSON.parse(cachedTree);
-            if (Array.isArray(parsedTree) && parsedTree.length > 0) {
-              const augmented = augmentCategoryCounts(
-                parsedTree,
-                cachedFeedSeries
-              );
-              setCategories(augmented);
-              setLoading(false);
-              warmMainCovers(augmented);
-            }
-          } catch {}
-        }
-      } catch {}
-
-      if (!isConnected) {
-        isFetchingRef.current = false;
-        if (!signal.aborted && isMountedRef.current) {
-          setLoading(false);
-          setRefreshing(false);
-        }
-        return;
-      }
-
-      try {
         let res: any = null;
         try {
-          res = await api.get("/category", { timeout: 10000, signal });
+          res = await api.get("/category", { timeout: 15000, signal });
         } catch {
           if (signal.aborted) return;
           try {
             res = await api.get(`${ROOT_API_BASE}/category`, {
-              timeout: 10000,
+              timeout: 15000,
               signal,
             });
           } catch {}
@@ -567,6 +563,7 @@ const Categories = () => {
             rawFreshList,
             cachedFeedSeries
           );
+          lastFetchedRef.current = Date.now();
           setCategories(augmentedFresh);
           AsyncStorage.setItem(CACHE_KEY, JSON.stringify(rawFreshList)).catch(
             () => {}
@@ -581,7 +578,9 @@ const Categories = () => {
           );
         }
       } finally {
-        isFetchingRef.current = false;
+        if (activeAbortRef.current === controller) {
+          isFetchingRef.current = false;
+        }
         if (!signal.aborted && isMountedRef.current) {
           setLoading(false);
           setRefreshing(false);
@@ -594,6 +593,17 @@ const Categories = () => {
   useEffect(() => {
     loadCategories(false);
   }, [loadCategories]);
+
+  useFocusEffect(
+    useCallback(() => {
+      if (
+        isConnected &&
+        (categories.length === 0 || Date.now() - lastFetchedRef.current > 30_000)
+      ) {
+        void loadCategories(false);
+      }
+    }, [isConnected, categories.length, loadCategories])
+  );
 
   const handleRefresh = useCallback(() => {
     loadCategories(true);

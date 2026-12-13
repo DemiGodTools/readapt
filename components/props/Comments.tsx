@@ -646,11 +646,14 @@ const CommentsDrawer = ({
   const [loadingMore, setLoadingMore] = useState(false);
 
   const mountedRef = useRef(true);
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
   const nextCursorRef = useRef<string | null>(null);
   const totalCountRef = useRef(totalCount);
   totalCountRef.current = totalCount;
   const deletingIdsRef = useRef<Set<string>>(new Set());
   const fetchAbortRef = useRef<AbortController | null>(null);
+  const appendAbortRef = useRef<AbortController | null>(null);
   const shimmerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastSendTapRef = useRef(0);
   const isAtTopRef = useRef(true);
@@ -850,10 +853,16 @@ const CommentsDrawer = ({
           shimmerTimerRef.current = null;
         }
         setFetchError(null);
+      } else {
+        appendAbortRef.current?.abort();
       }
 
       const controller = new AbortController();
-      fetchAbortRef.current = controller;
+      if (append) {
+        appendAbortRef.current = controller;
+      } else {
+        fetchAbortRef.current = controller;
+      }
 
       if (append) {
         setLoadingMore(true);
@@ -939,13 +948,17 @@ const CommentsDrawer = ({
           setFetchError("error");
         }
       } finally {
-        if (shimmerTimerRef.current) {
+        if (!append && shimmerTimerRef.current) {
           clearTimeout(shimmerTimerRef.current);
           shimmerTimerRef.current = null;
         }
-        if (mountedRef.current && fetchAbortRef.current === controller) {
-          setLoading(false);
-          setLoadingMore(false);
+        if (mountedRef.current) {
+          if (append && appendAbortRef.current === controller) {
+            setLoadingMore(false);
+          } else if (!append && fetchAbortRef.current === controller) {
+            setLoading(false);
+            setLoadingMore(false);
+          }
         }
       }
     },
@@ -1016,7 +1029,10 @@ const CommentsDrawer = ({
       return;
     }
 
-    if (Array.isArray(fallbackInit) && fallbackInit.length > 0) {
+    if (
+      Array.isArray(fallbackInit) &&
+      (fallbackInit.length > 0 || initialTotalRef.current === 0)
+    ) {
       const valid = stripTempComments(fallbackInit);
       setMemoryCache(cacheKey, valid);
       setComments(mergeWithPending(cacheKey, valid));
@@ -1063,6 +1079,14 @@ const CommentsDrawer = ({
       cancelled = true;
     };
   }, [visible, chapterId, isQuestion]);
+
+  // Auto-recover if drawer opened while offline or before auth settled
+  useEffect(() => {
+    if (visible && chapterId && isConnected && fetchError === "offline") {
+      setFetchError(null);
+      void fetchComments(null, false, comments.length > 0);
+    }
+  }, [visible, chapterId, isConnected, fetchError, fetchComments, comments.length]);
 
   // Android keyboard sync without double-jump layout fights
   const syncAndroidKeyboardOffset = useCallback(
@@ -1588,18 +1612,6 @@ const CommentsDrawer = ({
       updateTotalCount(totalCountRef.current + 1);
       triggerHaptic(10);
 
-      // Hard 1.8s visual cap: flip "Posting..." -> "Just now" even if Vercel cold-starts
-      const visualCapTimer = setTimeout(() => {
-        updatePendingPostVisual(cacheKey, tempId);
-        if (mountedRef.current) {
-          setComments((prev) =>
-            prev.map((c) =>
-              c._id === tempId && c.isPosting ? { ...c, isPosting: false } : c
-            )
-          );
-        }
-      }, POSTING_VISUAL_CAP_MS);
-
       void enqueueThreadMutation(cacheKey, async () => {
         try {
           if (cancelledTempIds.has(tempId)) {
@@ -1615,7 +1627,7 @@ const CommentsDrawer = ({
             qna: isQuestion ? 1 : 0,
             clientRequestId,
           };
-          const requestConfig = { headers, timeout: 15000 };
+          const requestConfig = { headers, timeout: 25000 };
 
           let res: any;
           try {
@@ -1741,9 +1753,13 @@ const CommentsDrawer = ({
             setComments((prev) => prev.filter((c) => c._id !== tempId));
             setRestoreDraftSignal({ id: Date.now(), text: trimmed });
           }
-          showToast({ title: msg });
-        } finally {
-          clearTimeout(visualCapTimer);
+          if (!err?.isOfflineBlocked) {
+            if (visibleRef.current && mountedRef.current) {
+              showToast({ title: msg });
+            } else {
+              showToast({ title: "Comment failed to send. Reopen comments to retry." });
+            }
+          }
         }
       });
     },
@@ -1873,7 +1889,7 @@ const CommentsDrawer = ({
           <GestureDetector gesture={nativeScrollGesture}>
             <FlashList
               data={comments}
-              extraData={selectedId}
+              extraData={`${selectedId ?? ""}|${loading ? 1 : 0}|${fetchError ?? ""}`}
               keyExtractor={commentKeyExtractor}
               renderItem={renderComment}
               scrollEnabled={true}

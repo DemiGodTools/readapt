@@ -985,15 +985,18 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
       return;
     }
 
+    const targetChapterId = String(book?._id || activeChapterId || "").trim();
+    if (!targetChapterId) return;
+
     const fallbackCount = Number(book.likes) || 0;
     const { nextLiked, nextCount: optimisticLikes } =
       LikeManager.applyOptimisticTap(
-        activeChapterId,
+        targetChapterId,
         isLiked,
         fallbackCount,
         async (desiredLiked) => {
           const res = await api.post("/chapter/like", {
-            chapterId: activeChapterId,
+            chapterId: targetChapterId,
             desiredLiked,
           });
           if (res?.data?.success) {
@@ -1056,7 +1059,7 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
                 );
               }
             } catch {}
-          } else {
+          } else if (!result.offlineBlocked) {
             showToast({ title: "Could not update like. Please try again." });
           }
         }

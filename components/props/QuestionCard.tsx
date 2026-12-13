@@ -150,11 +150,12 @@ const QuestionCard = ({
               iscorrect: correct,
             },
             {
-              headers: { Authorization: `Bearer ${accessToken}` },
-              timeout: 8000,
+              timeout: 15000,
             }
           )
-          .catch(() => {});
+          .catch((err) => {
+            console.warn("Question attempt sync failed:", err?.message || err);
+          });
       }
     } catch (err) {
       console.log("Question attempt error:", err);

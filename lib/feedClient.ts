@@ -71,7 +71,7 @@ export async function fetchFeedShared(options?: {
   }
 
   inFlightFeedPromise = (async () => {
-    const headers: Record<string, string> = { "x-skip-retry": "1" };
+    const headers: Record<string, string> = {};
     const token = await resolveAuthToken(accessToken);
     if (token) {
       headers.Authorization = `Bearer ${token}`;

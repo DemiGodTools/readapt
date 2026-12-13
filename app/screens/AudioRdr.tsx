@@ -670,9 +670,7 @@ const {
 
       let resolvedBook: IChapter | null = null;
       if (isConnected) {
-        const headers: Record<string, string> = {};
-        if (accessToken) headers.Authorization = `Bearer ${accessToken}`;
-        const chapter = await api.get(`/chapter/${chapterId}`, { headers, timeout: 8000, signal }).catch(() => null);
+        const chapter = await api.get(`/chapter/${chapterId}`, { timeout: 15000, signal }).catch(() => null);
         if (signal?.aborted) return;
         if (chapter?.data?.data) {
           resolvedBook = chapter.data.data;
@@ -775,7 +773,7 @@ const {
               cleanSId.length >= 10
             ) {
               api
-                .get(`/series/${cleanSId}`, { timeout: 8000, signal })
+                .get(`/series/${cleanSId}`, { timeout: 15000, signal })
                 .then((sRes) => {
                   if (signal?.aborted) return;
                   if (sRes?.data?.data) {
@@ -1205,8 +1203,7 @@ const {
         async (desiredLiked) => {
           const res = await api.post(
             "/chapter/like",
-            { chapterId, desiredLiked },
-            { headers: { Authorization: `Bearer ${accessToken}` } }
+            { chapterId, desiredLiked }
           );
           if (res?.data?.success) {
             return {
@@ -1233,7 +1230,7 @@ const {
             const updatedLikes = result.liked ? [...filtered, chapterId] : filtered;
             updateUser({ likes: updatedLikes as any });
           }
-          if (!result.success) {
+          if (!result.success && !result.offlineBlocked) {
             showToast({ title: "Could not update like. Please try again." });
           }
         }

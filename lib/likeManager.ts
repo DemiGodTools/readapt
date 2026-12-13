@@ -129,7 +129,12 @@ class LikeManagerClass {
     fallbackLiked: boolean,
     fallbackCount: number,
     syncRequest: (desiredLiked: boolean) => Promise<{ liked: boolean; likes: number } | null>,
-    onSynced?: (result: { success: boolean; liked: boolean; likes: number }) => void
+    onSynced?: (result: {
+      success: boolean;
+      liked: boolean;
+      likes: number;
+      offlineBlocked?: boolean;
+    }) => void
   ): { nextLiked: boolean; nextCount: number } {
     const id = String(chapterId || "").trim();
     if (!id) {
@@ -169,7 +174,12 @@ class LikeManagerClass {
   private async flushCoalescedSync(
     id: string,
     syncRequest: (desiredLiked: boolean) => Promise<{ liked: boolean; likes: number } | null>,
-    onSynced?: (result: { success: boolean; liked: boolean; likes: number }) => void
+    onSynced?: (result: {
+      success: boolean;
+      liked: boolean;
+      likes: number;
+      offlineBlocked?: boolean;
+    }) => void
   ) {
     if (this.inFlightSyncs.has(id)) return;
 
@@ -178,6 +188,10 @@ class LikeManagerClass {
     if (!base || desired === undefined || desired === base.liked) {
       this.baselineServer.delete(id);
       this.desiredServerLiked.delete(id);
+      if (base) {
+        this.set(id, base.liked, base.count);
+        onSynced?.({ success: true, liked: base.liked, likes: base.count });
+      }
       return;
     }
 
@@ -205,11 +219,16 @@ class LikeManagerClass {
         this.set(id, base.liked, base.count);
         onSynced?.({ success: false, liked: base.liked, likes: base.count });
       }
-    } catch {
+    } catch (err: any) {
       this.baselineServer.delete(id);
       this.desiredServerLiked.delete(id);
       this.set(id, base.liked, base.count);
-      onSynced?.({ success: false, liked: base.liked, likes: base.count });
+      onSynced?.({
+        success: false,
+        liked: base.liked,
+        likes: base.count,
+        offlineBlocked: Boolean(err?.isOfflineBlocked),
+      });
     } finally {
       this.inFlightSyncs.delete(id);
     }

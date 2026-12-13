@@ -1261,6 +1261,8 @@ export default function SeriesOverview() {
     if (isExitingRef.current) return;
     isExitingRef.current = true;
     const targetId = String(seriesData?._id || currentSeriesId || "");
+    const prevJoinedSeries = user?.joinedSeries;
+    const prevSeriesData = seriesData;
     closeExitSheet();
 
     setIsJoined(false);
@@ -1294,21 +1296,24 @@ export default function SeriesOverview() {
       reload().catch(() => {});
     } catch (err: any) {
       console.warn("Exit series error:", err?.response?.data || err?.message);
-      showToast({ title: "Exited series." });
-      invalidateFeedCache();
-      DeviceEventEmitter.emit("SERIES_EXITED", { seriesId: targetId });
-      reload().catch(() => {});
+      setIsJoined(true);
+      updateUser({ joinedSeries: prevJoinedSeries });
+      setSeriesData(prevSeriesData);
+      if (!err?.isOfflineBlocked) {
+        showToast({ title: "Could not exit series. Please try again." });
+      }
     } finally {
       isExitingRef.current = false;
     }
   }, [
-    seriesData?._id,
+    seriesData,
     currentSeriesId,
     closeExitSheet,
     updateUser,
     user?._id,
     user?.userId,
     user?.email,
+    user?.joinedSeries,
     getCleanAuthToken,
     showToast,
     reload,

@@ -1266,8 +1266,7 @@ const ProfileScreen = () => {
     async () => {
       if (!joinedSeriesId) return null;
       const res = await api.get(`/series/${joinedSeriesId}`, {
-        headers: accessToken ? { Authorization: `Bearer ${accessToken}` } : undefined,
-        timeout: 8000,
+        timeout: 15000,
       });
       return (res.data?.data?.data ?? res.data?.data ?? null) as ISeries | null;
     },

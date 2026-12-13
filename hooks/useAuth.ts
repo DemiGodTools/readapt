@@ -37,6 +37,17 @@ export const resetAuthState = () => {
   });
 };
 
+export const setAuthSnapshot = (accessToken: string) => {
+  const clean = typeof accessToken === "string" ? accessToken.trim() : "";
+  if (!clean || clean === "undefined" || clean === "null") return;
+  inFlightAuthCheck = null;
+  publishAuthState({
+    isLoggedIn: true,
+    accessToken: clean,
+    isLoading: false,
+  });
+};
+
 const runSharedCheckLogin = async (): Promise<AuthSnapshot> => {
   if (inFlightAuthCheck) return inFlightAuthCheck;
 
