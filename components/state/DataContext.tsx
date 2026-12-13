@@ -357,7 +357,9 @@ export const DataProvider = ({ children }: { children: ReactNode }) => {
   useEffect(() => {
     if (!token) return;
 
-    // 1. Send heartbeat every 3 minutes while app is in foreground
+    // 1. Send heartbeat every 15 minutes while app is in foreground.
+    // Presence only needs a coarse signal; a 3-minute ping was pure DB write load.
+    const HEARTBEAT_INTERVAL_MS = 15 * 60 * 1000;
     const interval = setInterval(() => {
       api
         .post(
@@ -368,7 +370,7 @@ export const DataProvider = ({ children }: { children: ReactNode }) => {
           }
         )
         .catch(() => {});
-    }, 3 * 60 * 1000);
+    }, HEARTBEAT_INTERVAL_MS);
 
     // 2. Refresh on app foreground
     const sub = AppState.addEventListener("change", (state) => {

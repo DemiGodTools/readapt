@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback } from "react";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { DeviceEventEmitter, AppState, AppStateStatus } from "react-native";
 import { api } from "../lib/api";
+import { flushSync, queueReadingSeconds } from "../lib/syncEngine";
 import { useUser } from "./useUser";
 
 export const STREAK_STORAGE_KEY = "readapt_user_streak_data";
@@ -362,21 +363,9 @@ export const useStreak = (explicitUserId?: string) => {
           setState(localState);
         }
 
-        // 2. Flush pending offline seconds if any
+        // 2. Push any buffered reading seconds with the batched /sync endpoint
         try {
-          const pendingRaw = await AsyncStorage.getItem(OFFLINE_PENDING_SECONDS_KEY);
-          const pendingSec = Number(pendingRaw) || 0;
-          if (pendingSec > 0) {
-            const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Kolkata";
-            const syncRes = await api.post(
-              "/streak",
-              { secondsAdded: pendingSec, timezone: tz },
-              { timeout: 6000 }
-            );
-            if (syncRes?.data?.success) {
-              await AsyncStorage.removeItem(OFFLINE_PENDING_SECONDS_KEY);
-            }
-          }
+          await flushSync();
         } catch {}
 
         // 3. Fetch fresh status from server
@@ -534,55 +523,9 @@ export const useStreak = (explicitUserId?: string) => {
         });
       }
 
-      // Offline-resilient sync: include pending offline seconds
-      let pendingToSync = seconds;
-      try {
-        const storedPending = await AsyncStorage.getItem(OFFLINE_PENDING_SECONDS_KEY);
-        if (storedPending) {
-          pendingToSync += Number(storedPending) || 0;
-        }
-      } catch {}
-
-      try {
-        const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Kolkata";
-        const res = await api.post(
-          "/streak",
-          { secondsAdded: pendingToSync, timezone: tz },
-          { timeout: 6000 }
-        );
-
-        if (res?.data?.success) {
-          await AsyncStorage.removeItem(OFFLINE_PENDING_SECONDS_KEY);
-
-          if (res.data.streak) {
-            const serverStreak = res.data.streak;
-            const serverNormalized = normalizeStreakState(serverStreak);
-
-            const mergedState: StreakState = {
-              currentStreak: optimisticState.isCompletedToday
-                ? optimisticState.currentStreak
-                : serverNormalized.currentStreak,
-              longestStreak: Math.max(optimisticState.longestStreak, serverNormalized.longestStreak),
-              todayReadingSeconds: Math.max(optimisticState.todayReadingSeconds, serverNormalized.todayReadingSeconds),
-              targetSeconds: DAILY_TARGET_SECONDS,
-              isCompletedToday: optimisticState.isCompletedToday || serverNormalized.isCompletedToday,
-              lastCompletedDate: optimisticState.isCompletedToday
-                ? today
-                : (serverNormalized.lastCompletedDate || optimisticState.lastCompletedDate),
-              lastActiveDate: today,
-            };
-
-            globalStreakState = mergedState;
-            setState(mergedState);
-            await AsyncStorage.setItem(key, JSON.stringify(mergedState));
-            DeviceEventEmitter.emit("STREAK_STATE_CHANGED", mergedState);
-          }
-        } else {
-          await AsyncStorage.setItem(OFFLINE_PENDING_SECONDS_KEY, String(pendingToSync));
-        }
-      } catch (err) {
-        await AsyncStorage.setItem(OFFLINE_PENDING_SECONDS_KEY, String(pendingToSync)).catch(() => {});
-      }
+      // Batched offline-safe sync: buffered locally, pushed by the sync engine
+      // at most once per 60s (or on background). One write instead of one per flush.
+      await queueReadingSeconds(seconds);
 
       return willComplete;
     },

@@ -1,10 +1,11 @@
 import { useEffect, useRef, useCallback } from "react";
 import { AppState, AppStateStatus } from "react-native";
 import { useStreak } from "./useStreak";
+import { flushSync } from "../lib/syncEngine";
 
-const BATCH_FLUSH_INTERVAL_MS = 10000; // Flush to streak tracker every 10 seconds
+const BATCH_FLUSH_INTERVAL_MS = 60000; // Flush to the sync buffer every 60 seconds (network flush is batched)
 const MIN_VALID_FLUSH_SECONDS = 3; // Minimum 3 seconds before dispatching batch (1 when forced)
-const MIN_PAGE_FLUSH_INTERVAL_MS = 10000; // Prevent burst SQLite/HTTP writes on rapid page swiping
+const MIN_PAGE_FLUSH_INTERVAL_MS = 30000; // Prevent burst SQLite/HTTP writes on rapid page swiping
 
 interface ReadingTrackerOptions {
   isActive: boolean;
@@ -128,7 +129,9 @@ export const useReadingTracker = ({
     return () => {
       clearInterval(interval);
       clearInterval(flushInterval);
-      flushSeconds(true);
+      // Reader closed: move this session's seconds out of the 60s buffer now,
+      // so closing the book saves progress immediately.
+      void flushSeconds(true).then(() => flushSync());
     };
   }, [isActive, isAudio, isPlayingAudio, flushSeconds]);
 

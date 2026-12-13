@@ -2,6 +2,7 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 import { DeviceEventEmitter, AppState } from "react-native";
 import { IRecentRead } from "../types/Storage";
 import { api, getIsNetworkConnected } from "./api";
+import { flushSync, queueChapterProgress } from "./syncEngine";
 
 // ⚡ In-Memory RAM Cache for O(1) instant zero-latency retrieval
 const ramRecentReadsCache = new Map<string, IRecentRead[]>();
@@ -80,7 +81,7 @@ const mergeRecentReadsPreservingNewer = (
 
   return Array.from(merged.values())
     .sort((a, b) => getEntryTimestamp(b) - getEntryTimestamp(a))
-    .slice(0, 50);
+    .slice(0, 10);
 };
 
 /**
@@ -220,16 +221,6 @@ export const getRecentReads = async (userId?: string, forceSync = false): Promis
 
 const OFFLINE_PROGRESS_QUEUE_KEY = "@readapt_offline_progress_queue_v1";
 
-const queueFailedCloudSync = async (chapterId: string, readtill: string, total: string) => {
-  try {
-    const raw = await AsyncStorage.getItem(OFFLINE_PROGRESS_QUEUE_KEY);
-    const parsed = raw ? JSON.parse(raw) : {};
-    const queue = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
-    queue[chapterId] = { chapterId, readtill, total, updatedAt: Date.now() };
-    await AsyncStorage.setItem(OFFLINE_PROGRESS_QUEUE_KEY, JSON.stringify(queue));
-  } catch {}
-};
-
 let inFlightQueueFlush: Promise<void> | null = null;
 
 /**
@@ -239,6 +230,8 @@ export const flushOfflineProgressQueue = async (): Promise<void> => {
   if (inFlightQueueFlush) return inFlightQueueFlush;
   inFlightQueueFlush = (async () => {
     try {
+      // Move any legacy queued progress into the batched sync buffer, then push
+      // everything with a single /sync call instead of one request per chapter.
       const queue = await readOfflineQueueMap();
       const entries = Object.values(queue) as Array<{
         chapterId: string;
@@ -246,34 +239,22 @@ export const flushOfflineProgressQueue = async (): Promise<void> => {
         total: string;
         updatedAt?: number;
       }>;
-      if (entries.length === 0) return;
 
-      // Oldest first so server recentReads order puts the most recently read book on top
-      entries.sort((a, b) => (a.updatedAt || 0) - (b.updatedAt || 0));
-
-      const remaining: Record<string, any> = {};
-      for (const item of entries) {
-        if (!item?.chapterId) continue;
-        try {
-          await api.post(
-            "/recent-reads",
-            {
-              chapterId: String(item.chapterId),
-              readtill: String(item.readtill || "1"),
-              total: String(item.total || "1"),
-            },
-            { headers: { "x-silent-offline": "1" } }
+      if (entries.length > 0) {
+        // Oldest first so server recentReads order puts the most recent book on top
+        entries.sort((a, b) => (a.updatedAt || 0) - (b.updatedAt || 0));
+        for (const item of entries) {
+          if (!item?.chapterId) continue;
+          await queueChapterProgress(
+            String(item.chapterId),
+            String(item.readtill || "1"),
+            String(item.total || "1")
           );
-        } catch {
-          remaining[item.chapterId] = item;
         }
+        await AsyncStorage.removeItem(OFFLINE_PROGRESS_QUEUE_KEY).catch(() => {});
       }
 
-      if (Object.keys(remaining).length > 0) {
-        await AsyncStorage.setItem(OFFLINE_PROGRESS_QUEUE_KEY, JSON.stringify(remaining));
-      } else {
-        await AsyncStorage.removeItem(OFFLINE_PROGRESS_QUEUE_KEY);
-      }
+      await flushSync();
     } catch {}
   })().finally(() => {
     inFlightQueueFlush = null;
@@ -287,23 +268,9 @@ export const flushOfflineProgressQueue = async (): Promise<void> => {
  */
 const executeCloudProgressSync = (chapterId: string, readtill: string, total: string) => {
   if (!chapterId) return;
-  if (!getIsNetworkConnected()) {
-    void queueFailedCloudSync(String(chapterId), String(readtill || "1"), String(total || "1"));
-    return;
-  }
-  api
-    .post(
-      "/recent-reads",
-      {
-        chapterId: String(chapterId),
-        readtill: String(readtill || "1"),
-        total: String(total || "1"),
-      },
-      { headers: { "x-silent-offline": "1" } }
-    )
-    .catch(() => {
-      void queueFailedCloudSync(String(chapterId), String(readtill || "1"), String(total || "1"));
-    });
+  // Buffered in the sync engine (persisted to AsyncStorage), so this works
+  // offline too and reaches the server with the next batched /sync call.
+  void queueChapterProgress(String(chapterId), String(readtill || "1"), String(total || "1"));
 };
 
 /**
@@ -315,6 +282,7 @@ export const flushPendingRecentReadsSync = () => {
     executeCloudProgressSync(chapterId, entry.readtill, entry.total);
   });
   pendingSyncMap.clear();
+  void flushSync();
 };
 
 // Auto-flush pending progress when app transitions to background
