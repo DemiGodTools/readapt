@@ -66,7 +66,7 @@ const MAX_CACHED_COMMENTS = 30;
 const MAX_CACHED_THREADS = 20;
 const SEND_COOLDOWN_MS = 1000;
 const POSTING_VISUAL_CAP_MS = 1800; // Max 1.8s "Posting..." before flipping to "Just now"
-const SHIMMER_HARD_CAP_MS = 4500; // Never trap user in infinite shimmer on cold start
+const SHIMMER_HARD_CAP_MS = 9500; // Allow cold starts to settle without flashing false error early
 
 // Pure Dark Palette (Matches original dark Comments drawer)
 const SURFACE_DRAWER = "#0f0f0f";
@@ -955,7 +955,7 @@ const CommentsDrawer = ({
         if (mountedRef.current) {
           if (append && appendAbortRef.current === controller) {
             setLoadingMore(false);
-          } else if (!append && fetchAbortRef.current === controller) {
+          } else if (!append && (!fetchAbortRef.current || fetchAbortRef.current === controller)) {
             setLoading(false);
             setLoadingMore(false);
           }

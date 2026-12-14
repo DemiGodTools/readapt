@@ -239,7 +239,8 @@ export const uploadAvatarVariants = async (
 
   try {
     const response = await api.post("/avatar", buildFormData(variants), {
-      headers: { "Content-Type": "multipart/form-data" },
+      headers: { "Content-Type": undefined as any },
+      transformRequest: (data) => data,
       timeout: timeoutMs,
       onUploadProgress: (event) => {
         if (!event.total) return;
@@ -257,14 +258,14 @@ export const uploadAvatarVariants = async (
     throw new Error(response.data?.message || "Upload failed");
   } catch (error: any) {
     const status = error?.response?.status;
-    // 401/413/415 are real answers: surface them instead of retrying blindly.
-    if (status === 401 || status === 413 || status === 415) {
-      throw new Error(error.response?.data?.message || "Could not upload that photo.");
+    // 401/413/415 or explicit offline block are real answers: surface them instead of retrying blindly.
+    if (error?.isOfflineBlocked || status === 401 || status === 413 || status === 415) {
+      throw new Error(error?.response?.data?.message || error?.message || "Could not upload that photo.");
     }
 
-    // No response means the connection dropped mid-upload. Retrying a ~700 KB
-    // base64 payload over the same dead link only makes the failure slower.
-    if (!base64Fallback || !status) throw error;
+    // If multipart FormData failed (e.g. Android boundary/network glitch) and base64Fallback exists,
+    // try the JSON /update/profile-direct fallback once.
+    if (!base64Fallback) throw error;
 
     const dataUri = base64Fallback.startsWith("data:")
       ? base64Fallback
