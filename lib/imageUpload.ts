@@ -174,7 +174,6 @@ export const createAvatarVariants = async (
 
   const variants: AvatarVariant[] = [];
   let previewUri = asset.uri;
-  let base64Fallback: string | undefined;
 
   for (const target of AVATAR_TARGETS) {
     const isLarge = target.key === "lg";
@@ -184,7 +183,6 @@ export const createAvatarVariants = async (
       {
         compress: isLarge ? 0.84 : 0.8,
         format: SaveFormat.JPEG,
-        base64: isLarge,
       }
     );
 
@@ -197,11 +195,10 @@ export const createAvatarVariants = async (
 
     if (isLarge) {
       previewUri = result.uri;
-      base64Fallback = result.base64 || undefined;
     }
   }
 
-  return { variants, previewUri, base64Fallback };
+  return { variants, previewUri, base64Fallback: undefined };
 };
 
 const buildFormData = (variants: AvatarVariant[]): FormData => {
@@ -263,13 +260,23 @@ export const uploadAvatarVariants = async (
       throw new Error(error?.response?.data?.message || error?.message || "Could not upload that photo.");
     }
 
-    // If multipart FormData failed (e.g. Android boundary/network glitch) and base64Fallback exists,
-    // try the JSON /update/profile-direct fallback once.
-    if (!base64Fallback) throw error;
+    // Lazy base64 fallback: only read from disk if primary multipart upload fails.
+    let resolvedBase64 = base64Fallback;
+    if (!resolvedBase64) {
+      const lgVariant = variants.find((v) => v.key === "lg") || variants[variants.length - 1];
+      if (lgVariant?.uri) {
+        try {
+          resolvedBase64 = await FileSystem.readAsStringAsync(lgVariant.uri, {
+            encoding: FileSystem.EncodingType.Base64,
+          });
+        } catch {}
+      }
+    }
+    if (!resolvedBase64) throw error;
 
-    const dataUri = base64Fallback.startsWith("data:")
-      ? base64Fallback
-      : `data:image/jpeg;base64,${base64Fallback}`;
+    const dataUri = resolvedBase64.startsWith("data:")
+      ? resolvedBase64
+      : `data:image/jpeg;base64,${resolvedBase64}`;
 
     const fallback = await api.post(
       "/update/profile-direct",

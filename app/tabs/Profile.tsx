@@ -1380,6 +1380,10 @@ const ProfileScreen = () => {
    */
   const onRefresh = useCallback(async () => {
     if (isRefreshingRef.current) return;
+    if (uploadingPhoto) {
+      stopRefreshSpinner();
+      return;
+    }
     if (!isConnected) {
       stopRefreshSpinner();
       showToast({ title: "You're offline. Showing saved data." });
@@ -1421,6 +1425,7 @@ const ProfileScreen = () => {
     }
   }, [
     isConnected,
+    uploadingPhoto,
     reload,
     refreshSeries,
     refreshStreak,
@@ -1528,11 +1533,18 @@ const ProfileScreen = () => {
       setUploadProgress(0.32);
 
       let lastReportedRatio = 0.32;
-      let serverTickTimer: ReturnType<typeof setInterval> | null = null;
-      const stopServerTick = () => {
-        if (serverTickTimer) {
-          clearInterval(serverTickTimer);
-          serverTickTimer = null;
+      let progressTickTimer: ReturnType<typeof setInterval> | null = setInterval(() => {
+        if (!isMountedRef.current) return;
+        setUploadProgress((prev) => {
+          if (prev >= 0.94) return prev;
+          const step = prev < 0.7 ? 0.04 : 0.02;
+          return Math.min(0.94, prev + step);
+        });
+      }, 350);
+      const stopProgressTick = () => {
+        if (progressTickTimer) {
+          clearInterval(progressTickTimer);
+          progressTickTimer = null;
         }
       };
 
@@ -1541,26 +1553,23 @@ const ProfileScreen = () => {
         uploaded = await uploadAvatarVariants(variants, {
           base64Fallback,
           onProgress: (ratio) => {
-            const next = 0.32 + ratio * 0.53; // 32% -> 85% while bytes leave device
+            const next = 0.32 + ratio * 0.56; // 32% -> 88% when OkHttp reports chunks
             if (next - lastReportedRatio >= 0.04 || ratio >= 1) {
               lastReportedRatio = next;
-              if (isMountedRef.current) setUploadProgress(next);
-            }
-            if (ratio >= 1 && !serverTickTimer) {
-              serverTickTimer = setInterval(() => {
-                if (!isMountedRef.current) return stopServerTick();
-                setUploadProgress((prev) => (prev < 0.94 ? Math.min(0.94, prev + 0.02) : prev));
-              }, 450);
+              if (isMountedRef.current) {
+                setUploadProgress((prev) => Math.max(prev, next));
+              }
             }
           },
           timeoutMs: 25000,
         });
       } finally {
-        stopServerTick();
+        stopProgressTick();
       }
 
-      if (!isMountedRef.current) return;
-      setUploadProgress(1);
+      if (isMountedRef.current) {
+        setUploadProgress(1);
+      }
 
       const nextUrls = [
         uploaded.user?.imageMd,
@@ -1569,6 +1578,7 @@ const ProfileScreen = () => {
         uploaded.urls?.image,
       ].filter((u): u is string => typeof u === "string" && u.length > 0);
 
+      // Always update global DataContext even if user navigated away from Profile tab mid-upload
       if (uploaded.user) {
         updateUser?.(uploaded.user);
       } else if (uploaded.urls) {
@@ -1590,7 +1600,7 @@ const ProfileScreen = () => {
           .finally(() => {
             if (isMountedRef.current) setAvatarOverride(null);
           });
-      } else {
+      } else if (isMountedRef.current) {
         avatarResetTimeoutRef.current = setTimeout(() => {
           if (isMountedRef.current) setAvatarOverride(null);
         }, 900);
