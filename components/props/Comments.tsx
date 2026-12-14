@@ -1627,22 +1627,35 @@ const CommentsDrawer = ({
             qna: isQuestion ? 1 : 0,
             clientRequestId,
           };
-          const requestConfig = { headers, timeout: 25000 };
+          const requestConfig = { headers, timeout: 10000 };
+
+          const postCommentOnce = async () => {
+            try {
+              return await api.post("/chapter/comment", payload, requestConfig);
+            } catch (postErr: any) {
+              const status = postErr?.response?.status;
+              if (status === 404 || status === 405) {
+                return await api.post(
+                  isQuestion ? "/question/comment" : "/chapter/comment/add",
+                  payload,
+                  requestConfig
+                );
+              }
+              throw postErr;
+            }
+          };
 
           let res: any;
           try {
-            res = await api.post("/chapter/comment", payload, requestConfig);
-          } catch (postErr: any) {
-            const status = postErr?.response?.status;
-            if (status === 404 || status === 405) {
-              res = await api.post(
-                isQuestion ? "/question/comment" : "/chapter/comment/add",
-                payload,
-                requestConfig
-              );
-            } else {
-              throw postErr;
-            }
+            res = await postCommentOnce();
+          } catch (firstErr: any) {
+            const status = firstErr?.response?.status;
+            const isTransient =
+              !firstErr?.isOfflineBlocked &&
+              (!status || firstErr?.code === "ECONNABORTED");
+            if (!isTransient) throw firstErr;
+            // Safe idempotent retry using the same clientRequestId
+            res = await postCommentOnce();
           }
 
           const isSuccess =
@@ -1746,7 +1759,10 @@ const CommentsDrawer = ({
                 ? "Connection unstable. Please try again."
                 : err?.message) ||
             "Could not post comment";
-          console.error("Comment post error:", err);
+          console.warn(
+            "Comment post warning:",
+            err?.response?.status || err?.code || err?.message
+          );
           recordCrashlyticsError(err, `comment_post:${validChapterId}`);
           updateTotalCount(totalCountRef.current - 1);
           if (mountedRef.current) {
