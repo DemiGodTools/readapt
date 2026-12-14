@@ -26,7 +26,7 @@ import {
 import Svg, { Path, Circle, Polyline, Line, Rect } from "react-native-svg";
 import { LinearGradient } from "expo-linear-gradient";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import CachedImage, { isRenderableUrl } from "../../components/props/CachedImage";
+import CachedImage, { isRenderableUrl, prefetchImages } from "../../components/props/CachedImage";
 import { useNavigation, useRoute } from "@react-navigation/native";
 import { useGlobalAudio } from "../../hooks/useGlobalAudio";
 import { canAccessChapter } from "../../lib/seriesAccessGuard";
@@ -43,6 +43,8 @@ import {
 import Animated, {
   useSharedValue,
   useAnimatedStyle,
+  useAnimatedScrollHandler,
+  withSpring,
   withTiming,
   Easing,
   runOnJS,
@@ -63,13 +65,14 @@ import ContentCard from "../../components/props/ContentCard";
 import Offline from "../../components/state/Offline";
 
 const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get("window");
+const MEMBERS_SHEET_HEIGHT = Math.round(SCREEN_HEIGHT * 0.72);
 const COMPLETED_QNA_KEY_PREFIX = "@completed_qna_chapters_";
 const GUTTER = 18;
 
 // Unified Matte Dark Surface Tokens
 const SURFACE_BG = pallete.bgmain;
 const SURFACE_CARD = "#131722";
-const SURFACE_SHEET = "#111520";
+const SURFACE_SHEET = "#0D1316";
 const SURFACE_SUBTLE = "rgba(255, 255, 255, 0.05)";
 const BORDER_SUBTLE = "rgba(255, 255, 255, 0.08)";
 const BORDER_HAIRLINE = "rgba(255, 255, 255, 0.06)";
@@ -208,6 +211,30 @@ const AlertTriangleIcon = memo(() => (
   </Svg>
 ));
 
+const CloseXIcon = memo(({ color = "#94a3b8", size = 16 }: { color?: string; size?: number }) => (
+  <Svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+    <Path
+      d="M18 6L6 18M6 6L18 18"
+      stroke={color}
+      strokeWidth={2.2}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  </Svg>
+));
+
+const ChevronDownIcon = memo(({ color = "#2dd4bf", size = 15 }: { color?: string; size?: number }) => (
+  <Svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+    <Path
+      d="M6 9L12 15L18 9"
+      stroke={color}
+      strokeWidth={2.3}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  </Svg>
+));
+
 // --- Utilities ---
 const formatCompactNumber = (num?: number): string => {
   if (!num || isNaN(num)) return "0";
@@ -263,12 +290,23 @@ const MemberRow = memo(
     const cleanUsername = item.username.replace(/^@/, "");
     return (
       <View style={styles.memberRowItem}>
-        <View style={styles.avatarWrap}>
+        <View
+          style={[
+            styles.avatarWrap,
+            {
+              borderColor: item.isCurrentUser
+                ? `${accentColor}55`
+                : "rgba(255, 255, 255, 0.08)",
+            },
+          ]}
+        >
           <CachedImage
             uri={item.image}
             label={item.name}
             style={styles.memberAvatarImg}
             letterSize={15}
+            priority="high"
+            showInitial={false}
             transition={0}
             placeholder={
               <View
@@ -299,7 +337,10 @@ const MemberRow = memo(
               <View
                 style={[
                   styles.youBadgePill,
-                  { backgroundColor: `${accentColor}20` },
+                  {
+                    backgroundColor: `${accentColor}1C`,
+                    borderColor: `${accentColor}3D`,
+                  },
                 ]}
               >
                 <Text style={[styles.youBadgeText, { color: accentColor }]}>
@@ -424,8 +465,15 @@ export default function SeriesOverview() {
   const [isSwitchSheetVisible, setIsSwitchSheetVisible] = useState(false);
   const [isExitSheetVisible, setIsExitSheetVisible] = useState(false);
   const [isMembersSheetVisible, setIsMembersSheetVisible] = useState(false);
+  const [membersSheetData, setMembersSheetData] = useState<any[] | null>(null);
+  const [membersTotalCount, setMembersTotalCount] = useState<number | null>(null);
+  const [membersLoading, setMembersLoading] = useState(false);
+  const [membersExpanded, setMembersExpanded] = useState(false);
+  const membersInFlightRef = useRef(false);
+  const membersFetchedAtRef = useRef<{ seriesId: string; ts: number } | null>(null);
 
   // Rapid-tap & in-flight locks
+  const [isJoiningLoading, setIsJoiningLoading] = useState(false);
   const isJoiningRef = useRef(false);
   const isExitingRef = useRef(false);
   const isSharingRef = useRef(false);
@@ -445,7 +493,11 @@ export default function SeriesOverview() {
   // Reanimated Sheet translations
   const switchSheetY = useSharedValue(SCREEN_HEIGHT);
   const exitSheetY = useSharedValue(SCREEN_HEIGHT);
-  const membersSheetY = useSharedValue(SCREEN_HEIGHT);
+  const membersSheetY = useSharedValue(MEMBERS_SHEET_HEIGHT);
+  const membersScrollY = useSharedValue(0);
+  const membersDragStartY = useSharedValue(0);
+  const membersTouchStartY = useSharedValue(0);
+  const membersWasAtTopAtStart = useSharedValue(true);
 
   // 1. Fetch Series Details (0ms cache hydration + cancellable API sync)
   const loadSeries = useCallback(
@@ -1047,43 +1099,177 @@ export default function SeriesOverview() {
     try {
       Vibration.vibrate(6);
     } catch {}
+    setMembersExpanded(false);
+    membersScrollY.value = 0;
+    membersSheetY.value = MEMBERS_SHEET_HEIGHT;
     setIsMembersSheetVisible(true);
-    membersSheetY.value = withTiming(0, {
-      duration: 240,
-      easing: Easing.out(Easing.cubic),
+    membersSheetY.value = withSpring(0, {
+      damping: 30,
+      stiffness: 320,
+      mass: 0.85,
+      overshootClamping: true,
     });
-  }, [isJoined, membersSheetY]);
+
+    const targetId = String(seriesData?._id || currentSeriesId || "");
+    if (!targetId || !isConnected || membersInFlightRef.current) return;
+
+    const cached = membersFetchedAtRef.current;
+    if (cached && cached.seriesId === targetId && Date.now() - cached.ts < 30_000) {
+      return;
+    }
+
+    membersInFlightRef.current = true;
+    setMembersLoading(true);
+    api
+      .get(`/series/${targetId}/members`, { timeout: 10000 })
+      .then((res) => {
+        if (!isMountedRef.current) return;
+        const rows = Array.isArray(res.data?.data) ? res.data.data.slice(0, 10) : [];
+        const srvTotal = Number(res.data?.totalCount);
+        setMembersSheetData(rows);
+        if (Number.isFinite(srvTotal) && srvTotal >= 0) {
+          setMembersTotalCount(srvTotal);
+        }
+        membersFetchedAtRef.current = { seriesId: targetId, ts: Date.now() };
+        // Warm first 5 avatars immediately, then next 5 in background
+        const firstFive = rows.slice(0, 5).map((r: any) => r?.imageSm || r?.image);
+        const nextFive = rows.slice(5, 10).map((r: any) => r?.imageSm || r?.image);
+        prefetchImages(firstFive).catch(() => {});
+        if (nextFive.length > 0) {
+          prefetchImages(nextFive).catch(() => {});
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        membersInFlightRef.current = false;
+        if (isMountedRef.current) setMembersLoading(false);
+      });
+  }, [isJoined, membersScrollY, membersSheetY, seriesData?._id, currentSeriesId, isConnected]);
 
   const closeMembersSheet = useCallback(() => {
     membersSheetY.value = withTiming(
-      SCREEN_HEIGHT,
-      { duration: 190, easing: Easing.in(Easing.cubic) },
+      MEMBERS_SHEET_HEIGHT,
+      { duration: 200, easing: Easing.out(Easing.cubic) },
       (finished) => {
         if (finished) runOnJS(setIsMembersSheetVisible)(false);
       }
     );
   }, [membersSheetY]);
 
-  const membersSheetGesture = useMemo(
+  const membersScrollHandler = useAnimatedScrollHandler({
+    onScroll: (event) => {
+      "worklet";
+      membersScrollY.value = event.contentOffset.y;
+    },
+  });
+
+  const membersScrollGesture = useMemo(() => Gesture.Native(), []);
+
+  const membersHeaderGesture = useMemo(
     () =>
       Gesture.Pan()
-        .activeOffsetY(12)
-        .onChange((event) => {
+        .activeOffsetY([-6, 6])
+        .onStart(() => {
           "worklet";
-          if (event.translationY > 0) membersSheetY.value = event.translationY;
+          membersDragStartY.value = membersSheetY.value;
+        })
+        .onUpdate((event) => {
+          "worklet";
+          const raw = membersDragStartY.value + event.translationY;
+          membersSheetY.value = raw < 0 ? raw * 0.12 : raw;
         })
         .onEnd((event) => {
           "worklet";
-          if (event.translationY > 80 || event.velocityY > 600) {
-            runOnJS(closeMembersSheet)();
+          if (
+            membersSheetY.value > MEMBERS_SHEET_HEIGHT * 0.25 ||
+            (event.velocityY > 500 && membersSheetY.value > 20)
+          ) {
+            membersSheetY.value = withTiming(
+              MEMBERS_SHEET_HEIGHT,
+              { duration: 185, easing: Easing.out(Easing.cubic) },
+              (finished) => {
+                if (finished) runOnJS(setIsMembersSheetVisible)(false);
+              }
+            );
           } else {
-            membersSheetY.value = withTiming(0, {
-              duration: 180,
-              easing: Easing.out(Easing.cubic),
+            membersSheetY.value = withSpring(0, {
+              damping: 32,
+              stiffness: 360,
+              mass: 0.75,
+              overshootClamping: true,
             });
           }
         }),
-    [closeMembersSheet, membersSheetY]
+    [membersDragStartY, membersSheetY]
+  );
+
+  const membersListPanGesture = useMemo(
+    () =>
+      Gesture.Pan()
+        .manualActivation(true)
+        .blocksExternalGesture(membersScrollGesture)
+        .onTouchesDown((e) => {
+          "worklet";
+          if (e.allTouches.length > 0) {
+            membersTouchStartY.value = e.allTouches[0].absoluteY;
+            membersWasAtTopAtStart.value = membersScrollY.value <= 2;
+          }
+        })
+        .onTouchesMove((e, state) => {
+          "worklet";
+          if (e.allTouches.length === 0) return;
+          const dy = e.allTouches[0].absoluteY - membersTouchStartY.value;
+          if (Math.abs(dy) < 6) return;
+          if (membersWasAtTopAtStart.value && dy > 6) {
+            state.activate();
+          } else {
+            state.fail();
+          }
+        })
+        .onStart(() => {
+          "worklet";
+          membersDragStartY.value = membersSheetY.value;
+        })
+        .onUpdate((event) => {
+          "worklet";
+          const raw = membersDragStartY.value + event.translationY;
+          membersSheetY.value = raw < 0 ? 0 : raw;
+        })
+        .onEnd((event) => {
+          "worklet";
+          if (
+            membersSheetY.value > MEMBERS_SHEET_HEIGHT * 0.25 ||
+            (event.velocityY > 500 && membersSheetY.value > 20)
+          ) {
+            membersSheetY.value = withTiming(
+              MEMBERS_SHEET_HEIGHT,
+              { duration: 185, easing: Easing.out(Easing.cubic) },
+              (finished) => {
+                if (finished) runOnJS(setIsMembersSheetVisible)(false);
+              }
+            );
+          } else {
+            membersSheetY.value = withSpring(0, {
+              damping: 32,
+              stiffness: 360,
+              mass: 0.75,
+              overshootClamping: true,
+            });
+          }
+        }),
+    [
+      membersDragStartY,
+      membersScrollGesture,
+      membersScrollY,
+      membersSheetY,
+      membersTouchStartY,
+      membersWasAtTopAtStart,
+    ]
+  );
+
+  const membersListGesture = useMemo(
+    () => Gesture.Simultaneous(membersListPanGesture, membersScrollGesture),
+    [membersListPanGesture, membersScrollGesture]
   );
 
   const membersSheetAnimatedStyle = useAnimatedStyle(() => ({
@@ -1093,7 +1279,7 @@ export default function SeriesOverview() {
   const membersBackdropAnimatedStyle = useAnimatedStyle(() => ({
     opacity: interpolate(
       membersSheetY.value,
-      [0, SCREEN_HEIGHT * 0.6],
+      [0, MEMBERS_SHEET_HEIGHT],
       [1, 0],
       Extrapolation.CLAMP
     ),
@@ -1151,14 +1337,8 @@ export default function SeriesOverview() {
     const targetId = String(seriesData?._id || currentSeriesId || "");
     if (!targetId || isJoiningRef.current) return;
     isJoiningRef.current = true;
-    const prevJoinedSeries = user?.joinedSeries;
-
-    setIsJoined(true);
-    updateUser({ joinedSeries: targetId });
-    setActiveTab("chapters");
-    if (currentTrack && !canAccessChapter(currentTrack, targetId).allowed) {
-      removeAllTracks();
-    }
+    setIsJoiningLoading(true);
+    closeSwitchSheet();
 
     try {
       const token = await getCleanAuthToken();
@@ -1173,6 +1353,13 @@ export default function SeriesOverview() {
       );
 
       if (res.status === 200 || res.status === 201 || res.data?.success !== false) {
+        setIsJoined(true);
+        updateUser({ joinedSeries: targetId });
+        setActiveTab("chapters");
+        if (currentTrack && !canAccessChapter(currentTrack, targetId).allowed) {
+          removeAllTracks();
+        }
+
         showToast({
           title: `Enrolled in ${seriesData?.title || "series"}!`,
         });
@@ -1184,37 +1371,47 @@ export default function SeriesOverview() {
               ? m._id === user?._id || m.userId === user?.userId
               : m === user?._id
           );
-          if (alreadyIn) return prev;
+          const nextJoinedCount =
+            typeof res.data?.joinedCount === "number"
+              ? res.data.joinedCount
+              : Math.max(0, (Number((prev as any).joinedCount) || 0) + (alreadyIn ? 0 : 1));
+          if (alreadyIn) {
+            return { ...prev, joinedCount: nextJoinedCount };
+          }
           const newUserObj = user
             ? {
                 _id: user._id || "me",
                 name: user.name || "You",
                 userId: user.userId || "you",
-                image: user.image || "",
+                imageSm: user.imageSm || user.image || "",
+                image: user.imageSm || user.image || "",
               }
             : "me";
           return {
             ...prev,
+            joinedCount: nextJoinedCount,
             joinedBy: [newUserObj, ...currentJoined],
           };
         });
+        membersFetchedAtRef.current = null;
+        setMembersSheetData(null);
+        setMembersTotalCount(null);
         invalidateFeedCache();
         DeviceEventEmitter.emit("SERIES_JOINED", { seriesId: targetId });
-        reload().catch(() => {});
       } else {
-        setIsJoined(false);
-        updateUser({ joinedSeries: prevJoinedSeries });
         showToast({ title: res.data?.message || "Failed to join series" });
       }
     } catch (err: any) {
       console.warn("Join series error:", err?.response?.data || err?.message);
-      setIsJoined(false);
-      updateUser({ joinedSeries: prevJoinedSeries });
-      showToast({
-        title: err?.response?.data?.message || "Failed to join series",
-      });
+      const status = err?.response?.status;
+      const errMsg =
+        status === 401
+          ? "Session expired. Please sign in again."
+          : err?.response?.data?.message || "Failed to join series. Please try again.";
+      showToast({ title: errMsg });
     } finally {
       isJoiningRef.current = false;
+      if (isMountedRef.current) setIsJoiningLoading(false);
     }
   }, [
     seriesData?._id,
@@ -1224,7 +1421,9 @@ export default function SeriesOverview() {
     updateUser,
     getCleanAuthToken,
     showToast,
-    reload,
+    closeSwitchSheet,
+    currentTrack,
+    removeAllTracks,
   ]);
 
   const handleJoinPress = useCallback(() => {
@@ -1275,6 +1474,7 @@ export default function SeriesOverview() {
       if (!prev) return prev;
       return {
         ...prev,
+        joinedCount: Math.max(0, (Number((prev as any).joinedCount) || 1) - 1),
         joinedBy: (prev.joinedBy || []).filter((m: any) =>
           typeof m === "object"
             ? m._id !== user?._id && m.userId !== user?.userId
@@ -1282,6 +1482,9 @@ export default function SeriesOverview() {
         ),
       };
     });
+    membersFetchedAtRef.current = null;
+    setMembersSheetData(null);
+    setMembersTotalCount(null);
 
     try {
       const token = await getCleanAuthToken();
@@ -1289,16 +1492,22 @@ export default function SeriesOverview() {
       if (token) headers.Authorization = `Bearer ${token}`;
       if (user?.email) headers["x-user-email"] = user.email;
 
-      await api.post("/series/exit", { seriesId: targetId }, { headers });
+      await api.post("/series/exit", { seriesId: targetId }, { headers, timeout: 12000 });
       showToast({ title: "Exited series." });
       invalidateFeedCache();
       DeviceEventEmitter.emit("SERIES_EXITED", { seriesId: targetId });
-      reload().catch(() => {});
     } catch (err: any) {
       console.warn("Exit series error:", err?.response?.data || err?.message);
       setIsJoined(true);
       updateUser({ joinedSeries: prevJoinedSeries });
       setSeriesData(prevSeriesData);
+      const status = err?.response?.status;
+      showToast({
+        title:
+          status === 401
+            ? "Session expired. Please sign in again."
+            : err?.response?.data?.message || "Failed to exit series. Please try again.",
+      });
       if (!err?.isOfflineBlocked) {
         showToast({ title: "Could not exit series. Please try again." });
       }
@@ -1399,9 +1608,9 @@ export default function SeriesOverview() {
     }
   }, [seriesData?.title]);
 
-  // Real Joined Members list parsed from seriesData.joinedBy
+  // Top 10 Joined Members list (prefers /members API response, falls back to seriesData.joinedBy)
   const flatMembersData = useMemo<MemberListItem[]>(() => {
-    const rawJoined = seriesData?.joinedBy || [];
+    const rawJoined = membersSheetData ?? seriesData?.joinedBy ?? [];
     const others: MemberListItem[] = [];
 
     rawJoined.forEach((m: any, idx: number) => {
@@ -1411,7 +1620,7 @@ export default function SeriesOverview() {
       const username = String(
         m.userId || m.username || name.toLowerCase().replace(/\s+/g, "")
       );
-      const image = m.image || m.avatar || m.pp || "";
+      const image = m.imageSm || m.image || m.avatar || m.pp || "";
       const isCurrent =
         Boolean(user?._id && String(user._id) === id) ||
         Boolean(user?.userId && user.userId === username);
@@ -1428,14 +1637,14 @@ export default function SeriesOverview() {
         username: String(
           user.userId || user.name?.toLowerCase().replace(/\s+/g, "") || "you"
         ),
-        image: user.image || "",
+        image: user.imageSm || user.image || "",
         isCurrentUser: true,
       };
-      return [currentUserRow, ...others];
+      return [currentUserRow, ...others].slice(0, 10);
     }
 
-    return others;
-  }, [seriesData?.joinedBy, isJoined, user]);
+    return others.slice(0, 10);
+  }, [membersSheetData, seriesData?.joinedBy, isJoined, user]);
 
   const renderMemberItem = useCallback(
     ({ item }: { item: MemberListItem }) => (
@@ -1464,6 +1673,23 @@ export default function SeriesOverview() {
     }
     return Math.max(serverCount, isJoined ? 1 : 0);
   }, [(seriesData as any)?.joinedCount, seriesData?.joinedBy, isJoined, user?._id]);
+
+  const visibleMembersData = useMemo(
+    () => (membersExpanded ? flatMembersData : flatMembersData.slice(0, 5)),
+    [flatMembersData, membersExpanded]
+  );
+
+  const canShowSeeMore = !membersExpanded && flatMembersData.length > 5;
+
+  const membersSheetTotalCount = useMemo(
+    () => Math.max(totalJoinedCount, membersTotalCount ?? 0, flatMembersData.length),
+    [totalJoinedCount, membersTotalCount, flatMembersData.length]
+  );
+
+  const membersOthersCount = useMemo(
+    () => Math.max(0, membersSheetTotalCount - visibleMembersData.length),
+    [membersSheetTotalCount, visibleMembersData.length]
+  );
 
   if (!seriesData && !isConnected) {
     return (
@@ -1931,13 +2157,22 @@ export default function SeriesOverview() {
             style={[
               styles.bottomJoinBtn,
               { backgroundColor: isFramework ? "#38bdf8" : "#00d2a0" },
+              isJoiningLoading && { opacity: 0.75 },
             ]}
             activeOpacity={0.85}
+            disabled={isJoiningLoading}
             onPress={handleJoinPress}
           >
-            <Text style={styles.bottomJoinBtnText}>
-              Join the {isFramework ? "framework" : "series"} and start learning
-            </Text>
+            {isJoiningLoading ? (
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                <ActivityIndicator size="small" color="#090c14" />
+                <Text style={styles.bottomJoinBtnText}>Enrolling...</Text>
+              </View>
+            ) : (
+              <Text style={styles.bottomJoinBtnText}>
+                Join the {isFramework ? "framework" : "series"} and start learning
+              </Text>
+            )}
           </TouchableOpacity>
         </View>
       )}
@@ -2073,7 +2308,7 @@ export default function SeriesOverview() {
           <Animated.View
             style={[styles.membersBottomSheetPanel, membersSheetAnimatedStyle]}
           >
-            <GestureDetector gesture={membersSheetGesture}>
+            <GestureDetector gesture={membersHeaderGesture}>
               <View style={styles.sheetTopDragArea}>
                 <View style={styles.sheetHandleContainer}>
                   <View style={styles.membersSheetDragHandle} />
@@ -2085,43 +2320,111 @@ export default function SeriesOverview() {
                     <View
                       style={[
                         styles.membersTotalPill,
-                        { backgroundColor: `${accentColor}18` },
+                        {
+                          backgroundColor: `${accentColor}16`,
+                          borderColor: `${accentColor}35`,
+                        },
                       ]}
                     >
                       <Text style={[styles.membersTotalText, { color: accentColor }]}>
-                        {formatCompactNumber(totalJoinedCount)} Members
+                        {formatCompactNumber(membersSheetTotalCount)} Joined
                       </Text>
                     </View>
                   </View>
+
+                  <TouchableOpacity
+                    onPress={closeMembersSheet}
+                    activeOpacity={0.75}
+                    style={styles.membersSheetCloseBtn}
+                    hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+                  >
+                    <CloseXIcon size={16} color="#94a3b8" />
+                  </TouchableOpacity>
                 </View>
               </View>
             </GestureDetector>
 
-            <FlatList
-              data={flatMembersData}
-              renderItem={renderMemberItem}
-              keyExtractor={memberKeyExtractor}
-              showsVerticalScrollIndicator={false}
-              overScrollMode="never"
-              initialNumToRender={12}
-              maxToRenderPerBatch={10}
-              windowSize={5}
-              removeClippedSubviews={Platform.OS === "android"}
-              contentContainerStyle={[
-                styles.membersVerticalListContent,
-                { paddingBottom: Math.max(insets.bottom + 20, 36) },
-              ]}
-              ListEmptyComponent={
-                <View style={styles.emptyMembersWrap}>
-                  <UsersIcon color="#64748b" />
-                  <Text style={styles.emptyMembersTitle}>No learners joined yet</Text>
-                  <Text style={styles.emptyMembersSubtitle}>
-                    Be the first to join this {isFramework ? "framework" : "series"} and
-                    start learning!
-                  </Text>
-                </View>
-              }
-            />
+            <GestureDetector gesture={membersListGesture}>
+              <Animated.FlatList
+                style={{ flex: 1 }}
+                data={visibleMembersData}
+                renderItem={renderMemberItem}
+                keyExtractor={memberKeyExtractor}
+                showsVerticalScrollIndicator={false}
+                bounces={false}
+                overScrollMode="never"
+                scrollEventThrottle={16}
+                onScroll={membersScrollHandler}
+                initialNumToRender={10}
+                maxToRenderPerBatch={10}
+                windowSize={3}
+                removeClippedSubviews={Platform.OS === "android"}
+                contentContainerStyle={[
+                  styles.membersVerticalListContent,
+                  { paddingBottom: Math.max(insets.bottom + 24, 36) },
+                ]}
+                ListFooterComponent={
+                  canShowSeeMore ? (
+                    <View style={styles.seeMoreFooterWrap}>
+                      <Pressable
+                        onPress={() => setMembersExpanded(true)}
+                        style={({ pressed }) => [
+                          styles.seeMoreMembersBtn,
+                          {
+                            backgroundColor: `${accentColor}14`,
+                            borderColor: `${accentColor}35`,
+                          },
+                          pressed && { opacity: 0.72, transform: [{ scale: 0.98 }] },
+                        ]}
+                        hitSlop={8}
+                      >
+                        <Text style={[styles.seeMoreMembersText, { color: accentColor }]}>
+                          See more
+                        </Text>
+                        <ChevronDownIcon color={accentColor} size={15} />
+                      </Pressable>
+                    </View>
+                  ) : membersOthersCount > 0 ? (
+                    <View style={styles.membersOthersFooterCard}>
+                      <View
+                        style={[
+                          styles.membersOthersPill,
+                          {
+                            backgroundColor: `${accentColor}16`,
+                            borderColor: `${accentColor}35`,
+                          },
+                        ]}
+                      >
+                        <UsersIcon color={accentColor} />
+                        <Text style={[styles.membersOthersCountText, { color: accentColor }]}>
+                          {membersOthersCount.toLocaleString()}+ others
+                        </Text>
+                      </View>
+                      <Text style={styles.membersOthersSubText}>
+                        Active learners in this{" "}
+                        {isFramework ? "framework" : "series"}
+                      </Text>
+                    </View>
+                  ) : null
+                }
+                ListEmptyComponent={
+                  membersLoading ? (
+                    <View style={styles.emptyMembersWrap}>
+                      <ActivityIndicator size="small" color={accentColor} />
+                    </View>
+                  ) : (
+                    <View style={styles.emptyMembersWrap}>
+                      <UsersIcon color="#64748b" />
+                      <Text style={styles.emptyMembersTitle}>No learners joined yet</Text>
+                      <Text style={styles.emptyMembersSubtitle}>
+                        Be the first to join this {isFramework ? "framework" : "series"} and
+                        start learning!
+                      </Text>
+                    </View>
+                  )
+                }
+              />
+            </GestureDetector>
           </Animated.View>
         </View>
       )}
@@ -2565,8 +2868,8 @@ const styles = StyleSheet.create({
     left: 0,
     right: 0,
     backgroundColor: SURFACE_SHEET,
-    borderTopLeftRadius: 22,
-    borderTopRightRadius: 22,
+    borderTopLeftRadius: 28,
+    borderTopRightRadius: 28,
     borderTopWidth: 1,
     borderLeftWidth: 1,
     borderRightWidth: 1,
@@ -2647,16 +2950,21 @@ const styles = StyleSheet.create({
     bottom: 0,
     left: 0,
     right: 0,
-    height: SCREEN_HEIGHT * 0.72,
+    height: MEMBERS_SHEET_HEIGHT,
     backgroundColor: SURFACE_SHEET,
-    borderTopLeftRadius: 22,
-    borderTopRightRadius: 22,
+    borderTopLeftRadius: 28,
+    borderTopRightRadius: 28,
     borderTopWidth: 1,
     borderLeftWidth: 1,
     borderRightWidth: 1,
     borderColor: BORDER_SUBTLE,
     zIndex: 100,
     overflow: "hidden",
+    shadowColor: "#000000",
+    shadowOffset: { width: 0, height: -10 },
+    shadowOpacity: 0.65,
+    shadowRadius: 24,
+    elevation: 20,
   },
   sheetTopDragArea: {
     width: "100%",
@@ -2666,14 +2974,14 @@ const styles = StyleSheet.create({
     width: "100%",
     alignItems: "center",
     justifyContent: "center",
-    paddingTop: 10,
+    paddingTop: 12,
     paddingBottom: 8,
   },
   membersSheetDragHandle: {
-    width: 40,
-    height: 4,
-    borderRadius: 2,
-    backgroundColor: "rgba(255, 255, 255, 0.26)",
+    width: 44,
+    height: 4.5,
+    borderRadius: 999,
+    backgroundColor: "rgba(255, 255, 255, 0.24)",
     alignSelf: "center",
   },
   membersSheetHeader: {
@@ -2681,6 +2989,7 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "space-between",
     paddingHorizontal: 20,
+    paddingTop: 2,
     paddingBottom: 14,
     borderBottomWidth: 1,
     borderBottomColor: BORDER_HAIRLINE,
@@ -2688,54 +2997,74 @@ const styles = StyleSheet.create({
   membersSheetHeaderLeft: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 8,
+    gap: 10,
   },
   membersSheetTitle: {
-    fontSize: 17.5,
+    fontSize: 18,
     fontWeight: "700",
-    color: "#ffffff",
+    color: "#F8FAFC",
+    letterSpacing: -0.2,
   },
   membersTotalPill: {
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 3.5,
+    borderRadius: 999,
+    borderWidth: 1,
   },
   membersTotalText: {
     fontSize: 11.5,
     fontWeight: "700",
+    letterSpacing: 0.2,
+  },
+  membersSheetCloseBtn: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    backgroundColor: "rgba(255, 255, 255, 0.06)",
+    borderWidth: 1,
+    borderColor: "rgba(255, 255, 255, 0.08)",
+    alignItems: "center",
+    justifyContent: "center",
   },
   membersVerticalListContent: {
     paddingHorizontal: 20,
-    paddingTop: 8,
+    paddingTop: 6,
   },
   memberRowItem: {
     flexDirection: "row",
     alignItems: "center",
-    paddingVertical: 12,
+    paddingVertical: 11.5,
     borderBottomWidth: 1,
-    borderBottomColor: "rgba(255, 255, 255, 0.04)",
+    borderBottomColor: "rgba(255, 255, 255, 0.05)",
   },
   avatarWrap: {
     position: "relative",
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    borderWidth: 1,
+    overflow: "hidden",
+    alignItems: "center",
+    justifyContent: "center",
   },
   memberAvatarImg: {
-    width: 42,
-    height: 42,
-    borderRadius: 21,
-    backgroundColor: "#1f2937",
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    backgroundColor: "#141D22",
   },
   memberAvatarFallback: {
-    width: 42,
-    height: 42,
-    borderRadius: 21,
-    backgroundColor: "rgba(255, 255, 255, 0.08)",
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    backgroundColor: "rgba(255, 255, 255, 0.07)",
     alignItems: "center",
     justifyContent: "center",
   },
   avatarInitialText: {
     fontSize: 15,
     fontWeight: "700",
-    color: "#ffffff",
+    color: "#F8FAFC",
   },
   memberInfoCol: {
     flex: 1,
@@ -2748,14 +3077,15 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   memberNameText: {
-    fontSize: 14,
+    fontSize: 14.5,
     fontWeight: "600",
-    color: "#ffffff",
+    color: "#F8FAFC",
   },
   youBadgePill: {
-    paddingHorizontal: 6,
-    paddingVertical: 1.5,
-    borderRadius: 5,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 999,
+    borderWidth: 1,
   },
   youBadgeText: {
     fontSize: 9.5,
@@ -2763,7 +3093,7 @@ const styles = StyleSheet.create({
     letterSpacing: 0.5,
   },
   memberUsernameText: {
-    fontSize: 12,
+    fontSize: 12.5,
     color: "#94a3b8",
     marginTop: 2,
     fontWeight: "500",
@@ -2771,7 +3101,7 @@ const styles = StyleSheet.create({
   emptyMembersWrap: {
     alignItems: "center",
     justifyContent: "center",
-    paddingVertical: 40,
+    paddingVertical: 44,
     gap: 8,
   },
   emptyMembersTitle: {
@@ -2779,6 +3109,59 @@ const styles = StyleSheet.create({
     fontWeight: "600",
     color: "#cbd5e1",
     marginTop: 6,
+  },
+  seeMoreFooterWrap: {
+    alignItems: "center",
+    justifyContent: "center",
+    paddingTop: 14,
+    paddingBottom: 6,
+  },
+  seeMoreMembersBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+    paddingHorizontal: 20,
+    paddingVertical: 10,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  seeMoreMembersText: {
+    fontSize: 13.5,
+    fontWeight: "700",
+    letterSpacing: 0.2,
+  },
+  membersOthersFooterCard: {
+    alignItems: "center",
+    justifyContent: "center",
+    paddingVertical: 14,
+    paddingHorizontal: 16,
+    marginTop: 14,
+    borderRadius: 14,
+    backgroundColor: "rgba(255, 255, 255, 0.03)",
+    borderWidth: 1,
+    borderColor: "rgba(255, 255, 255, 0.06)",
+    gap: 8,
+  },
+  membersOthersPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    paddingHorizontal: 13,
+    paddingVertical: 6,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  membersOthersCountText: {
+    fontSize: 13,
+    fontWeight: "700",
+    letterSpacing: 0.2,
+  },
+  membersOthersSubText: {
+    fontSize: 12.5,
+    color: "#94a3b8",
+    fontWeight: "500",
+    textAlign: "center",
   },
   emptyMembersSubtitle: {
     fontSize: 12.5,

@@ -7,57 +7,60 @@ import {
   ScrollView,
   Dimensions,
   useWindowDimensions,
-  LayoutAnimation,
   Platform,
-  UIManager,
   Vibration,
   DeviceEventEmitter,
   TouchableOpacity,
+  Pressable,
 } from "react-native";
-import { IThought } from "../../types/Thought";
-import pallete from "../../lib/Colors";
-import useAuth from "../../hooks/useAuth";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
+import * as Haptics from "expo-haptics";
+import { useNavigation, useFocusEffect } from "@react-navigation/native";
+import { NativeStackNavigationProp } from "@react-navigation/native-stack";
 import Carousel from "react-native-reanimated-carousel";
-import ContentCard from "../../components/props/ContentCard";
-import SeriesCard from "../../components/props/SeriesCard";
-import BannerSlider from "../../components/props/BannerSlider";
-import ThoughtReactionDock from "../../components/props/ThoughtReactionDock";
+import AsyncStorage from "@react-native-async-storage/async-storage";
 import Svg, {
   Path,
-  Rect,
   Line,
   Defs,
   LinearGradient as SvgGradient,
   Stop,
   Text as SvgText,
 } from "react-native-svg";
+
+import pallete from "../../lib/Colors";
+import useAuth from "../../hooks/useAuth";
 import { api } from "../../lib/api";
 import { fetchFeedShared } from "../../lib/feedClient";
 import { prefetchImages } from "../../components/props/CachedImage";
+import ContentCard from "../../components/props/ContentCard";
+import SeriesCard from "../../components/props/SeriesCard";
+import BannerSlider from "../../components/props/BannerSlider";
+import {
+  ThoughtReactionOverlay,
+  ThoughtSelectedBadge,
+} from "../../components/props/ThoughtReactionDock";
 import ChapterCardSkelly from "../../components/props/ChapterCardSkelly";
 import SeriesCardSkelly from "../../components/props/SeriesCardSkelly";
 import { safeNavigate } from "../../lib/safeNav";
 import { ISeries } from "../../types/Series";
 import { IS_EARLY_ACCESS_FREE } from "../../lib/entitlements";
 import { getRecentReads } from "../../lib/userStorage";
-import { IRecentRead } from "../../types/Storage";
 import { IChapter } from "../../types/Chapter";
-import AsyncStorage from "@react-native-async-storage/async-storage";
 import { useUser } from "../../hooks/useUser";
 import PopButton from "../../components/props/PopButton";
 import Contentprogress from "../../components/props/ContentProgress";
-import { useNavigation, useFocusEffect } from "@react-navigation/native";
-import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { NativeStackNavigationProp } from "@react-navigation/native-stack";
 import { RootStackParamList } from "../../components/nav/MainNavigation";
 import { useNetworkStatus } from "../../hooks/useNetwork";
 import Offline from "../../components/state/Offline";
-import { useStreak, consumePendingStreakCelebration } from "../../hooks/useStreak";
-import StreakCelebrationModal, { preloadStreakCelebrationAssets } from "../../components/props/StreakCelebrationModal";
+import {
+  useStreak,
+  consumePendingStreakCelebration,
+} from "../../hooks/useStreak";
+import StreakCelebrationModal, {
+  preloadStreakCelebrationAssets,
+} from "../../components/props/StreakCelebrationModal";
 import HomeCountdownPill from "../../components/props/HomeCountdownPill";
-
-// UIManager.setLayoutAnimationEnabledExperimental disabled to prevent full-tree native layout freeze on Android
-
 
 const { width } = Dimensions.get("window");
 const CARD_GAP = 5;
@@ -77,24 +80,81 @@ const getJoinedSeriesId = (val: any): string => {
 // --- Icons ---
 const QuickPicksIcon = () => (
   <Svg width={18} height={18} viewBox="0 0 24 24" fill="none">
-    <Path d="M13 2L3.5 13.5H11.5L10.5 22L20.5 10.5H12.5L13 2Z" fill="#F59E0B" stroke="#F59E0B" strokeWidth={1} strokeLinejoin="round" />
+    <Path
+      d="M13 2L3.5 13.5H11.5L10.5 22L20.5 10.5H12.5L13 2Z"
+      fill="#F59E0B"
+      stroke="#F59E0B"
+      strokeWidth={1}
+      strokeLinejoin="round"
+    />
   </Svg>
 );
 
 const SeriesIcon = () => (
   <Svg width={18} height={18} viewBox="0 0 24 24" fill="none">
-    <Line x1="8" y1="6" x2="21" y2="6" stroke="#01796F" strokeWidth={2.5} strokeLinecap="round" />
-    <Line x1="8" y1="12" x2="21" y2="12" stroke="#01796F" strokeWidth={2.5} strokeLinecap="round" />
-    <Line x1="8" y1="18" x2="21" y2="18" stroke="#01796F" strokeWidth={2.5} strokeLinecap="round" />
-    <Line x1="3" y1="6" x2="3.01" y2="6" stroke="#01796F" strokeWidth={2.5} strokeLinecap="round" />
-    <Line x1="3" y1="12" x2="3.01" y2="12" stroke="#01796F" strokeWidth={2.5} strokeLinecap="round" />
-    <Line x1="3" y1="18" x2="3.01" y2="18" stroke="#01796F" strokeWidth={2.5} strokeLinecap="round" />
+    <Line
+      x1="8"
+      y1="6"
+      x2="21"
+      y2="6"
+      stroke="#01796F"
+      strokeWidth={2.5}
+      strokeLinecap="round"
+    />
+    <Line
+      x1="8"
+      y1="12"
+      x2="21"
+      y2="12"
+      stroke="#01796F"
+      strokeWidth={2.5}
+      strokeLinecap="round"
+    />
+    <Line
+      x1="8"
+      y1="18"
+      x2="21"
+      y2="18"
+      stroke="#01796F"
+      strokeWidth={2.5}
+      strokeLinecap="round"
+    />
+    <Line
+      x1="3"
+      y1="6"
+      x2="3.01"
+      y2="6"
+      stroke="#01796F"
+      strokeWidth={2.5}
+      strokeLinecap="round"
+    />
+    <Line
+      x1="3"
+      y1="12"
+      x2="3.01"
+      y2="12"
+      stroke="#01796F"
+      strokeWidth={2.5}
+      strokeLinecap="round"
+    />
+    <Line
+      x1="3"
+      y1="18"
+      x2="3.01"
+      y2="18"
+      stroke="#01796F"
+      strokeWidth={2.5}
+      strokeLinecap="round"
+    />
   </Svg>
 );
 
 const ContinueIcon = () => (
   <Svg width={18} height={18} viewBox="0 0 640 640">
-    <Path fill="#4ade80" d="M175.3 160C161.3 160 148.8 169.2 144.7 182.6L102.4 320L256 320C273.7 320 288 334.3 288 352L352 352C352 334.3 366.3 320 384 320L537.6 320L495.3 182.6C491.2 169.2 478.8 160 464.7 160L432 160C414.3 160 400 145.7 400 128C400 110.3 414.3 96 432 96L464.7 96C506.8 96 544.1 123.5 556.5 163.8L601.9 311.3C606 324.5 608 338.2 608 352L608 448C608 501 565 544 512 544L448 544C395 544 352 501 352 448L352 416L288 416L288 448C288 501 245 544 192 544L128 544C75 544 32 501 32 448L32 352C32 338.2 34.1 324.5 38.1 311.3L83.5 163.8C95.9 123.5 133.1 96 175.3 96L208 96C225.7 96 240 110.3 240 128C240 145.7 225.7 160 208 160L175.3 160z" />
+    <Path
+      fill="#4ade80"
+      d="M175.3 160C161.3 160 148.8 169.2 144.7 182.6L102.4 320L256 320C273.7 320 288 334.3 288 352L352 352C352 334.3 366.3 320 384 320L537.6 320L495.3 182.6C491.2 169.2 478.8 160 464.7 160L432 160C414.3 160 400 145.7 400 128C400 110.3 414.3 96 432 96L464.7 96C506.8 96 544.1 123.5 556.5 163.8L601.9 311.3C606 324.5 608 338.2 608 352L608 448C608 501 565 544 512 544L448 544C395 544 352 501 352 448L352 416L288 416L288 448C288 501 245 544 192 544L128 544C75 544 32 501 32 448L32 352C32 338.2 34.1 324.5 38.1 311.3L83.5 163.8C95.9 123.5 133.1 96 175.3 96L208 96C225.7 96 240 110.3 240 128C240 145.7 225.7 160 208 160L175.3 160z"
+    />
   </Svg>
 );
 
@@ -148,7 +208,8 @@ function ContentSlider({ data }: { data: any[] }) {
               height: "100%",
               justifyContent: "center",
               alignItems: "center",
-            }}>
+            }}
+          >
             <View style={{ width: CARD_WIDTH, height: "100%" }}>
               <ContentCard
                 book={item}
@@ -197,7 +258,10 @@ const HeroGradientTitle = ({ text }: { text: string }) => {
   const fontSize = isCompact ? 22 : 25;
   const lineHeight = isCompact ? 30 : 34;
   const availableWidth = Math.max(220, winWidth - 52);
-  const maxCharsPerLine = Math.max(14, Math.floor(availableWidth / (fontSize * 0.52)));
+  const maxCharsPerLine = Math.max(
+    14,
+    Math.floor(availableWidth / (fontSize * 0.52))
+  );
 
   const displayText = (text || "Good to see you again.").trim();
   const hasIndic = /[\u0900-\u097F]/.test(displayText);
@@ -251,7 +315,13 @@ const HeroGradientTitle = ({ text }: { text: string }) => {
     <View style={{ width: "100%", minHeight: svgHeight }}>
       <Svg height={svgHeight} width="100%">
         <Defs>
-          <SvgGradient id="thoughtTitleGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+          <SvgGradient
+            id="thoughtTitleGrad"
+            x1="0%"
+            y1="0%"
+            x2="0%"
+            y2="100%"
+          >
             <Stop offset="0%" stopColor="#FFFFFF" stopOpacity={1} />
             <Stop offset="35%" stopColor="#E2E8F0" stopOpacity={1} />
             <Stop offset="68%" stopColor="#CBD5E1" stopOpacity={1} />
@@ -281,22 +351,70 @@ const HomeScreen = () => {
   const insets = useSafeAreaInsets();
   const topNavHeight = 70 + insets.top;
   const { accessToken } = useAuth();
-  const { streak, isCompletedToday, refreshStreak } = useStreak();
+  const { streak, refreshStreak } = useStreak();
   const [celebrationModalVisible, setCelebrationModalVisible] = useState(false);
   const [celebrationStreak, setCelebrationStreak] = useState(1);
   const [feedData, setFeedData] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [seriesData, setSeriesData] = useState<ISeries | null>(null);
-  const { user, reload } = useUser();
+  const { user } = useUser();
   const [completeChapters, setCompleteChapters] = useState(0);
   const [continueReading, setContinueReading] = useState<any[] | null>(null);
+
+  // Thought reaction overlay & badge state
+  const [thoughtDockOpen, setThoughtDockOpen] = useState(false);
+  const [thoughtDockPos, setThoughtDockPos] = useState({ x: 96, y: 180 });
+  const [selectedThoughtEmoji, setSelectedThoughtEmoji] = useState<string | null>(null);
+  const [thoughtBurstKey, setThoughtBurstKey] = useState(0);
+
+  const rootContainerRef = useRef<View>(null);
+  const rootOffsetRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const hasVibratedAtEnd = useRef(false);
   const joinedSeriesReqRef = useRef(0);
-  const joinedSeriesMetaRef = useRef<{ id: string; at: number }>({ id: "", at: 0 });
+  const joinedSeriesMetaRef = useRef<{ id: string; at: number }>({
+    id: "",
+    at: 0,
+  });
   const lastFeedFetchRef = useRef(0);
 
-  const navigation = useNavigation<NativeStackNavigationProp<RootStackParamList>>();
+  const navigation =
+    useNavigation<NativeStackNavigationProp<RootStackParamList>>();
   const { isConnected } = useNetworkStatus();
+
+  const currentThoughtId = feedData?.thought?._id || "daily_thought_default";
+  useEffect(() => {
+    setSelectedThoughtEmoji(null);
+    setThoughtDockOpen(false);
+  }, [currentThoughtId]);
+
+  const handleRootLayout = useCallback(() => {
+    rootContainerRef.current?.measureInWindow((x, y) => {
+      rootOffsetRef.current = { x: x || 0, y: y || 0 };
+    });
+  }, []);
+
+  const handleThoughtLongPress = useCallback(
+    (e: any) => {
+      if (thoughtDockOpen) return;
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+      const pageX = e?.nativeEvent?.pageX ?? 120;
+      const pageY = e?.nativeEvent?.pageY ?? 180;
+      const localX = pageX - rootOffsetRef.current.x;
+      const localY = pageY - rootOffsetRef.current.y;
+      setThoughtDockPos({ x: localX, y: localY });
+      setThoughtDockOpen(true);
+    },
+    [thoughtDockOpen]
+  );
+
+  const handleCloseThoughtDock = useCallback(() => {
+    setThoughtDockOpen(false);
+  }, []);
+
+  const handleSelectThoughtEmoji = useCallback((emoji: string) => {
+    setSelectedThoughtEmoji(emoji);
+    setThoughtBurstKey((k) => k + 1);
+  }, []);
 
   const joinedSeriesId = useMemo(
     () => getJoinedSeriesId((user as any)?.joinedSeries),
@@ -339,14 +457,17 @@ const HomeScreen = () => {
       if (seriesChapterIdsSet.has(String(item._id))) return false;
       if (Array.isArray(item.chapters) && item.chapters.length > 0) return false;
       if (item.contentModel && item.contentModel !== "Chapter") return false;
-      if (typeof item.series === "string" && item.series.trim() !== "") return false;
+      if (typeof item.series === "string" && item.series.trim() !== "")
+        return false;
       if (item.series && typeof item.series === "object") {
         if (item.series._id) return false;
         if (Object.keys(item.series).length > 0) return false;
       }
       if (item.seriesId && String(item.seriesId).trim() !== "") return false;
-      if (item.parentSeries && String(item.parentSeries).trim() !== "") return false;
-      if (item.isSeriesContent || item.isSeriesChapter || item.isSeries) return false;
+      if (item.parentSeries && String(item.parentSeries).trim() !== "")
+        return false;
+      if (item.isSeriesContent || item.isSeriesChapter || item.isSeries)
+        return false;
       return true;
     },
     [seriesChapterIdsSet]
@@ -380,7 +501,9 @@ const HomeScreen = () => {
             if (isAudioItem) {
               resolvedTotal =
                 (item.total && Number(item.total) > 0 ? item.total : null) ??
-                (item.duration && Number(item.duration) > 0 ? item.duration : null) ??
+                (item.duration && Number(item.duration) > 0
+                  ? item.duration
+                  : null) ??
                 item.content?.duration ??
                 item.content?.totalDuration ??
                 item.content?.total ??
@@ -444,12 +567,19 @@ const HomeScreen = () => {
         lastFeedFetchRef.current = Date.now();
         setFeedData(payload);
 
-        // Pre-warm / prefetch book & banner cover images so they paint instantly without flicker
         const coversToWarm: string[] = [];
-        (payload.banners || []).forEach((b: any) => { if (b.cover || b.image) coversToWarm.push(b.cover || b.image); });
-        (payload.available || []).forEach((c: any) => { if (c.cover) coversToWarm.push(c.cover); });
-        (payload.trending || []).forEach((c: any) => { if (c.cover) coversToWarm.push(c.cover); });
-        (payload.series || []).forEach((s: any) => { if (s.cover) coversToWarm.push(s.cover); });
+        (payload.banners || []).forEach((b: any) => {
+          if (b.cover || b.image) coversToWarm.push(b.cover || b.image);
+        });
+        (payload.available || []).forEach((c: any) => {
+          if (c.cover) coversToWarm.push(c.cover);
+        });
+        (payload.trending || []).forEach((c: any) => {
+          if (c.cover) coversToWarm.push(c.cover);
+        });
+        (payload.series || []).forEach((s: any) => {
+          if (s.cover) coversToWarm.push(s.cover);
+        });
         prefetchImages(coversToWarm).catch(() => {});
       }
     } catch (err: any) {
@@ -469,7 +599,8 @@ const HomeScreen = () => {
       let isMounted = true;
       consumePendingStreakCelebration(true).then((res) => {
         if (isMounted && res.shouldShow) {
-          const count = res.streak > 0 ? res.streak : (streak > 0 ? streak : 1);
+          const count =
+            res.streak > 0 ? res.streak : streak > 0 ? streak : 1;
           setCelebrationStreak(count);
           setCelebrationModalVisible(true);
         }
@@ -482,15 +613,21 @@ const HomeScreen = () => {
 
   useEffect(() => {
     preloadStreakCelebrationAssets();
-    const sub = DeviceEventEmitter.addListener("READAPT_STREAK_UNLOCKED", (unlockedData: any) => {
-      if (unlockedData?.currentStreak !== undefined) {
-        const count = Number(unlockedData.currentStreak) > 0 ? Number(unlockedData.currentStreak) : 1;
-        setCelebrationStreak(count);
-        if (!unlockedData?.deferred) {
-          setCelebrationModalVisible(true);
+    const sub = DeviceEventEmitter.addListener(
+      "READAPT_STREAK_UNLOCKED",
+      (unlockedData: any) => {
+        if (unlockedData?.currentStreak !== undefined) {
+          const count =
+            Number(unlockedData.currentStreak) > 0
+              ? Number(unlockedData.currentStreak)
+              : 1;
+          setCelebrationStreak(count);
+          if (!unlockedData?.deferred) {
+            setCelebrationModalVisible(true);
+          }
         }
       }
-    });
+    );
     return () => sub.remove();
   }, []);
 
@@ -502,62 +639,67 @@ const HomeScreen = () => {
   }, [loadRecentReads]);
 
   useEffect(() => {
-    const sub = DeviceEventEmitter.addListener("like-updated", ({ chapterId, liked, count }: any) => {
-      if (!chapterId) return;
-      const targetId = String(chapterId);
+    const sub = DeviceEventEmitter.addListener(
+      "like-updated",
+      ({ chapterId, liked, count }: any) => {
+        if (!chapterId) return;
+        const targetId = String(chapterId);
 
-      setFeedData((prev: any) => {
-        if (!prev) return prev;
+        setFeedData((prev: any) => {
+          if (!prev) return prev;
 
-        const updateItem = (item: any) => {
-          if (!item) return item;
-          const id = item._id ? String(item._id) : "";
-          if (id === targetId) {
-            return {
-              ...item,
-              likes: count,
-              isLiked: liked,
-            };
-          }
-          return item;
-        };
+          const updateItem = (item: any) => {
+            if (!item) return item;
+            const id = item._id ? String(item._id) : "";
+            if (id === targetId) {
+              return {
+                ...item,
+                likes: count,
+                isLiked: liked,
+              };
+            }
+            return item;
+          };
 
-        const nextCategories = prev.categories?.map((cat: any) => ({
-          ...cat,
-          chapters: Array.isArray(cat?.chapters) ? cat.chapters.map(updateItem) : cat.chapters,
-        }));
+          const nextCategories = prev.categories?.map((cat: any) => ({
+            ...cat,
+            chapters: Array.isArray(cat?.chapters)
+              ? cat.chapters.map(updateItem)
+              : cat.chapters,
+          }));
 
-        const nextContinue = Array.isArray(prev.continueReading)
-          ? prev.continueReading.map(updateItem)
-          : prev.continueReading;
+          const nextContinue = Array.isArray(prev.continueReading)
+            ? prev.continueReading.map(updateItem)
+            : prev.continueReading;
 
-        const nextTrending = Array.isArray(prev.trending)
-          ? prev.trending.map(updateItem)
-          : prev.trending;
+          const nextTrending = Array.isArray(prev.trending)
+            ? prev.trending.map(updateItem)
+            : prev.trending;
 
-        const nextStandalones = Array.isArray(prev.standalones)
-          ? prev.standalones.map(updateItem)
-          : prev.standalones;
+          const nextStandalones = Array.isArray(prev.standalones)
+            ? prev.standalones.map(updateItem)
+            : prev.standalones;
 
-        const nextAvailable = Array.isArray(prev.available)
-          ? prev.available.map(updateItem)
-          : prev.available;
+          const nextAvailable = Array.isArray(prev.available)
+            ? prev.available.map(updateItem)
+            : prev.available;
 
-        const nextPersonalized = Array.isArray(prev.personalized)
-          ? prev.personalized.map(updateItem)
-          : prev.personalized;
+          const nextPersonalized = Array.isArray(prev.personalized)
+            ? prev.personalized.map(updateItem)
+            : prev.personalized;
 
-        return {
-          ...prev,
-          ...(nextCategories ? { categories: nextCategories } : {}),
-          ...(nextContinue ? { continueReading: nextContinue } : {}),
-          ...(nextTrending ? { trending: nextTrending } : {}),
-          ...(nextStandalones ? { standalones: nextStandalones } : {}),
-          ...(nextAvailable ? { available: nextAvailable } : {}),
-          ...(nextPersonalized ? { personalized: nextPersonalized } : {}),
-        };
-      });
-    });
+          return {
+            ...prev,
+            ...(nextCategories ? { categories: nextCategories } : {}),
+            ...(nextContinue ? { continueReading: nextContinue } : {}),
+            ...(nextTrending ? { trending: nextTrending } : {}),
+            ...(nextStandalones ? { standalones: nextStandalones } : {}),
+            ...(nextAvailable ? { available: nextAvailable } : {}),
+            ...(nextPersonalized ? { personalized: nextPersonalized } : {}),
+          };
+        });
+      }
+    );
     return () => sub.remove();
   }, []);
 
@@ -577,12 +719,6 @@ const HomeScreen = () => {
     fetchFeed();
   }, [fetchFeed]);
 
-  // Joined series card data:
-  // - the id may arrive as a string or a populated object, so normalize it first
-  // - paint instantly from the feed payload / last cached copy so the card never
-  //   disappears on a slow or flaky connection
-  // - skip the network call while offline and throttle repeat attempts so we do
-  //   not fire a burst of duplicate requests (source of the "Network Error" spam)
   useEffect(() => {
     if (!joinedSeriesId) {
       joinedSeriesMetaRef.current = { id: "", at: 0 };
@@ -595,7 +731,8 @@ const HomeScreen = () => {
     const cacheKey = `cached_series_${joinedSeriesId}`;
 
     const applySeries = (data: any) => {
-      if (!data || cancelled || requestToken !== joinedSeriesReqRef.current) return;
+      if (!data || cancelled || requestToken !== joinedSeriesReqRef.current)
+        return;
       setSeriesData({ ...data, _id: data._id || joinedSeriesId } as ISeries);
     };
 
@@ -677,12 +814,12 @@ const HomeScreen = () => {
           (item.redirectionType === "series"
             ? "series"
             : item.redirectionType === "chapter"
-            ? "standalone_book"
-            : item.redirectionType === "screen" || item.targetScreen
-            ? "screen"
-            : item.type === "series"
-            ? "series"
-            : "standalone_book"),
+              ? "standalone_book"
+              : item.redirectionType === "screen" || item.targetScreen
+                ? "screen"
+                : item.type === "series"
+                  ? "series"
+                  : "standalone_book"),
       }));
     }
 
@@ -722,7 +859,7 @@ const HomeScreen = () => {
           bannerType: "series",
           isFramework: s.type === "framework",
         });
-        if (list.filter((x) => x.bannerType === "series").length >= 2) break; 
+        if (list.filter((x) => x.bannerType === "series").length >= 2) break;
       }
     }
 
@@ -742,7 +879,9 @@ const HomeScreen = () => {
       return (feedData?.series || []).slice(0, 6);
     }
     const userPlan = (user as any)?.subscription?.plan || 0;
-    return (feedData?.series || []).filter((s: any) => (s.for || 0) <= userPlan).slice(0, 3);
+    return (feedData?.series || [])
+      .filter((s: any) => (s.for || 0) <= userPlan)
+      .slice(0, 3);
   }, [feedData?.series, user]);
 
   const trendingStandaloneFive = useMemo(() => {
@@ -778,21 +917,33 @@ const HomeScreen = () => {
   }, [feedData?.series]);
 
   const feedPersonalizedFour = useMemo(() => {
-    const pool = (feedData?.personalized || feedData?.available || []).filter(isStrictlyStandalone);
+    const pool = (feedData?.personalized || feedData?.available || []).filter(
+      isStrictlyStandalone
+    );
     const userCategories = new Set(
-      ((user as any)?.preferredCategories || (user as any)?.interests || []).map((c: any) =>
+      (
+        (user as any)?.preferredCategories ||
+        (user as any)?.interests ||
+        []
+      ).map((c: any) =>
         String(typeof c === "string" ? c : c?._id || c?.name).toLowerCase()
       )
     );
 
     const ranked = [...pool].sort((a, b) => {
       const aCat = String(a?.category?.name || a?.category || "").toLowerCase();
-      const aSub = String(a?.subCategory?.name || a?.subCategory || "").toLowerCase();
+      const aSub = String(
+        a?.subCategory?.name || a?.subCategory || ""
+      ).toLowerCase();
       const bCat = String(b?.category?.name || b?.category || "").toLowerCase();
-      const bSub = String(b?.subCategory?.name || b?.subCategory || "").toLowerCase();
+      const bSub = String(
+        b?.subCategory?.name || b?.subCategory || ""
+      ).toLowerCase();
 
-      const aScore = (userCategories.has(aCat) ? 2 : 0) + (userCategories.has(aSub) ? 1 : 0);
-      const bScore = (userCategories.has(bCat) ? 2 : 0) + (userCategories.has(bSub) ? 1 : 0);
+      const aScore =
+        (userCategories.has(aCat) ? 2 : 0) + (userCategories.has(aSub) ? 1 : 0);
+      const bScore =
+        (userCategories.has(bCat) ? 2 : 0) + (userCategories.has(bSub) ? 1 : 0);
       return bScore - aScore;
     });
 
@@ -808,7 +959,8 @@ const HomeScreen = () => {
 
   const handleScroll = (event: any) => {
     const { layoutMeasurement, contentOffset, contentSize } = event.nativeEvent;
-    const isCloseToBottom = layoutMeasurement.height + contentOffset.y >= contentSize.height - 30;
+    const isCloseToBottom =
+      layoutMeasurement.height + contentOffset.y >= contentSize.height - 30;
 
     if (isCloseToBottom && !hasVibratedAtEnd.current) {
       hasVibratedAtEnd.current = true;
@@ -820,8 +972,11 @@ const HomeScreen = () => {
 
   const renderSeries = ({ item }: { item: ISeries }) => {
     if (!item) return null;
-    const firstChapter = item.chapters?.find((ch) => ch?.contentModel === "Chapter");
-    const seriesAuthor = item.author || (firstChapter?.content as IChapter)?.author || "READAPT";
+    const firstChapter = item.chapters?.find(
+      (ch) => ch?.contentModel === "Chapter"
+    );
+    const seriesAuthor =
+      item.author || (firstChapter?.content as IChapter)?.author || "READAPT";
 
     return (
       <SeriesCard
@@ -831,7 +986,8 @@ const HomeScreen = () => {
         cover={item.cover}
         type={item.type}
         chapterCount={
-          item.chapters?.filter((ch) => ch?.contentModel === "Chapter").length || 0
+          item.chapters?.filter((ch) => ch?.contentModel === "Chapter").length ||
+          0
         }
       />
     );
@@ -850,9 +1006,14 @@ const HomeScreen = () => {
   }
 
   return (
-    <View style={styles.container}>
+    <View
+      ref={rootContainerRef}
+      onLayout={handleRootLayout}
+      style={styles.container}
+    >
       <ScrollView
         showsVerticalScrollIndicator={false}
+        onScrollBeginDrag={thoughtDockOpen ? handleCloseThoughtDock : undefined}
         onScroll={handleScroll}
         scrollEventThrottle={64}
         contentContainerStyle={{
@@ -861,16 +1022,27 @@ const HomeScreen = () => {
         }}
       >
         <View style={styles.hero}>
-          <View style={styles.heroTopRow}>
-            <HeroGradientTitle
-              text={feedData?.thought?.title || "Good to see you again."}
-            />
-          </View>
-          <Text style={styles.heroSubtitle}>
-            {feedData?.thought?.desc || "Discover stories that matter. Continue where you left off."}
-          </Text>
-          <ThoughtReactionDock
-            thoughtId={feedData?.thought?._id || "daily_thought_default"}
+          <Pressable
+            delayLongPress={250}
+            onLongPress={handleThoughtLongPress}
+            onPress={thoughtDockOpen ? handleCloseThoughtDock : undefined}
+            style={{ borderRadius: 12 }}
+          >
+            <View style={styles.heroTopRow}>
+              <HeroGradientTitle
+                text={feedData?.thought?.title || "Good to see you again."}
+              />
+            </View>
+            <Text style={styles.heroSubtitle}>
+              {feedData?.thought?.desc ||
+                "Discover stories that matter. Continue where you left off."}
+            </Text>
+          </Pressable>
+
+          <ThoughtSelectedBadge
+            selectedEmoji={selectedThoughtEmoji}
+            burstKey={thoughtBurstKey}
+            onPress={handleThoughtLongPress}
           />
         </View>
 
@@ -885,10 +1057,15 @@ const HomeScreen = () => {
                 safeNavigate(navigation, "SeriesOverview", {
                   seriesId: joinedSeriesId,
                 });
-              }}>
+              }}
+            >
               <View style={styles.progressCard}>
                 <View style={styles.progressContent}>
-                  <Text style={styles.progressTitle} numberOfLines={1} ellipsizeMode="tail">
+                  <Text
+                    style={styles.progressTitle}
+                    numberOfLines={1}
+                    ellipsizeMode="tail"
+                  >
                     {seriesData.title}
                   </Text>
 
@@ -898,8 +1075,11 @@ const HomeScreen = () => {
                     <Text
                       style={[
                         styles.accentText,
-                        seriesData?.type === "framework" && { color: "#38bdf8" },
-                      ]}>
+                        seriesData?.type === "framework" && {
+                          color: "#38bdf8",
+                        },
+                      ]}
+                    >
                       {(
                         (completeChapters /
                           Math.max(
@@ -999,7 +1179,10 @@ const HomeScreen = () => {
                 gestureChain.activeOffsetX([-10, 10]).failOffsetY([-10, 10])
               }
               mode="parallax"
-              modeConfig={{ parallaxScrollingScale: 0.96, parallaxScrollingOffset: 0 }}
+              modeConfig={{
+                parallaxScrollingScale: 0.96,
+                parallaxScrollingOffset: 0,
+              }}
               renderItem={({ item }: { item: any }) => (
                 <View style={{ width: "100%", marginHorizontal: 0 }}>
                   {renderSeries({ item: item as ISeries })}
@@ -1009,11 +1192,13 @@ const HomeScreen = () => {
           </>
         )}
 
-        <SectionHeader 
-          title="Series" 
-          icon={<SeriesIcon />} 
+        <SectionHeader
+          title="Series"
+          icon={<SeriesIcon />}
           rightAction={
-            <TouchableOpacity onPress={() => navigation.navigate("AllSeries" as any)}>
+            <TouchableOpacity
+              onPress={() => navigation.navigate("AllSeries" as any)}
+            >
               <Text style={styles.viewAllText}>View All</Text>
             </TouchableOpacity>
           }
@@ -1031,7 +1216,10 @@ const HomeScreen = () => {
               gestureChain.activeOffsetX([-10, 10]).failOffsetY([-10, 10])
             }
             mode="parallax"
-            modeConfig={{ parallaxScrollingScale: 0.96, parallaxScrollingOffset: 0 }}
+            modeConfig={{
+              parallaxScrollingScale: 0.96,
+              parallaxScrollingOffset: 0,
+            }}
             renderItem={() => (
               <View style={{ width: 280, marginLeft: SIDE_PADDING }}>
                 <SeriesCardSkelly />
@@ -1051,7 +1239,10 @@ const HomeScreen = () => {
               gestureChain.activeOffsetX([-10, 10]).failOffsetY([-10, 10])
             }
             mode="parallax"
-            modeConfig={{ parallaxScrollingScale: 0.96, parallaxScrollingOffset: 0 }}
+            modeConfig={{
+              parallaxScrollingScale: 0.96,
+              parallaxScrollingOffset: 0,
+            }}
             renderItem={({ item }: { item: any }) => (
               <View style={{ width: "100%", marginHorizontal: 0 }}>
                 {renderSeries({ item: item as ISeries })}
@@ -1060,10 +1251,14 @@ const HomeScreen = () => {
           />
         )}
 
-        <SectionHeader 
-            title="Trending Now" 
-            icon={<TrendingIcon />} 
-            rightAction={<TouchableOpacity onPress={handleViewAllTrending}><Text style={styles.viewAllText}>View All</Text></TouchableOpacity>}
+        <SectionHeader
+          title="Trending Now"
+          icon={<TrendingIcon />}
+          rightAction={
+            <TouchableOpacity onPress={handleViewAllTrending}>
+              <Text style={styles.viewAllText}>View All</Text>
+            </TouchableOpacity>
+          }
         />
         {loading ? (
           <SkellyCrousel />
@@ -1111,7 +1306,10 @@ const HomeScreen = () => {
                 gestureChain.activeOffsetX([-10, 10]).failOffsetY([-10, 10])
               }
               mode="parallax"
-              modeConfig={{ parallaxScrollingScale: 0.96, parallaxScrollingOffset: 0 }}
+              modeConfig={{
+                parallaxScrollingScale: 0.96,
+                parallaxScrollingOffset: 0,
+              }}
               renderItem={({ item }: { item: any }) => (
                 <View style={{ width: "100%", marginHorizontal: 0 }}>
                   {renderSeries({ item: item as ISeries })}
@@ -1125,6 +1323,16 @@ const HomeScreen = () => {
           <Text style={styles.endOfFeedText}>You're all caught up!</Text>
         </View>
       </ScrollView>
+
+      {/* Root-level Floating Glass Dock Overlay */}
+      <ThoughtReactionOverlay
+        visible={thoughtDockOpen}
+        anchorX={thoughtDockPos.x}
+        anchorY={thoughtDockPos.y}
+        selectedEmoji={selectedThoughtEmoji}
+        onSelectEmoji={handleSelectThoughtEmoji}
+        onClose={handleCloseThoughtDock}
+      />
 
       <StreakCelebrationModal
         visible={celebrationModalVisible}
@@ -1142,7 +1350,7 @@ const HomeScreen = () => {
 function SectionHeader({
   title,
   icon,
-  rightAction
+  rightAction,
 }: {
   title: string;
   icon: React.ReactNode;
@@ -1175,13 +1383,6 @@ const styles = StyleSheet.create({
     alignItems: "flex-start",
     gap: 12,
   },
-  heroTitle: {
-    fontFamily: "Bebas Neue",
-    fontSize: 32,
-    lineHeight: 36,
-    fontWeight: "700",
-    color: "#fff",
-  },
   heroSubtitle: {
     marginTop: 10,
     fontSize: 15,
@@ -1193,9 +1394,9 @@ const styles = StyleSheet.create({
     paddingHorizontal: 24,
     marginTop: 22,
     marginBottom: 14,
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center'
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
   },
   title: {
     fontSize: 13,

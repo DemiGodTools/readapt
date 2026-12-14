@@ -9,7 +9,11 @@ import Reanimated, {
   Easing,
 } from "react-native-reanimated";
 import { IChapter } from "../../types/Chapter";
-import { subscribeToPlaybackTime } from "../../hooks/useGlobalAudio";
+import {
+  subscribeToPlaybackTime,
+  useAudioIsSeeking,
+  useAudioBufferedAheadSec,
+} from "../../hooks/useGlobalAudio";
 import SmoothAudioSlider, { triggerTactileHaptic } from "../props/SmoothAudioSlider";
 import Interactive3DCoverCard from "./Interactive3DCoverCard";
 import PlaybackButtons from "./PlaybackButtons";
@@ -326,6 +330,9 @@ export const FullscreenAudioOverlay = memo(
     skipBy,
   }: FullscreenAudioOverlayProps) => {
     const insets = useSafeAreaInsets();
+    const seekTrackId = String((book as any)?._id || "");
+    const isAudioSeeking = useAudioIsSeeking(seekTrackId || undefined);
+    const bufferedAheadSec = useAudioBufferedAheadSec(seekTrackId || undefined);
 
     // Lightweight ref-only time sync (keeps skipBy & updateRecentReads accurate even when fullscreen is closed)
     useEffect(() => {
@@ -443,6 +450,8 @@ export const FullscreenAudioOverlay = memo(
                 thumbTintColor="#FFFFFF"
                 active={showFullscreen}
                 toc={book?.toc}
+                seeking={isAudioSeeking}
+                bufferedSeconds={bufferedAheadSec}
               />
             </View>
 

@@ -18,6 +18,7 @@ import Reanimated, {
   useSharedValue,
   useAnimatedStyle,
   withTiming,
+  withRepeat,
   cancelAnimation,
   runOnJS,
   clamp,
@@ -73,6 +74,10 @@ interface SmoothAudioSliderProps {
   mini?: boolean;
   active?: boolean;
   toc?: any;
+  // True while the player is moving to a new position.
+  seeking?: boolean;
+  // Measured seconds that are already available after currentTime.
+  bufferedSeconds?: number;
   onScrubbingChange?: (isScrubbing: boolean) => void;
 }
 
@@ -93,6 +98,8 @@ export const SmoothAudioSlider = memo(
     mini = false,
     active = true,
     toc,
+    seeking = false,
+    bufferedSeconds = 0,
     onScrubbingChange,
   }: SmoothAudioSliderProps) => {
     const [liveDuration, setLiveDuration] = useState<number>(duration > 0 ? duration : 0);
@@ -149,6 +156,13 @@ export const SmoothAudioSlider = memo(
 
     const safeCurrentTime = Math.max(0, Math.min(currentTime || 0, effDuration));
 
+    const bufferedEndSec = Math.min(
+      effDuration > 0 ? effDuration : Number.MAX_SAFE_INTEGER,
+      safeCurrentTime + Math.max(0, bufferedSeconds || 0)
+    );
+    const bufferRatio =
+      effDuration > 0 ? Math.max(0, Math.min(1, bufferedEndSec / effDuration)) : 0;
+
     const tocPoints = useMemo(() => {
       if (!parsedTocList || parsedTocList.length === 0 || effDuration <= 0) return [];
       return parsedTocList
@@ -191,6 +205,24 @@ export const SmoothAudioSlider = memo(
     const lastLiveTimeRef = useRef(safeCurrentTime);
     const pendingSeekGuardRef = useRef<{ sec: number; until: number } | null>(null);
     const disabledShared = useSharedValue(disabled);
+    const seekingShared = useSharedValue(seeking ? 1 : 0);
+    const seekPulseAnim = useSharedValue(0);
+
+    // Clear, non-blocking feedback that the player is moving to the tapped point.
+    useEffect(() => {
+      seekingShared.value = withTiming(seeking ? 1 : 0, { duration: 140 });
+      if (seeking) {
+        seekPulseAnim.value = 0;
+        seekPulseAnim.value = withRepeat(
+          withTiming(1, { duration: 850, easing: Easing.out(Easing.quad) }),
+          -1,
+          false
+        );
+      } else {
+        cancelAnimation(seekPulseAnim);
+        seekPulseAnim.value = 0;
+      }
+    }, [seeking, seekingShared, seekPulseAnim]);
 
     useEffect(() => {
       durationRef.current = effDuration;
@@ -472,6 +504,15 @@ export const SmoothAudioSlider = memo(
       transform: [{ scale: rippleScaleAnim.value }],
     }));
 
+    const fillSeekStyle = useAnimatedStyle(() => ({
+      opacity: 1 - 0.45 * seekingShared.value,
+    }));
+
+    const seekRingStyle = useAnimatedStyle(() => ({
+      opacity: (1 - seekPulseAnim.value) * 0.55 * seekingShared.value,
+      transform: [{ scale: 0.4 + seekPulseAnim.value * 1.3 }],
+    }));
+
     return (
       <View style={[styles.container, style]}>
         <GestureDetector gesture={composedGesture}>
@@ -490,11 +531,23 @@ export const SmoothAudioSlider = memo(
                   },
                 ]}
               >
+                {bufferRatio > 0.001 && (
+                  <View
+                    style={[
+                      styles.bufferBar,
+                      {
+                        height: trackHeight,
+                        width: `${(bufferRatio * 100).toFixed(2)}%` as any,
+                      },
+                    ]}
+                  />
+                )}
                 <Reanimated.View
                   style={[
                     styles.fillBar,
                     { height: trackHeight, backgroundColor: minimumTrackTintColor },
                     fillStyle,
+                    fillSeekStyle,
                   ]}
                 />
                 {tocPoints.map((pt, i) => (
@@ -537,6 +590,9 @@ export const SmoothAudioSlider = memo(
                 ]}
               >
                 {!isMini && <Reanimated.View style={[styles.rippleHalo, rippleActiveStyle]} />}
+                {seeking && (
+                  <Reanimated.View style={[styles.seekRing, seekRingStyle]} />
+                )}
                 <Reanimated.View
                   style={[
                     styles.verticalThumb,
@@ -558,7 +614,11 @@ export const SmoothAudioSlider = memo(
               ref={currentTimeInputRef}
               editable={false}
               defaultValue={formatTime(safeCurrentTime)}
-              style={[styles.timeTextInput, timeTextStyle]}
+              style={[
+                styles.timeTextInput,
+                timeTextStyle,
+                seeking && styles.timeTextSeeking,
+              ]}
             />
             <TextInput
               ref={durationTextInputRef}
@@ -581,6 +641,16 @@ const styles = StyleSheet.create({
   trackStage: { width: "100%", justifyContent: "center", position: "relative" },
   trackBase: { width: "100%", overflow: "hidden", justifyContent: "center" },
   fillBar: { position: "absolute", left: 0, top: 0 },
+  bufferBar: { position: "absolute", left: 0, top: 0, backgroundColor: "rgba(255, 255, 255, 0.22)" },
+  seekRing: {
+    position: "absolute",
+    width: 26,
+    height: 26,
+    borderRadius: 13,
+    borderWidth: 2,
+    borderColor: "rgba(255, 255, 255, 0.85)",
+  },
+  timeTextSeeking: { color: "#9CA3AF" },
   endStopDot: { position: "absolute", right: 6, opacity: 0.9 },
   tocPointDot: {
     position: "absolute",

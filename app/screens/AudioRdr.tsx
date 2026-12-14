@@ -42,6 +42,8 @@ import {
   useAudioCurrentTrack,
   useAudioCurrentTrackId,
   useAudioError,
+  useAudioIsSeeking,
+  useAudioBufferedAheadSec,
   getTrackId,
   parseAnyDurationToSec,
 } from "../../hooks/useGlobalAudio";
@@ -135,6 +137,8 @@ const {
   } = useGlobalAudioActions();
   const currentTrack = useAudioCurrentTrack();
   const currentTrackId = useAudioCurrentTrackId();
+  const isAudioSeeking = useAudioIsSeeking(chapterId);
+  const bufferedAheadSec = useAudioBufferedAheadSec(chapterId);
 
   // Instant Hydration on frame 0
   const isAlreadyActiveTrack = Boolean(chapterId && currentTrackId === chapterId);
@@ -1457,6 +1461,8 @@ const {
                   thumbTintColor="#FFFFFF"
                   active={!showFullscreen}
                   toc={book?.toc}
+                  seeking={isAudioSeeking}
+                  bufferedSeconds={bufferedAheadSec}
                   onScrubbingChange={lockMainScroll}
                 />
               </View>

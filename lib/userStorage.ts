@@ -219,6 +219,58 @@ export const getRecentReads = async (userId?: string, forceSync = false): Promis
   }
 };
 
+/**
+ * Saves an audio position into the stored recent-reads entry for a chapter.
+ * Works without the player screen mounted: the mini player, background playback
+ * and app close all use it. The network write goes through the batched sync
+ * buffer, so this is safe to call often and while offline.
+ */
+export const savePlaybackProgress = async (
+  chapterId: string,
+  seconds: number,
+  totalSeconds?: number
+): Promise<void> => {
+  const id = String(chapterId || "").trim();
+  const pos = Math.max(0, Math.floor(Number(seconds) || 0));
+  if (!id || pos <= 0) return;
+  try {
+    const resolvedUid = await resolveCanonicalUserId();
+    const key = getRecentReadsKey(resolvedUid);
+    let reads: IRecentRead[] = ramRecentReadsCache.get(key) || [];
+    if (reads.length === 0) {
+      try {
+        const raw = await AsyncStorage.getItem(key);
+        const parsed = raw ? JSON.parse(raw) : null;
+        if (Array.isArray(parsed)) reads = parsed;
+      } catch {}
+    }
+    const idx = reads.findIndex((item) => getEntryId(item) === id);
+    // The reader screen creates the entry with full metadata. Do not invent one here.
+    if (idx < 0) return;
+
+    const total = Math.max(0, Math.floor(Number(totalSeconds) || 0));
+    const next = reads.slice();
+    next[idx] = {
+      ...next[idx],
+      readtill: String(pos),
+      total: total > 0 ? String(total) : next[idx].total,
+      readAt: new Date().toISOString(),
+    };
+
+    ramRecentReadsCache.set(key, next);
+    AsyncStorage.setItem(key, JSON.stringify(next)).catch(() => {});
+    DeviceEventEmitter.emit("RECENT_READS_UPDATED", next);
+
+    if (resolvedUid !== "guest") {
+      void queueChapterProgress(
+        id,
+        String(pos),
+        total > 0 ? String(total) : String(next[idx].total || "1")
+      );
+    }
+  } catch {}
+};
+
 const OFFLINE_PROGRESS_QUEUE_KEY = "@readapt_offline_progress_queue_v1";
 
 let inFlightQueueFlush: Promise<void> | null = null;

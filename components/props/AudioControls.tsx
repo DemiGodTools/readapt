@@ -9,6 +9,7 @@ import {
   useAudioDuration,
   useAudioIsLoaded,
   useAudioError,
+  useAudioIsSeeking,
   parseAnyDurationToSec,
   subscribeToPlaybackTime,
 } from "../../hooks/useGlobalAudio";
@@ -149,6 +150,7 @@ export default memo(function AudioControls() {
   const liveDuration = useAudioDuration();
   const isLoaded = useAudioIsLoaded();
   const audioError = useAudioError();
+  const isSeeking = useAudioIsSeeking();
   const { togglePlay, seekTo, removeAllTracks, retryCurrentTrack } = useGlobalAudioActions();
   const insets = useSafeAreaInsets();
 
@@ -454,6 +456,7 @@ export default memo(function AudioControls() {
           thumbTintColor="#FFFFFF"
           disabled={effectiveDuration <= 0 && !isLoaded}
           toc={currentTrack?.toc}
+          seeking={isSeeking}
         />
       </View>
     </Reanimated.View>

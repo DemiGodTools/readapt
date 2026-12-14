@@ -1,5 +1,5 @@
 import { useCallback, useMemo, useSyncExternalStore } from "react";
-import { Platform } from "react-native";
+import { AppState, Platform } from "react-native";
 import {
   createAudioPlayer,
   setAudioModeAsync,
@@ -9,6 +9,7 @@ import {
 import { AudioCacheManager } from "./AudioCacheManager";
 import { IChapter } from "../types/Chapter";
 import { WEB_PORTAL_BASE } from "../lib/api";
+import { savePlaybackProgress } from "../lib/userStorage";
 import { trackEvent, recordCrashlyticsError } from "../lib/analytics";
 
 export type StreamProtocol = "hls" | "dash" | "range-chunk" | "local";
@@ -19,6 +20,8 @@ export interface AudioStatus {
   currentTime: number;
   duration: number;
   isBuffering: boolean;
+  // True from the seek request until the native player reports the new position.
+  isSeeking: boolean;
   playbackRate: number;
   volume: number;
   protocol: StreamProtocol;
@@ -34,7 +37,10 @@ export interface AudioStoreSnapshot {
   currentTrackId: string;
 }
 
-const FORWARD_BUFFER_HORIZON_SEC = 120;
+// How long the time label may show the seek target before native ticks take over.
+const SEEK_LABEL_PIN_MS = 900;
+// Save the listening position at most this often while playing.
+const PROGRESS_SAVE_INTERVAL_MS = 10000;
 const LOCK_SCREEN_OPTIONS = { showSeekForward: true, showSeekBackward: true };
 
 // ==========================================
@@ -56,10 +62,13 @@ let currentLoadToken = 0;
 let activeSeekSeq = 0;
 let seekLockUntil = 0;
 let seekDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+let seekFeedbackTimer: ReturnType<typeof setTimeout> | null = null;
 let userScrubbing = false;
 let pendingInitialSeekSec = 0;
 let targetSeekPosition: number | null = null;
 let targetSeekTimestamp = 0;
+// A cold start has to reach the saved spot before any audio plays. Give it longer.
+let resumeSeekPending = false;
 
 let lockScreenTrackId = "";
 let lockScreenOwnerPlayer: AudioPlayer | null = null;
@@ -72,6 +81,10 @@ let readinessWatchdogTimer: ReturnType<typeof setInterval> | null = null;
 let audioSessionReadyPromise: Promise<void> | null = null;
 let lastValidPlaybackSec = 0;
 let lastValidPlaybackAt = 0;
+// Highest position the native player has actually reached for the current track.
+let maxLoadedSec = 0;
+let lastProgressSavedSec = -1;
+let lastProgressSavedAt = 0;
 
 let globalStatus: AudioStatus = {
   isLoaded: false,
@@ -79,6 +92,7 @@ let globalStatus: AudioStatus = {
   currentTime: 0,
   duration: 0,
   isBuffering: false,
+  isSeeking: false,
   playbackRate: 1.0,
   volume: 1.0,
   protocol: "range-chunk",
@@ -420,6 +434,7 @@ const updateGlobalStatus = (patch: Partial<AudioStatus>, forceNotify = false) =>
     prev.playing !== globalStatus.playing ||
     prev.isLoaded !== globalStatus.isLoaded ||
     prev.isBuffering !== globalStatus.isBuffering ||
+    prev.isSeeking !== globalStatus.isSeeking ||
     prev.playbackRate !== globalStatus.playbackRate ||
     prev.duration !== globalStatus.duration ||
     prev.error !== globalStatus.error;
@@ -428,6 +443,38 @@ const updateGlobalStatus = (patch: Partial<AudioStatus>, forceNotify = false) =>
     emitSnapshot();
   }
 };
+
+// ==========================================
+// PROGRESS DURABILITY (pause, background, close)
+// ==========================================
+const persistPlaybackProgress = (force = false) => {
+  const trackId = globalCurrentTrackId;
+  const pos = Math.floor(globalStatus.currentTime || 0);
+  if (!trackId || pos <= 0) return;
+
+  const now = Date.now();
+  if (
+    !force &&
+    Math.abs(pos - lastProgressSavedSec) < 3 &&
+    now - lastProgressSavedAt < PROGRESS_SAVE_INTERVAL_MS
+  ) {
+    return;
+  }
+
+  lastProgressSavedSec = pos;
+  lastProgressSavedAt = now;
+  const total = Math.floor(globalStatus.duration || globalDurationFallbackSec || 0);
+  void savePlaybackProgress(trackId, pos, total);
+};
+
+// App close / minimize: keep the last known position on disk.
+try {
+  AppState.addEventListener("change", (state) => {
+    if (state === "inactive" || state === "background") {
+      persistPlaybackProgress(true);
+    }
+  });
+} catch (_) {}
 
 const applyRateToPlayer = (player: AudioPlayer | null, rate: number) => {
   if (!player) return;
@@ -554,6 +601,12 @@ const handleNativeStatus = (
     lastValidPlaybackAt = now;
   }
 
+  // Remember the furthest point the player has reached. Used below to report a
+  // buffered range that is measured, not a fixed guess.
+  if (isLoadedBool && !userScrubbing && rawPosSec > maxLoadedSec) {
+    maxLoadedSec = rawPosSec;
+  }
+
   // Once native playback actually starts, release the intent lock immediately
   if (isLoadedBool && nativePlaying && playIntentLockUntil > 0) {
     playIntentLockUntil = 0;
@@ -585,6 +638,7 @@ const handleNativeStatus = (
         isLoaded: true,
         playing: false,
         isBuffering: false,
+        isSeeking: false,
         currentTime: rawDurSec,
         duration: rawDurSec,
       },
@@ -630,6 +684,7 @@ const handleNativeStatus = (
       {
         playing: false,
         isBuffering: false,
+        isSeeking: false,
         error: errMsg,
       },
       true
@@ -645,6 +700,7 @@ const handleNativeStatus = (
     pendingInitialSeekSec = 0;
     targetSeekPosition = seekTarget;
     targetSeekTimestamp = now;
+    resumeSeekPending = true;
     seekLockUntil = now + 3000;
     playIntentLockUntil = now + 3000;
     lastValidPlaybackSec = seekTarget;
@@ -669,8 +725,10 @@ const handleNativeStatus = (
   if (targetSeekPosition !== null) {
     const timeDiff = Math.abs(rawPosSec - targetSeekPosition);
     const elapsedSinceSeek = now - targetSeekTimestamp;
-    if ((timeDiff < 1.2 && elapsedSinceSeek > 120) || elapsedSinceSeek > 3500) {
+    const seekTimeoutMs = resumeSeekPending ? 5000 : 1500;
+    if ((timeDiff < 1.2 && elapsedSinceSeek > 120) || elapsedSinceSeek > seekTimeoutMs) {
       targetSeekPosition = null;
+      resumeSeekPending = false;
       seekLockUntil = now + 350;
       if (globalPlayIntent && isLoadedBool && !nativePlaying) {
         try {
@@ -725,13 +783,25 @@ const handleNativeStatus = (
     } catch (_) {}
   }
 
+  // The seek target shows for a very short time only, until native ticks arrive.
+  // This stops the time label from sitting on a stale value for seconds.
   let resolvedTime = rawPosSec;
   if (pendingInitialSeekSec > 0) {
     resolvedTime = pendingInitialSeekSec;
-  } else if (targetSeekPosition !== null) {
+  } else if (targetSeekPosition !== null && now - targetSeekTimestamp < SEEK_LABEL_PIN_MS) {
     resolvedTime = targetSeekPosition;
-  } else if (now < seekLockUntil || userScrubbing) {
+  } else if (userScrubbing) {
     resolvedTime = globalStatus.currentTime;
+  }
+
+  // Measured buffer: a local/cached file is fully available; a stream is only
+  // available up to the furthest point the player has reached.
+  const isFullyLocal = globalStatus.protocol === "local" || Boolean(globalStatus.isCached);
+  const knownEndSec = isFullyLocal ? rawDurSec : maxLoadedSec;
+  const bufferedAhead = Math.max(0, knownEndSec - resolvedTime);
+
+  if (nativePlaying) {
+    persistPlaybackProgress();
   }
 
   if (isLoadedBool && pendingInitialSeekSec === 0 && targetSeekPosition === null && (!globalPlayIntent || nativePlaying)) {
@@ -768,8 +838,10 @@ const handleNativeStatus = (
     currentTime: resolvedTime,
     duration: rawDurSec,
     isBuffering: effectiveBuffering,
+    isSeeking: pendingInitialSeekSec > 0 || targetSeekPosition !== null,
     playbackRate: globalPlaybackRate,
-    bufferedAheadSec: effectiveBuffering ? 0 : FORWARD_BUFFER_HORIZON_SEC,
+    bufferedAheadSec:
+      effectiveBuffering || !isLoadedBool ? 0 : Math.round(bufferedAhead * 10) / 10,
     error: null,
   });
 };
@@ -943,6 +1015,9 @@ const playTrackInternal = async (track: IChapter, initialPositionSec = 0) => {
 
   globalCurrentTrack = track;
   globalCurrentTrackId = trackId;
+  maxLoadedSec = 0;
+  lastProgressSavedSec = -1;
+  lastProgressSavedAt = 0;
   globalDurationFallbackSec = parseAnyDurationToSec(
     (track as any)?.duration || (track as any)?.audioDuration || (track as any)?.total
   );
@@ -954,11 +1029,13 @@ const playTrackInternal = async (track: IChapter, initialPositionSec = 0) => {
     pendingInitialSeekSec = safeInitialSec;
     targetSeekPosition = safeInitialSec;
     targetSeekTimestamp = Date.now();
+    resumeSeekPending = true;
     seekLockUntil = Date.now() + 5000;
   } else {
     pendingInitialSeekSec = 0;
     targetSeekPosition = null;
     targetSeekTimestamp = 0;
+    resumeSeekPending = false;
     seekLockUntil = 0;
   }
 
@@ -969,6 +1046,7 @@ const playTrackInternal = async (track: IChapter, initialPositionSec = 0) => {
       currentTime: safeInitialSec,
       duration: globalDurationFallbackSec,
       isBuffering: true,
+      isSeeking: safeInitialSec > 0,
       playbackRate: globalPlaybackRate,
       volume: globalVolume,
       protocol,
@@ -1055,11 +1133,27 @@ const seekToInternal = (seconds: number) => {
   const mySeekSeq = ++activeSeekSeq;
   targetSeekPosition = clamped;
   targetSeekTimestamp = Date.now();
+  resumeSeekPending = false;
   seekLockUntil = Date.now() + 2500;
   playIntentLockUntil = Date.now() + 1000;
+  if (clamped > maxLoadedSec) maxLoadedSec = clamped;
 
-  // Update time immediately without flashing a buffering spinner on every tap/seek
-  updateGlobalStatus({ currentTime: clamped }, true);
+  // Show the target time and a real seeking state at once, without a full spinner.
+  updateGlobalStatus({ currentTime: clamped, isSeeking: true }, true);
+
+  // The seeking state never stays on for more than two seconds, even if the
+  // native player sends no fresh status (paused player, dead stream).
+  if (seekFeedbackTimer) clearTimeout(seekFeedbackTimer);
+  seekFeedbackTimer = setTimeout(() => {
+    seekFeedbackTimer = null;
+    if (activeSeekSeq === mySeekSeq && targetSeekPosition !== null) {
+      targetSeekPosition = null;
+      seekLockUntil = 0;
+    }
+    if (globalStatus.isSeeking) {
+      updateGlobalStatus({ isSeeking: false }, true);
+    }
+  }, 3000);
 
   // If player is still preparing, queue seek for STATE_READY instead of firing premature native seek
   if (!globalStatus.isLoaded || pendingInitialSeekSec > 0) {
@@ -1106,12 +1200,19 @@ export const flushVolumeDirect = (): void => {
 };
 
 const removeAllTracksInternal = () => {
+  // The X button and a swipe-down close both land here. Save before the state is cleared.
+  persistPlaybackProgress(true);
+  if (seekFeedbackTimer) {
+    clearTimeout(seekFeedbackTimer);
+    seekFeedbackTimer = null;
+  }
   currentLoadToken++;
   pendingInitialSeekSec = 0;
   targetSeekPosition = null;
   targetSeekTimestamp = 0;
   seekLockUntil = 0;
   playIntentLockUntil = 0;
+  resumeSeekPending = false;
   if (seekDebounceTimer) {
     clearTimeout(seekDebounceTimer);
     seekDebounceTimer = null;
@@ -1134,11 +1235,13 @@ const removeAllTracksInternal = () => {
       currentTime: 0,
       duration: 0,
       isBuffering: false,
+      isSeeking: false,
       isCached: false,
       error: null,
     },
     true
   );
+  maxLoadedSec = 0;
 };
 
 export const updateCurrentTrackMetadata = (track: Partial<IChapter>) => {
@@ -1191,6 +1294,22 @@ export const useAudioIsLoaded = (trackId?: string): boolean =>
     trackId ? s.currentTrackId === trackId && Boolean(s.status.isLoaded) : Boolean(s.status.isLoaded)
   );
 
+export const useAudioIsSeeking = (trackId?: string): boolean =>
+  useAudioSelector((s) =>
+    trackId
+      ? s.currentTrackId === trackId && Boolean(s.status.isSeeking)
+      : Boolean(s.status.isSeeking)
+  );
+
+export const useAudioBufferedAheadSec = (trackId?: string): number =>
+  useAudioSelector((s) =>
+    trackId
+      ? s.currentTrackId === trackId
+        ? s.status.bufferedAheadSec || 0
+        : 0
+      : s.status.bufferedAheadSec || 0
+  );
+
 export const useAudioPlaybackRate = (): number =>
   useAudioSelector((s) => s.status.playbackRate || 1.0);
 
@@ -1221,6 +1340,8 @@ export const useGlobalAudioActions = () => {
     globalPlayIntent = false;
     playIntentLockUntil = Date.now() + 600;
     globalPlayer?.pause();
+    // Save at once: a paused user often leaves the app right after this.
+    persistPlaybackProgress(true);
     updateGlobalStatus({ playing: false }, true);
   }, []);
   const seekTo = useCallback((sec: number) => seekToInternal(sec), []);
