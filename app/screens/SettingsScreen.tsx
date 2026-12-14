@@ -30,6 +30,7 @@ import UpgradeSheet from "../../components/props/UpgradeSheet";
 import ProfileEditSheet from "../../components/props/ProfileEditSheet";
 import { ProfessionIcon } from "../../components/props/ProfessionIcon";
 import {
+  avatarUri,
   createAvatarVariants,
   uploadAvatarVariants,
   validateImageAsset,
@@ -624,7 +625,7 @@ const SettingsScreen = () => {
         {/* Profile Summary Card */}
         <View style={styles.profileSummaryCard}>
           <CachedImage
-            uri={user?.image}
+            uri={avatarUri(user, "md")}
             label={user?.name}
             style={styles.summaryAvatar}
             letterSize={24}

@@ -288,9 +288,14 @@ export const uploadAvatarVariants = async (
       throw new Error(fallback.data?.message || "Could not upload that photo.");
     }
 
+    const resolvedFallbackUrl = fallback.data.url || fallback.data.user?.image || "";
     return {
       user: fallback.data.user,
-      urls: { image: fallback.data.url || fallback.data.user?.image },
+      urls: fallback.data.urls || {
+        image: resolvedFallbackUrl,
+        imageMd: resolvedFallbackUrl,
+        imageSm: resolvedFallbackUrl,
+      },
       usedFallback: true,
     };
   }

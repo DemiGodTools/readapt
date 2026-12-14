@@ -53,7 +53,7 @@ import useAuth from "../../hooks/useAuth";
 import { useUser } from "../../hooks/useUser";
 import { api } from "../../lib/api";
 import { ISeries } from "../../types/Series";
-import CachedImage from "../../components/props/CachedImage";
+import CachedImage, { prefetchImages } from "../../components/props/CachedImage";
 import ProfileSkeleton from "../../components/props/ProfileSkeleton";
 import UpgradeSheet from "../../components/props/UpgradeSheet";
 import EarlyBadgeUnlockModal from "../../components/props/EarlyBadgeUnlockModal";
@@ -1508,7 +1508,7 @@ const ProfileScreen = () => {
         mediaTypes: ["images" as any],
         allowsEditing: true,
         aspect: [1, 1],
-        quality: 1,
+        quality: 0.85,
         exif: false,
         selectionLimit: 1,
       });
@@ -1519,36 +1519,62 @@ const ProfileScreen = () => {
       await validateImageAsset(asset);
 
       setUploadingPhoto(true);
-      setUploadProgress(0.05);
+      setUploadProgress(0.08);
       setAvatarOverride(asset.uri);
 
       const { variants, previewUri, base64Fallback } = await createAvatarVariants(asset);
       if (!isMountedRef.current) return;
       setAvatarOverride(previewUri);
-      setUploadProgress(0.35);
+      setUploadProgress(0.32);
 
-      let lastReportedRatio = 0.35;
-      const uploaded = await uploadAvatarVariants(variants, {
-        base64Fallback,
-        onProgress: (ratio) => {
-          const next = 0.35 + ratio * 0.6;
-          if (next - lastReportedRatio >= 0.05 || next >= 0.95) {
-            lastReportedRatio = next;
-            if (isMountedRef.current) setUploadProgress(next);
-          }
-        },
-        timeoutMs: 30000,
-      });
+      let lastReportedRatio = 0.32;
+      let serverTickTimer: ReturnType<typeof setInterval> | null = null;
+      const stopServerTick = () => {
+        if (serverTickTimer) {
+          clearInterval(serverTickTimer);
+          serverTickTimer = null;
+        }
+      };
+
+      let uploaded: Awaited<ReturnType<typeof uploadAvatarVariants>>;
+      try {
+        uploaded = await uploadAvatarVariants(variants, {
+          base64Fallback,
+          onProgress: (ratio) => {
+            const next = 0.32 + ratio * 0.53; // 32% -> 85% while bytes leave device
+            if (next - lastReportedRatio >= 0.04 || ratio >= 1) {
+              lastReportedRatio = next;
+              if (isMountedRef.current) setUploadProgress(next);
+            }
+            if (ratio >= 1 && !serverTickTimer) {
+              serverTickTimer = setInterval(() => {
+                if (!isMountedRef.current) return stopServerTick();
+                setUploadProgress((prev) => (prev < 0.94 ? Math.min(0.94, prev + 0.02) : prev));
+              }, 450);
+            }
+          },
+          timeoutMs: 25000,
+        });
+      } finally {
+        stopServerTick();
+      }
 
       if (!isMountedRef.current) return;
       setUploadProgress(1);
+
+      const nextUrls = [
+        uploaded.user?.imageMd,
+        uploaded.user?.image,
+        uploaded.urls?.imageMd,
+        uploaded.urls?.image,
+      ].filter((u): u is string => typeof u === "string" && u.length > 0);
 
       if (uploaded.user) {
         updateUser?.(uploaded.user);
       } else if (uploaded.urls) {
         updateUser?.(uploaded.urls as any);
       } else {
-        updateUser?.({ image: previewUri } as any);
+        updateUser?.({ image: previewUri, imageMd: previewUri, imageSm: previewUri } as any);
       }
 
       try {
@@ -1557,9 +1583,18 @@ const ProfileScreen = () => {
       showToast({ title: "Profile photo updated" });
 
       if (avatarResetTimeoutRef.current) clearTimeout(avatarResetTimeoutRef.current);
-      avatarResetTimeoutRef.current = setTimeout(() => {
-        if (isMountedRef.current) setAvatarOverride(null);
-      }, 900);
+      // Warm ExpoImage cache with the new CDN URL before dropping local previewUri
+      if (nextUrls.length > 0) {
+        prefetchImages(nextUrls)
+          .catch(() => {})
+          .finally(() => {
+            if (isMountedRef.current) setAvatarOverride(null);
+          });
+      } else {
+        avatarResetTimeoutRef.current = setTimeout(() => {
+          if (isMountedRef.current) setAvatarOverride(null);
+        }, 900);
+      }
     } catch (error: any) {
       if (isMountedRef.current) setAvatarOverride(null);
       if (error instanceof ImageValidationError) {
