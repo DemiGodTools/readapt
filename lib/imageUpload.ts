@@ -2,7 +2,7 @@ import * as FileSystem from "expo-file-system/legacy";
 import * as ImagePicker from "expo-image-picker";
 import type { Action } from "expo-image-manipulator";
 import { getImageManipulator } from "./safeNative";
-import { api } from "./api";
+import { api, ROOT_API_BASE } from "./api";
 
 /**
  * Avatar pipeline
@@ -50,8 +50,6 @@ export class ImageValidationError extends Error {
 export type AvatarSize = "sm" | "md" | "lg";
 
 export const AVATAR_TARGETS: Array<{ key: AvatarSize; size: number }> = [
-  { key: "sm", size: 128 },
-  { key: "md", size: 256 },
   { key: "lg", size: 512 },
 ];
 
@@ -232,7 +230,72 @@ export const uploadAvatarVariants = async (
     timeoutMs?: number;
   } = {}
 ): Promise<AvatarUploadResult> => {
-  const { base64Fallback, onProgress, timeoutMs = 30_000 } = options;
+  const { base64Fallback, onProgress, timeoutMs = 20_000 } = options;
+  const primaryVariant = variants.find((v) => v.key === "lg") || variants[0];
+
+  // Fast path: Direct-to-B2 Presigned PUT via native FileSystem.createUploadTask (skips Vercel hop)
+  if (primaryVariant?.uri) {
+    try {
+      const presignRes = await api.post(
+        "/upload/presign",
+        {
+          filename: primaryVariant.fileName,
+          contentType: primaryVariant.mimeType,
+          folder: "profiles",
+        },
+        { baseURL: ROOT_API_BASE, timeout: 10_000 }
+      );
+
+      const uploadUrl = presignRes?.data?.uploadUrl;
+      const key = presignRes?.data?.key;
+      if (typeof uploadUrl === "string" && uploadUrl && typeof key === "string" && key) {
+        const uploadTask = FileSystem.createUploadTask(
+          uploadUrl,
+          primaryVariant.uri,
+          {
+            httpMethod: "PUT",
+            uploadType: FileSystem.FileSystemUploadType.BINARY_CONTENT,
+            headers: { "Content-Type": primaryVariant.mimeType },
+          },
+          (data) => {
+            if (data.totalBytesExpectedToSend > 0) {
+              onProgress?.(
+                Math.min(0.95, data.totalBytesSent / data.totalBytesExpectedToSend)
+              );
+            }
+          }
+        );
+
+        const putResult = await uploadTask.uploadAsync();
+        if (putResult && putResult.status >= 200 && putResult.status < 300) {
+          onProgress?.(0.98);
+          const commitRes = await api.post(
+            "/avatar",
+            { key },
+            { headers: { "Content-Type": "application/json" }, timeout: 10_000 }
+          );
+          if (commitRes.data?.success) {
+            onProgress?.(1);
+            return {
+              user: commitRes.data.user,
+              urls: commitRes.data.urls,
+              usedFallback: false,
+            };
+          }
+        }
+      }
+    } catch (presignErr: any) {
+      const status = presignErr?.response?.status;
+      if (presignErr?.isOfflineBlocked || status === 401) {
+        throw new Error(
+          presignErr?.response?.data?.message ||
+            presignErr?.message ||
+            "Your session expired. Please log in again."
+        );
+      }
+      // Fall through to multipart /avatar fallback on non-auth presign/B2 errors
+    }
+  }
 
   try {
     const response = await api.post("/avatar", buildFormData(variants), {
