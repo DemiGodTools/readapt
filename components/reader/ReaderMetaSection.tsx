@@ -10,6 +10,7 @@ import Svg, { Path, Circle, Line, Polyline } from "react-native-svg";
 import Feather from "react-native-vector-icons/Feather";
 import pallete from "../../lib/Colors";
 import PopButton from "../props/PopButton";
+import AnimatedLikeButton from "../reader-shared/AnimatedLikeButton";
 import FrameworkLevelProgress from "../props/FrameworkLevelProgress";
 import NextChapter from "../props/NextChapter";
 import RelatedContentSkelly from "../props/RelatedContentSkelly";
@@ -82,8 +83,6 @@ interface ReaderMetaSectionProps {
   currentBgColor: string;
   currentBorderColor: string;
   isLiked: boolean;
-  heartScale: Animated.Value;
-  particleAnim: Animated.Value;
   onLike: () => void;
   onOpenComments: () => void;
   onShare: () => void;
@@ -114,8 +113,6 @@ export const ReaderMetaSection = memo(
     currentBgColor,
     currentBorderColor,
     isLiked,
-    heartScale,
-    particleAnim,
     onLike,
     onOpenComments,
     onShare,
@@ -178,61 +175,11 @@ export const ReaderMetaSection = memo(
 
             <View style={styles.controlStatsBar}>
               <View style={styles.leftControls}>
-                <PopButton onPress={onLike}>
-                  <Animated.View
-                    style={{
-                      transform: [{ scale: heartScale }],
-                      position: "relative",
-                    }}
-                  >
-                    <ControlButton
-                      icon="heart"
-                      strokeColor={isLiked ? "#eb4040" : "#9ca3af"}
-                      strokeWidth={2}
-                      filled={isLiked ? "#eb4040" : "none"}
-                    />
-                    {[-1, 0, 1].map((spread) => (
-                      <Animated.View
-                        key={spread}
-                        pointerEvents="none"
-                        style={{
-                          position: "absolute",
-                          left: 9 + spread * 8,
-                          top: 8,
-                          width: 4,
-                          height: 4,
-                          borderRadius: 2,
-                          backgroundColor:
-                            spread === 0 ? "#ffffff" : "#fb7185",
-                          opacity: particleAnim.interpolate({
-                            inputRange: [0, 0.15, 0.75, 1],
-                            outputRange: [0, 1, 1, 0],
-                          }),
-                          transform: [
-                            {
-                              translateY: particleAnim.interpolate({
-                                inputRange: [0, 1],
-                                outputRange: [0, -32 + spread * 8],
-                              }),
-                            },
-                            {
-                              translateX: particleAnim.interpolate({
-                                inputRange: [0, 1],
-                                outputRange: [0, spread * 6],
-                              }),
-                            },
-                            {
-                              scale: particleAnim.interpolate({
-                                inputRange: [0, 1],
-                                outputRange: [0.4, 1.3],
-                              }),
-                            },
-                          ],
-                        }}
-                      />
-                    ))}
-                  </Animated.View>
-                </PopButton>
+                <AnimatedLikeButton
+                  isLiked={isLiked}
+                  onPress={onLike}
+                  size={22}
+                />
 
                 <PopButton onPress={onOpenComments}>
                   <ControlButton icon="message" />

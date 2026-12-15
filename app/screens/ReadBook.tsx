@@ -159,8 +159,6 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
   const [isLiked, setIsLiked] = useState(() =>
     LikeManager.isLiked(activeChapterId, Boolean(initialBookParam?.isLiked))
   );
-  const heartScale = useRef(new Animated.Value(1)).current;
-  const particleAnim = useRef(new Animated.Value(0)).current;
 
   // Q&A state
   const [showQnaComments, setShowQnaComments] = useState(false);
@@ -1081,26 +1079,6 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
       const nextLikes = nextLiked ? [...filtered, targetChapterId] : filtered;
       updateUser({ likes: nextLikes as any });
     }
-
-    heartScale.setValue(0.7);
-    particleAnim.setValue(0);
-    Animated.parallel([
-      Animated.spring(heartScale, {
-        toValue: 1.3,
-        friction: 5,
-        tension: 120,
-        useNativeDriver: true,
-      }),
-      Animated.timing(particleAnim, {
-        toValue: 1,
-        duration: 520,
-        easing: Easing.out(Easing.cubic),
-        useNativeDriver: true,
-      }),
-    ]).start(() => {
-      heartScale.setValue(1);
-      particleAnim.setValue(0);
-    });
   }, [
     book,
     isConnected,
@@ -1111,8 +1089,6 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
     updateUser,
     setBook,
     showToast,
-    heartScale,
-    particleAnim,
   ]);
 
   const handleShare = useCallback(async () => {
@@ -1517,8 +1493,6 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
               currentBgColor={currentBgColor}
               currentBorderColor={currentBorderColor}
               isLiked={isLiked}
-              heartScale={heartScale}
-              particleAnim={particleAnim}
               onLike={handleLike}
               onOpenComments={handleOpenComments}
               onShare={handleShare}

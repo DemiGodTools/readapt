@@ -2,8 +2,8 @@ import React, { memo } from "react";
 import { View, Text, Pressable, StyleSheet } from "react-native";
 import Feather from "react-native-vector-icons/Feather";
 import Svg, { Path, Circle, Line, Polyline } from "react-native-svg";
-import Reanimated from "react-native-reanimated";
 import PopButton from "../props/PopButton";
+import AnimatedLikeButton from "./AnimatedLikeButton";
 
 const colors = {
   accent: "#01796F",
@@ -12,7 +12,6 @@ const colors = {
 
 interface ChapterActionBarProps {
   isLiked: boolean;
-  heartAnimStyle: any;
   onLike: () => void;
   onOpenComments: () => void;
   onShare: () => void;
@@ -28,7 +27,6 @@ interface ChapterActionBarProps {
 export const ChapterActionBar = memo(
   ({
     isLiked,
-    heartAnimStyle,
     onLike,
     onOpenComments,
     onShare,
@@ -43,20 +41,13 @@ export const ChapterActionBar = memo(
     return (
       <View style={styles.controlStatsBar}>
         <View style={styles.leftControlsGroup}>
-          <Pressable style={styles.controlItem} onPress={onLike}>
-            <Reanimated.View style={heartAnimStyle}>
-              <Svg
-                width={20}
-                height={20}
-                viewBox="0 0 24 24"
-                fill={isLiked ? "#eb4040" : "none"}
-                stroke={isLiked ? "#eb4040" : colors.textGray}
-                strokeWidth="2"
-              >
-                <Path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z" />
-              </Svg>
-            </Reanimated.View>
-          </Pressable>
+          <AnimatedLikeButton
+            isLiked={isLiked}
+            onPress={onLike}
+            size={21}
+            inactiveColor={colors.textGray}
+            style={styles.controlItem}
+          />
 
           <Pressable style={styles.controlItem} onPress={onOpenComments}>
             <Svg

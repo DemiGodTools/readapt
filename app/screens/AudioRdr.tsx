@@ -475,10 +475,6 @@ const {
   const [isLiked, setIsLiked] = useState(() =>
     LikeManager.isLiked(chapterId, Boolean(initialData?.isLiked))
   );
-  const heartScale = useSharedValue(1);
-  const heartAnimStyle = useAnimatedStyle(() => ({
-    transform: [{ scale: heartScale.value }],
-  }));
 
   useEffect(() => {
     if (!chapterId) return;
@@ -1232,11 +1228,6 @@ const {
       const nextLikes = nextState ? [...filtered, chapterId] : filtered;
       updateUser({ likes: nextLikes as any });
     }
-
-    heartScale.value = withSequence(
-      withSpring(1.28, { damping: 10, stiffness: 260 }),
-      withSpring(1, { damping: 12, stiffness: 220 })
-    );
   };
 
  const share = useCallback(async () => {
@@ -1485,7 +1476,6 @@ const {
             {/* ACTION ROW: LIKE, COMMENT, SHARE, DOWNLOAD, QNA, DETAIL ICON */}
             <ChapterActionBar
               isLiked={isLiked}
-              heartAnimStyle={heartAnimStyle}
               onLike={like}
               onOpenComments={() => {
                 triggerTactileHaptic("light");
