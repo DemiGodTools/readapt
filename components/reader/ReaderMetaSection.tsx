@@ -29,10 +29,12 @@ import { ISeries } from "../../types/Series";
 const ControlButton = ({
   icon,
   filled = "none",
+  strokeColor = "#9ca3af",
   strokeWidth = 2,
 }: {
   icon: "heart" | "message" | "share" | "download";
   filled?: string;
+  strokeColor?: string;
   strokeWidth?: number;
 }) => (
   <View style={styles.controlItem}>
@@ -41,7 +43,7 @@ const ControlButton = ({
       height={22}
       viewBox="0 0 24 24"
       fill={filled}
-      stroke="#9ca3af"
+      stroke={strokeColor}
       strokeWidth={strokeWidth}
     >
       {icon === "heart" && (
@@ -185,7 +187,8 @@ export const ReaderMetaSection = memo(
                   >
                     <ControlButton
                       icon="heart"
-                      strokeWidth={isLiked ? 0 : 2}
+                      strokeColor={isLiked ? "#eb4040" : "#9ca3af"}
+                      strokeWidth={2}
                       filled={isLiked ? "#eb4040" : "none"}
                     />
                     {[-1, 0, 1].map((spread) => (

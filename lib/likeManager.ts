@@ -1,5 +1,6 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { DeviceEventEmitter } from "react-native";
+import { createMMKV, type MMKV } from "react-native-mmkv";
 
 export interface LikeEntry {
   liked: boolean;
@@ -9,6 +10,13 @@ export interface LikeEntry {
 
 const STORAGE_KEY = "@readapt_like_state_cache";
 
+let mmkvInstance: MMKV | null = null;
+try {
+  mmkvInstance = createMMKV({ id: "readapt_likes" });
+} catch {
+  mmkvInstance = null;
+}
+
 class LikeManagerClass {
   private cache: Map<string, LikeEntry> = new Map();
   private isLoaded = false;
@@ -16,7 +24,30 @@ class LikeManagerClass {
   private persistTimer: any = null;
 
   constructor() {
-    this.init();
+    this.hydrateSyncFromMMKV();
+    void this.init();
+  }
+
+  private hydrateSyncFromMMKV(): void {
+    if (!mmkvInstance) return;
+    try {
+      const raw = mmkvInstance.getString(STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object") {
+          Object.entries(parsed).forEach(([key, val]: [string, any]) => {
+            if (val && typeof val === "object") {
+              this.cache.set(key, {
+                liked: Boolean(val.liked),
+                count: Math.max(0, Number(val.count) || 0),
+                timestamp: Number(val.timestamp) || Date.now(),
+              });
+            }
+          });
+          this.isLoaded = true;
+        }
+      }
+    } catch {}
   }
 
   public async init(): Promise<void> {
@@ -30,7 +61,7 @@ class LikeManagerClass {
           const parsed = JSON.parse(raw);
           if (parsed && typeof parsed === "object") {
             Object.entries(parsed).forEach(([key, val]: [string, any]) => {
-              if (val && typeof val === "object") {
+              if (val && typeof val === "object" && !this.cache.has(key)) {
                 this.cache.set(key, {
                   liked: Boolean(val.liked),
                   count: Math.max(0, Number(val.count) || 0),
@@ -104,6 +135,14 @@ class LikeManagerClass {
     );
   }
 
+  public hasAnyPendingMutation(): boolean {
+    return (
+      this.baselineServer.size > 0 ||
+      this.syncTimers.size > 0 ||
+      this.inFlightSyncs.size > 0
+    );
+  }
+
   public seedFromServer(
     chapterId: string | undefined | null,
     liked: boolean,
@@ -165,7 +204,7 @@ class LikeManagerClass {
     const timer = setTimeout(() => {
       this.syncTimers.delete(id);
       void this.flushCoalescedSync(id, syncRequest, onSynced);
-    }, 650);
+    }, 350);
     this.syncTimers.set(id, timer);
 
     return { nextLiked, nextCount };
@@ -204,6 +243,11 @@ class LikeManagerClass {
 
         const latestDesired = this.desiredServerLiked.get(id);
         if (latestDesired !== undefined && latestDesired !== res.liked) {
+          const pendingTimer = this.syncTimers.get(id);
+          if (pendingTimer) {
+            clearTimeout(pendingTimer);
+            this.syncTimers.delete(id);
+          }
           this.inFlightSyncs.delete(id);
           await this.flushCoalescedSync(id, syncRequest, onSynced);
           return;
@@ -242,11 +286,16 @@ class LikeManagerClass {
         this.cache.forEach((val, key) => {
           obj[key] = val;
         });
-        await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(obj));
+        const serialized = JSON.stringify(obj);
+        if (mmkvInstance) {
+          mmkvInstance.set(STORAGE_KEY, serialized);
+        } else {
+          await AsyncStorage.setItem(STORAGE_KEY, serialized);
+        }
       } catch (e) {
         console.warn("LikeManager persist error:", e);
       }
-    }, 400);
+    }, 250);
   }
 }
 

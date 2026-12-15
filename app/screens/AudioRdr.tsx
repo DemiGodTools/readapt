@@ -66,7 +66,7 @@ import {
   resolveRelatedStandaloneBooks,
 } from "../../lib/relatedContent";
 import RelatedContentSkelly from "../../components/props/RelatedContentSkelly";
-import { getRecentReads, saveRecentReads } from "../../lib/userStorage";
+import { getRecentReads, saveRecentReads, getChapterProgressLocal } from "../../lib/userStorage";
 import { useToast } from "../../hooks/useToast";
 import { useUser } from "../../hooks/useUser";
 import { LikeManager } from "../../lib/likeManager";
@@ -584,30 +584,8 @@ const {
     fetchQuestions();
   }, [fetchQuestions]);
 
-  useEffect(() => {
-    if (!book || !book.series) return;
-    const series: ISeries =
-      typeof book.series === "object" ? (book.series as any) : null;
-    if (!series || !series.chapters) return;
-
-    const contents = series.chapters || [];
-    const chapterIndex = contents.findIndex(
-      (item) => (item.content as any)?._id === book._id
-    );
-    if (chapterIndex !== -1) {
-      for (let index = chapterIndex + 1; index < contents.length; index++) {
-        const item = contents[index];
-        if (
-          item.contentModel === "Chapter" &&
-          typeof item.content === "object" &&
-          (item.content as any)?.media
-        ) {
-          preloadTrack(item.content as IChapter);
-          break;
-        }
-      }
-    }
-  }, [book?._id, preloadTrack]);
+  // Note: Next-chapter full-file preloading is intentionally omitted during active
+  // streaming so ExoPlayer's SimpleCache & seek Range requests get full bandwidth.
 
   const { showToast } = useToast();
   const { downloadChapter, downloadStatuses } = useDownloads();
@@ -950,20 +928,15 @@ const {
         resumeSec = Math.floor(incomingSeekNum);
         lastSavedPlayRef.current = resumeSec;
       } else {
-        // 2. Check user's recent reads
-        try {
-          const recentReads = await getRecentReads(user?._id || user?.userId);
-          const existingRead = (recentReads || []).find(
-            (r) => String(r.content?._id || (r.content as any)?.id || r.content) === targetBookId
-          );
-          if (existingRead) {
-            const parsed = parseInt(existingRead.readtill, 10);
-            if (!isNaN(parsed) && parsed > 0) {
-              resumeSec = parsed;
-              lastSavedPlayRef.current = parsed;
-            }
-          }
-        } catch (_) {}
+        // 2. Check local RAM / AsyncStorage recent reads (0ms, never blocks on network)
+        const localResumeSec = await getChapterProgressLocal(
+          targetBookId,
+          user?._id || user?.userId
+        );
+        if (localResumeSec > 0) {
+          resumeSec = localResumeSec;
+          lastSavedPlayRef.current = localResumeSec;
+        }
       }
 
       if (isCancelled) return;
@@ -977,18 +950,10 @@ const {
     return () => {
       isCancelled = true;
     };
-  }, [book?._id, book?.media, currentTrack, playTrack, seekTimeParam, updateRecentReads, isLoading, durationSec, fallbackDuration]);
+  }, [book?._id, book?.media, seekTimeParam, isLoading]);
 
-  // Periodic progress tracker: auto-saves listening position every 15s so it's NEVER lost
-  useEffect(() => {
-    if (!isPlaying || !book || !book._id) return;
-    const interval = setInterval(() => {
-      if (currentTimeRef.current > 0) {
-        void updateRecentReads();
-      }
-    }, 15000);
-    return () => clearInterval(interval);
-  }, [isPlaying, book?._id, updateRecentReads]);
+  // Periodic progress saving is handled centrally by useGlobalAudio.ts (10s + pause + background),
+  // and full metadata/recentReads flush runs on screen exit (beforeRemove).
 
   const seekToSec = useCallback(
     (sec: number) => {
@@ -1194,15 +1159,19 @@ const {
       showToast({ title: "Please connect to the Internet." });
       return;
     }
-    if (!accessToken) {
+    if (!accessToken && !user?._id) {
       showToast({ title: "Please log in to like this book." });
       return;
     }
-    const fallbackCount = typeof book?.likes === "number" ? book.likes : 0;
+    const currentLiked = LikeManager.isLiked(chapterId, isLiked);
+    const fallbackCount = LikeManager.getCount(
+      chapterId,
+      typeof book?.likes === "number" ? book.likes : 0
+    );
     const { nextLiked: nextState, nextCount: resolvedLikes } =
       LikeManager.applyOptimisticTap(
         chapterId,
-        isLiked,
+        currentLiked,
         fallbackCount,
         async (desiredLiked) => {
           const res = await api.post(
@@ -1215,12 +1184,12 @@ const {
               likes:
                 typeof res.data.likes === "number"
                   ? res.data.likes
-                  : Math.max(0, fallbackCount + (Boolean(res.data.liked) === isLiked ? 0 : res.data.liked ? 1 : -1)),
+                  : Math.max(0, fallbackCount + (Boolean(res.data.liked) === currentLiked ? 0 : res.data.liked ? 1 : -1)),
             };
           }
           return null;
         },
-        (result) => {
+        async (result) => {
           setIsLiked(result.liked);
           setBook((prev) =>
             prev ? { ...prev, likes: result.likes, isLiked: result.liked } : prev
@@ -1234,7 +1203,18 @@ const {
             const updatedLikes = result.liked ? [...filtered, chapterId] : filtered;
             updateUser({ likes: updatedLikes as any });
           }
-          if (!result.success && !result.offlineBlocked) {
+          await AsyncStorage.setItem(`liked_${chapterId}`, String(result.liked)).catch(() => {});
+          if (result.success) {
+            try {
+              const cached = await AsyncStorage.getItem(`cached_ch_${chapterId}`);
+              if (cached) {
+                const parsed = JSON.parse(cached);
+                parsed.likes = result.likes;
+                parsed.isLiked = result.liked;
+                await AsyncStorage.setItem(`cached_ch_${chapterId}`, JSON.stringify(parsed));
+              }
+            } catch {}
+          } else if (!result.offlineBlocked) {
             showToast({ title: "Could not update like. Please try again." });
           }
         }

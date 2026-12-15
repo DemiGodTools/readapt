@@ -78,10 +78,12 @@ const LikedContent = ({ route, navigation }: Props) => {
 
   const navHeaderPadding = Math.max(insets.top + 55, 75);
 
-  // 1. Refresh user on screen focus so liked changes always reflect immediately
+  // 1. Refresh user on screen focus only when no like sync is pending (prevents stale overwrite)
   useFocusEffect(
     useCallback(() => {
-      reload().catch(() => {});
+      if (!LikeManager.hasAnyPendingMutation()) {
+        reload().catch(() => {});
+      }
     }, [reload])
   );
 
@@ -96,7 +98,7 @@ const LikedContent = ({ route, navigation }: Props) => {
         setResolvedLikes((prev) => {
           const exists = prev.some((it) => String(it?._id || it?.id) === evId);
           if (!exists) {
-            void reload().catch(() => {});
+            // Avoid /get-self reload storm; let user.likes or cached chapter resolve it
             return prev;
           }
           if (typeof event?.count === "number") {
@@ -111,7 +113,7 @@ const LikedContent = ({ route, navigation }: Props) => {
       }
     });
     return () => sub.remove();
-  }, [reload]);
+  }, []);
 
   // 3. Fast, zero-DB-load resolution of liked content with real like counts
   useEffect(() => {

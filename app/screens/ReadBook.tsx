@@ -980,7 +980,7 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
       showToast({ title: "Please connect to the Internet." });
       return;
     }
-    if (!accessToken) {
+    if (!accessToken && !user?._id) {
       showToast({ title: "Please log in to like this book." });
       return;
     }
@@ -988,11 +988,12 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
     const targetChapterId = String(book?._id || activeChapterId || "").trim();
     if (!targetChapterId) return;
 
-    const fallbackCount = Number(book.likes) || 0;
+    const currentLiked = LikeManager.isLiked(targetChapterId, isLiked);
+    const fallbackCount = LikeManager.getCount(targetChapterId, Number(book.likes) || 0);
     const { nextLiked, nextCount: optimisticLikes } =
       LikeManager.applyOptimisticTap(
         targetChapterId,
-        isLiked,
+        currentLiked,
         fallbackCount,
         async (desiredLiked) => {
           const res = await api.post("/chapter/like", {
@@ -1008,7 +1009,7 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
                   : Math.max(
                       0,
                       fallbackCount +
-                        (Boolean(res.data.liked) === isLiked
+                        (Boolean(res.data.liked) === currentLiked
                           ? 0
                           : res.data.liked
                             ? 1
@@ -1031,30 +1032,30 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
             const filtered = currentLikes.filter((l: any) => {
               const id =
                 typeof l === "string" ? l : String(l?._id || l?.$oid || "");
-              return id !== activeChapterId;
+              return id !== targetChapterId;
             });
             const updatedLikes = result.liked
-              ? [...filtered, activeChapterId]
+              ? [...filtered, targetChapterId]
               : filtered;
             updateUser({ likes: updatedLikes as any });
           }
 
           await AsyncStorage.setItem(
-            `liked_${activeChapterId}`,
+            `liked_${targetChapterId}`,
             String(result.liked)
           ).catch(() => {});
 
           if (result.success) {
             try {
               const cached = await AsyncStorage.getItem(
-                `cached_ch_${activeChapterId}`
+                `cached_ch_${targetChapterId}`
               );
               if (cached) {
                 const parsed = JSON.parse(cached);
                 parsed.likes = result.likes;
                 parsed.isLiked = result.liked;
                 await AsyncStorage.setItem(
-                  `cached_ch_${activeChapterId}`,
+                  `cached_ch_${targetChapterId}`,
                   JSON.stringify(parsed)
                 );
               }
@@ -1075,9 +1076,9 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
       const filtered = currentLikes.filter((l: any) => {
         const id =
           typeof l === "string" ? l : String(l?._id || l?.$oid || "");
-        return id !== activeChapterId;
+        return id !== targetChapterId;
       });
-      const nextLikes = nextLiked ? [...filtered, activeChapterId] : filtered;
+      const nextLikes = nextLiked ? [...filtered, targetChapterId] : filtered;
       updateUser({ likes: nextLikes as any });
     }
 
