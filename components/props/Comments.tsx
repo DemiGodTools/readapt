@@ -64,8 +64,7 @@ const HOLD_DURATION_MS = 550;
 const CONFIRM_SHEET_HEIGHT = 280;
 const MAX_CACHED_COMMENTS = 30;
 const MAX_CACHED_THREADS = 20;
-const SEND_COOLDOWN_MS = 1000;
-const POSTING_VISUAL_CAP_MS = 1800; // Max 1.8s "Posting..." before flipping to "Just now"
+const SEND_COOLDOWN_MS = 600;
 const SHIMMER_HARD_CAP_MS = 9500; // Allow cold starts to settle without flashing false error early
 
 // Pure Dark Palette (Matches original dark Comments drawer)
@@ -110,15 +109,6 @@ const enqueueThreadMutation = (
 const addPendingPost = (cacheKey: string, comment: Comment) => {
   const list = pendingPostsMap.get(cacheKey) || [];
   pendingPostsMap.set(cacheKey, [comment, ...list.filter((c) => c._id !== comment._id)]);
-};
-
-const updatePendingPostVisual = (cacheKey: string, tempId: string) => {
-  const list = pendingPostsMap.get(cacheKey);
-  if (!list) return;
-  pendingPostsMap.set(
-    cacheKey,
-    list.map((c) => (c._id === tempId ? { ...c, isPosting: false } : c))
-  );
 };
 
 const removePendingPost = (cacheKey: string, tempId: string) => {
@@ -1550,7 +1540,7 @@ const CommentsDrawer = ({
     ]
   );
 
-  // Instant optimistic POST with 1.8s max "Posting..." cap & background sync
+  // 0ms Instagram/YouTube-style instant optimistic POST with background sync
   const handleSend = useCallback(
     async (submittedText: string) => {
       const now = Date.now();
@@ -1588,7 +1578,7 @@ const CommentsDrawer = ({
       const optimisticComment: Comment = {
         _id: tempId,
         clientRequestId,
-        isPosting: true,
+        isPosting: false,
         by: {
           _id: user?._id || "temp_user",
           name: user?.name || "You",
@@ -1612,7 +1602,7 @@ const CommentsDrawer = ({
       updateTotalCount(totalCountRef.current + 1);
       triggerHaptic(10);
 
-      void enqueueThreadMutation(cacheKey, async () => {
+      void (async () => {
         try {
           if (cancelledTempIds.has(tempId)) {
             cancelledTempIds.delete(tempId);
@@ -1627,7 +1617,7 @@ const CommentsDrawer = ({
             qna: isQuestion ? 1 : 0,
             clientRequestId,
           };
-          const requestConfig = { headers, timeout: 10000 };
+          const requestConfig = { headers, timeout: 12000 };
 
           const postCommentOnce = async () => {
             try {
@@ -1652,7 +1642,7 @@ const CommentsDrawer = ({
             const status = firstErr?.response?.status;
             const isTransient =
               !firstErr?.isOfflineBlocked &&
-              (!status || firstErr?.code === "ECONNABORTED");
+              (!status || status >= 500 || firstErr?.code === "ECONNABORTED");
             if (!isTransient) throw firstErr;
             // Safe idempotent retry using the same clientRequestId
             res = await postCommentOnce();
@@ -1777,7 +1767,7 @@ const CommentsDrawer = ({
             }
           }
         }
-      });
+      })();
     },
     [
       isConnected,
