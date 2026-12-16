@@ -17,8 +17,10 @@ import { api, setApiUserEmail, setApiAccessToken } from "../../lib/api";
 import {
   hydrateRecentReadsFromUser,
   resetUserStorageCache,
+  clearUserRecentReadsStorage,
   flushOfflineProgressQueue,
 } from "../../lib/userStorage";
+import { resetSyncEngine } from "../../lib/syncEngine";
 import { resetDownloadsMemoryCache } from "../../lib/downloadManager";
 import { useNetworkStatus } from "../../hooks/useNetwork";
 import { useGlobalAudioActions } from "../../hooks/useGlobalAudio";
@@ -312,7 +314,8 @@ export const DataProvider = ({ children }: { children: ReactNode }) => {
       await AsyncStorage.removeItem("accessToken").catch(() => {});
       await AsyncStorage.removeItem(USER_CACHE_KEY).catch(() => {});
       await AsyncStorage.removeItem("cached_feed_data").catch(() => {});
-      await AsyncStorage.removeItem("recentReads").catch(() => {});
+      await clearUserRecentReadsStorage((user as any)?._id || (user as any)?.userId).catch(() => {});
+      await resetSyncEngine().catch(() => {});
     } catch {}
 
     setUser(null);

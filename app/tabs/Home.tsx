@@ -14,6 +14,13 @@ import {
   Pressable,
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { LinearGradient } from "expo-linear-gradient";
+import {
+  useFonts,
+  Poppins_400Regular,
+  Poppins_500Medium,
+  Poppins_600SemiBold,
+} from "@expo-google-fonts/poppins";
 import * as Haptics from "expo-haptics";
 import { useNavigation, useFocusEffect } from "@react-navigation/native";
 import { NativeStackNavigationProp } from "@react-navigation/native-stack";
@@ -252,11 +259,17 @@ function SkellyCrousel() {
   );
 }
 
-const HeroGradientTitle = ({ text }: { text: string }) => {
+const HeroGradientTitle = ({
+  text,
+  fontsLoaded,
+}: {
+  text: string;
+  fontsLoaded: boolean;
+}) => {
   const { width: winWidth } = useWindowDimensions();
   const isCompact = winWidth < 360;
-  const fontSize = isCompact ? 22 : 25;
-  const lineHeight = isCompact ? 30 : 34;
+  const fontSize = isCompact ? 23 : 26;
+  const lineHeight = isCompact ? 31 : 35;
   const availableWidth = Math.max(220, winWidth - 52);
   const maxCharsPerLine = Math.max(
     14,
@@ -266,11 +279,13 @@ const HeroGradientTitle = ({ text }: { text: string }) => {
   const displayText = (text || "Good to see you again.").trim();
   const hasIndic = /[\u0900-\u097F]/.test(displayText);
 
-  const fontFamily = Platform.select({
-    ios: "System",
-    android: "sans-serif-medium",
-    default: "System",
-  });
+  const fontFamily = fontsLoaded
+    ? "Poppins_600SemiBold"
+    : Platform.select({
+        ios: "System",
+        android: "sans-serif-medium",
+        default: "System",
+      });
 
   if (hasIndic) {
     return (
@@ -282,9 +297,9 @@ const HeroGradientTitle = ({ text }: { text: string }) => {
             lineHeight: Math.round(fontSize * 1.48),
             fontWeight: "600",
             color: "#E2E8F0",
-            textShadowColor: "rgba(148, 163, 184, 0.35)",
+            textShadowColor: "rgba(226, 232, 240, 0.28)",
             textShadowOffset: { width: 0, height: 1 },
-            textShadowRadius: 4,
+            textShadowRadius: 6,
           }}
         >
           {displayText}
@@ -319,13 +334,14 @@ const HeroGradientTitle = ({ text }: { text: string }) => {
             id="thoughtTitleGrad"
             x1="0%"
             y1="0%"
-            x2="0%"
-            y2="100%"
+            x2="92%"
+            y2="88%"
           >
-            <Stop offset="0%" stopColor="#FFFFFF" stopOpacity={1} />
-            <Stop offset="35%" stopColor="#E2E8F0" stopOpacity={1} />
-            <Stop offset="68%" stopColor="#CBD5E1" stopOpacity={1} />
-            <Stop offset="100%" stopColor="#94A3B8" stopOpacity={1} />
+            <Stop offset="0%" stopColor="#CBD5E1" stopOpacity={1} />
+            <Stop offset="24%" stopColor="#FFFFFF" stopOpacity={1} />
+            <Stop offset="50%" stopColor="#E2E8F0" stopOpacity={1} />
+            <Stop offset="76%" stopColor="#94A3B8" stopOpacity={1} />
+            <Stop offset="100%" stopColor="#E5E7EB" stopOpacity={1} />
           </SvgGradient>
         </Defs>
         {lines.map((line, idx) => (
@@ -334,8 +350,8 @@ const HeroGradientTitle = ({ text }: { text: string }) => {
             fill="url(#thoughtTitleGrad)"
             fontFamily={fontFamily}
             fontSize={fontSize}
-            fontWeight="600"
-            letterSpacing={-0.3}
+            fontWeight={fontsLoaded ? "normal" : "600"}
+            letterSpacing={-0.4}
             x="1"
             y={lineHeight * idx + fontSize + 2}
           >
@@ -348,6 +364,11 @@ const HeroGradientTitle = ({ text }: { text: string }) => {
 };
 
 const HomeScreen = () => {
+  const [fontsLoaded] = useFonts({
+    Poppins_400Regular,
+    Poppins_500Medium,
+    Poppins_600SemiBold,
+  });
   const insets = useSafeAreaInsets();
   const topNavHeight = 70 + insets.top;
   const { accessToken } = useAuth();
@@ -376,6 +397,7 @@ const HomeScreen = () => {
     at: 0,
   });
   const lastFeedFetchRef = useRef(0);
+  const lastThoughtTapRef = useRef(0);
 
   const navigation =
     useNavigation<NativeStackNavigationProp<RootStackParamList>>();
@@ -395,6 +417,7 @@ const HomeScreen = () => {
 
   const handleThoughtLongPress = useCallback(
     (e: any) => {
+      lastThoughtTapRef.current = 0;
       if (thoughtDockOpen) return;
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
       const pageX = e?.nativeEvent?.pageX ?? 120;
@@ -415,6 +438,22 @@ const HomeScreen = () => {
     setSelectedThoughtEmoji(emoji);
     setThoughtBurstKey((k) => k + 1);
   }, []);
+
+  const handleThoughtPress = useCallback(() => {
+    if (thoughtDockOpen) {
+      lastThoughtTapRef.current = 0;
+      setThoughtDockOpen(false);
+      return;
+    }
+    const now = Date.now();
+    if (now - lastThoughtTapRef.current <= 300) {
+      lastThoughtTapRef.current = 0;
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+      handleSelectThoughtEmoji("🔥");
+    } else {
+      lastThoughtTapRef.current = now;
+    }
+  }, [thoughtDockOpen, handleSelectThoughtEmoji]);
 
   const joinedSeriesId = useMemo(
     () => getJoinedSeriesId((user as any)?.joinedSeries),
@@ -589,8 +628,11 @@ const HomeScreen = () => {
     }
   }, [accessToken]);
 
+  const isHomeFocusedRef = useRef(true);
+
   useFocusEffect(
     useCallback(() => {
+      isHomeFocusedRef.current = true;
       loadRecentReads();
       refreshStreak();
       if (!feedData || Date.now() - lastFeedFetchRef.current > 15000) {
@@ -607,6 +649,7 @@ const HomeScreen = () => {
       });
       return () => {
         isMounted = false;
+        isHomeFocusedRef.current = false;
       };
     }, [loadRecentReads, refreshStreak, streak, feedData, fetchFeed])
   );
@@ -633,7 +676,9 @@ const HomeScreen = () => {
 
   useEffect(() => {
     const sub = DeviceEventEmitter.addListener("RECENT_READS_UPDATED", () => {
-      loadRecentReads();
+      if (isHomeFocusedRef.current) {
+        loadRecentReads();
+      }
     });
     return () => sub.remove();
   }, [loadRecentReads]);
@@ -1011,6 +1056,18 @@ const HomeScreen = () => {
       onLayout={handleRootLayout}
       style={styles.container}
     >
+      {/* Ambient Top Teal Gradient Drop (Starts at y=0 behind TopNav for seamless blending) */}
+      <LinearGradient
+        colors={[
+          "rgba(0, 210, 180, 0.16)",
+          "rgba(0, 210, 180, 0.06)",
+          "rgba(9, 3, 20, 0)",
+        ]}
+        locations={[0, 0.48, 1]}
+        style={[styles.ambientTopGlow, { height: topNavHeight + 230 }]}
+        pointerEvents="none"
+      />
+
       <ScrollView
         showsVerticalScrollIndicator={false}
         onScrollBeginDrag={thoughtDockOpen ? handleCloseThoughtDock : undefined}
@@ -1025,15 +1082,21 @@ const HomeScreen = () => {
           <Pressable
             delayLongPress={250}
             onLongPress={handleThoughtLongPress}
-            onPress={thoughtDockOpen ? handleCloseThoughtDock : undefined}
+            onPress={handleThoughtPress}
             style={{ borderRadius: 12 }}
           >
             <View style={styles.heroTopRow}>
               <HeroGradientTitle
                 text={feedData?.thought?.title || "Good to see you again."}
+                fontsLoaded={fontsLoaded}
               />
             </View>
-            <Text style={styles.heroSubtitle}>
+            <Text
+              style={[
+                styles.heroSubtitle,
+                fontsLoaded && { fontFamily: "Poppins_400Regular" },
+              ]}
+            >
               {feedData?.thought?.desc ||
                 "Discover stories that matter. Continue where you left off."}
             </Text>
@@ -1372,6 +1435,12 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: pallete.bgmain,
   },
+  ambientTopGlow: {
+    position: "absolute",
+    top: 0,
+    left: 0,
+    right: 0,
+  },
   hero: {
     paddingHorizontal: 24,
     marginTop: 0,
@@ -1384,10 +1453,11 @@ const styles = StyleSheet.create({
     gap: 12,
   },
   heroSubtitle: {
-    marginTop: 10,
-    fontSize: 15,
-    lineHeight: 24,
-    color: "#9ca3af",
+    marginTop: 8,
+    fontSize: 14.5,
+    lineHeight: 23,
+    letterSpacing: 0.15,
+    color: "#A3B1C6",
     maxWidth: "95%",
   },
   sectionHeader: {

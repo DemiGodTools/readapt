@@ -212,6 +212,23 @@ export const flushSync = async (): Promise<boolean> => {
 /** Reads the buffered seconds (used only for diagnostics). */
 export const getPendingSyncSeconds = (): number => Math.max(0, Math.round(pendingSeconds));
 
+/** Clears in-memory and persisted sync buffers on logout to prevent cross-account data leaks. */
+export const resetSyncEngine = async (): Promise<void> => {
+  if (flushTimer) {
+    clearTimeout(flushTimer);
+    flushTimer = null;
+  }
+  pendingSeconds = 0;
+  pendingProgress = {};
+  hydrated = false;
+  hydratePromise = null;
+  await Promise.all([
+    AsyncStorage.removeItem(PENDING_SECONDS_KEY).catch(() => {}),
+    AsyncStorage.removeItem(PENDING_PROGRESS_KEY).catch(() => {}),
+    AsyncStorage.removeItem(LEGACY_OFFLINE_SECONDS_KEY).catch(() => {}),
+  ]);
+};
+
 // Flush when the app goes to the background so reading time is not lost on kill.
 // A short delay lets other listeners queue their final seconds first.
 try {

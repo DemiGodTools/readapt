@@ -9,10 +9,9 @@ import Contentprogress from "../../../components/props/ContentProgress";
 import pallete from "../../../lib/Colors";
 import { useFocusEffect } from "@react-navigation/native";
 
-interface IRecentReadSection {
-  date: string;
-  data: IRecentRead[];
-}
+type RecentReadRow =
+  | { kind: "header"; key: string; date: string }
+  | { kind: "item"; key: string; read: IRecentRead };
 import { NativeStackScreenProps } from "@react-navigation/native-stack";
 import { RootStackParamList } from "../../../components/nav/MainNavigation";
 import { Circle, G, Mask, Path, Rect, Svg } from "react-native-svg";
@@ -57,7 +56,7 @@ const RecentReads = ({ route, navigation }: Props) => {
   const { accessToken } = useAuth();
   const { showToast } = useToast();
   const { user } = useUser();
-  const [recentReads, setRecentReads] = useState<IRecentReadSection[] | null>(null);
+  const [recentReads, setRecentReads] = useState<RecentReadRow[] | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const insets = useSafeAreaInsets();
 
@@ -70,35 +69,35 @@ const RecentReads = ({ route, navigation }: Props) => {
         return;
       }
 
-      // Sort strictly by timestamp descending (newest read first)
+      // Deduplicate by chapter ID and sort strictly by timestamp descending (newest first)
+      const seenIds = new Set<string>();
       const sorted = [...reads]
-        .filter((r) => r && r.content && (r.content._id || (r.content as any).id))
         .sort((a, b) => {
           const tA = new Date(a.readAt || 0).getTime();
           const tB = new Date(b.readAt || 0).getTime();
           return tB - tA;
+        })
+        .filter((r) => {
+          const id = String(r?.content?._id || (r?.content as any)?.id || "");
+          if (!id || seenIds.has(id)) return false;
+          seenIds.add(id);
+          return true;
         });
 
-      // Group into ordered sections by date descending
-      const sectionMap = new Map<string, IRecentRead[]>();
+      // Flatten into virtualized FlatList rows (section header + item cards with stable IDs)
+      const rows: RecentReadRow[] = [];
+      let lastHeader = "";
       for (const item of sorted) {
         const header = formatDateHeader(item.readAt);
-        const existing = sectionMap.get(header);
-        if (existing) {
-          existing.push(item);
-        } else {
-          sectionMap.set(header, [item]);
+        if (header !== lastHeader) {
+          rows.push({ kind: "header", key: `hdr_${header}`, date: header });
+          lastHeader = header;
         }
+        const readId = String(item.content?._id || (item.content as any)?.id);
+        rows.push({ kind: "item", key: readId, read: item });
       }
 
-      const sections: IRecentReadSection[] = Array.from(sectionMap.entries()).map(
-        ([date, data]) => ({
-          date,
-          data,
-        })
-      );
-
-      setRecentReads(sections);
+      setRecentReads(rows);
     } catch (error) {
       console.error("Error fetching recent reads:", error);
     } finally {
@@ -106,14 +105,10 @@ const RecentReads = ({ route, navigation }: Props) => {
     }
   }, [user?._id, user?.userId]);
 
-  useEffect(() => {
-    loadRecentReads();
-  }, [loadRecentReads, accessToken]);
-
   useFocusEffect(
     useCallback(() => {
-      loadRecentReads();
-    }, [loadRecentReads])
+      void loadRecentReads();
+    }, [loadRecentReads, accessToken])
   );
 
   useEffect(() => {
@@ -127,30 +122,34 @@ const RecentReads = ({ route, navigation }: Props) => {
     loadRecentReads(true);
   }, [loadRecentReads]);
 
-  const renderContentCard = ({ item }: { item: IRecentReadSection }) => (
-    <View style={styles.sectionItem} key={item.date}>
-      <Text style={styles.date}>{item.date}</Text>
+  const renderContentCard = useCallback(({ item }: { item: RecentReadRow }) => {
+    if (item.kind === "header") {
+      return (
+        <View style={styles.sectionHeaderWrap}>
+          <Text style={styles.date}>{item.date}</Text>
+        </View>
+      );
+    }
+    const read: any = item.read;
+    return (
+      <View style={styles.sectionItem}>
+        <Contentprogress
+          id={read.content?._id || read.content?.id}
+          cover={read.content?.cover}
+          title={read.content?.title}
+          readtill={read.readtill}
+          total={read.total}
+          type={read.content?.type}
+          media={read.content?.media}
+          author={read.content?.author}
+          learWidth={(width / 100) * 90}
+          series={read.content?.series}
+        />
+      </View>
+    );
+  }, []);
 
-      {Array.isArray(item?.data) && item.data.map((read: any, idx: number) => {
-        const readId = String(read.content?._id || read.content?.id || "item");
-        return (
-          <Contentprogress
-            key={`${readId}_${idx}`}
-            id={read.content?._id || read.content?.id}
-            cover={read.content?.cover}
-            title={read.content?.title}
-            readtill={read.readtill}
-            total={read.total}
-            type={read.content?.type}
-            media={read.content?.media}
-            author={read.content?.author}
-            learWidth={(width / 100) * 90}
-            series={read.content?.series}
-          />
-        );
-      })}
-    </View>
-  );
+  const keyExtractor = useCallback((item: RecentReadRow) => item.key, []);
 
   const navHeaderPadding = Math.max(insets.top + 55, 75);
 
@@ -158,8 +157,12 @@ const RecentReads = ({ route, navigation }: Props) => {
     <View style={[styles.container, { paddingTop: navHeaderPadding, paddingBottom: insets.bottom }]}>
       <FlatList
         data={recentReads}
-        keyExtractor={(item) => item.date}
+        keyExtractor={keyExtractor}
         renderItem={renderContentCard}
+        removeClippedSubviews={true}
+        initialNumToRender={10}
+        maxToRenderPerBatch={10}
+        windowSize={7}
         numColumns={1}
         scrollEnabled={true}
         refreshControl={
@@ -237,8 +240,12 @@ const styles = StyleSheet.create({
     alignItems: "center",
     paddingBottom: 30,
   },
+  sectionHeaderWrap: {
+    width: "100%",
+    alignItems: "center",
+  },
   sectionItem: {
-    marginBottom: 10,
+    marginBottom: 4,
     width: "100%",
     alignItems: "center",
   },

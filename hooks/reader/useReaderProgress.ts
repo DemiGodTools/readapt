@@ -57,7 +57,9 @@ export const useReaderProgress = ({
         }
         const recentReads = await getRecentReads(userId);
         const existingItem = recentReads.find(
-          (item) => item?.content?._id === activeChapterId
+          (item) =>
+            String(item?.content?._id || (item?.content as any)?.id || item?.content) ===
+            activeChapterId
         );
         const existingTotal = existingItem
           ? parseInt(String(existingItem.total || 0), 10)
@@ -78,28 +80,45 @@ export const useReaderProgress = ({
         }
         if (resolvedTotal < targetPage) resolvedTotal = targetPage;
 
-        const activeQuestionsList =
-          questions && questions.length > 0
-            ? questions
-            : Array.isArray(book?.questions) && book.questions.length > 0
-              ? book.questions
-              : [];
+        // Lean metadata only — strip heavy lyrics/transcript/questions/toc to avoid AsyncStorage freezes
+        const categoryMeta =
+          book?.category && typeof book.category === "object"
+            ? { _id: book.category._id, name: book.category.name }
+            : book?.category || "";
+        const seriesMeta =
+          book?.series && typeof book.series === "object"
+            ? {
+                _id: (book.series as any)._id,
+                title: (book.series as any).title,
+                type: (book.series as any).type,
+                cover: (book.series as any).cover,
+              }
+            : book?.series || undefined;
 
         const updatedBookContent: any = {
-          ...book,
           _id: activeChapterId,
-          questions: activeQuestionsList,
+          title: book?.title || "",
+          author: book?.author || "",
+          cover: book?.cover || "",
+          type: book?.type || "pdf",
+          for: book?.for ?? 0,
+          media: (book as any)?.media || "",
+          streamUrl: (book as any)?.streamUrl || "",
           total: resolvedTotal,
+          duration: (book as any)?.duration || 0,
           comments: Array.isArray(book?.comments)
             ? book.comments.length
             : typeof book?.comments === "number"
               ? book.comments
               : 0,
-          category: book?.category?.name || book?.category?._id || "",
+          category: categoryMeta,
+          ...(seriesMeta ? { series: seriesMeta } : {}),
         };
 
         const filtered = recentReads.filter(
-          (item) => item?.content?._id !== activeChapterId
+          (item) =>
+            String(item?.content?._id || (item?.content as any)?.id || item?.content) !==
+            activeChapterId
         );
         filtered.unshift({
           content: updatedBookContent,

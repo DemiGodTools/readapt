@@ -26,9 +26,29 @@ const MIN_CLOUD_SYNC_INTERVAL_MS = 15000; // Throttle MongoDB writes to at most 
  */
 let cachedResolvedUserId: string | null = null;
 
+const RECENT_READS_LIMIT = 20;
+
 export const resetUserStorageCache = () => {
   cachedResolvedUserId = null;
   ramRecentReadsCache.clear();
+  pendingSyncMap.forEach((entry) => {
+    if (entry.timer) clearTimeout(entry.timer);
+  });
+  pendingSyncMap.clear();
+};
+
+export const clearUserRecentReadsStorage = async (userId?: string): Promise<void> => {
+  const keysToRemove = new Set<string>([
+    "recentReads",
+    getRecentReadsKey("guest"),
+    OFFLINE_PROGRESS_QUEUE_KEY,
+  ]);
+  if (userId) keysToRemove.add(getRecentReadsKey(userId));
+  if (cachedResolvedUserId) keysToRemove.add(getRecentReadsKey(cachedResolvedUserId));
+  resetUserStorageCache();
+  await Promise.all(
+    Array.from(keysToRemove).map((k) => AsyncStorage.removeItem(k).catch(() => {}))
+  );
 };
 
 const getEntryId = (item: any): string => {
@@ -81,7 +101,7 @@ const mergeRecentReadsPreservingNewer = (
 
   return Array.from(merged.values())
     .sort((a, b) => getEntryTimestamp(b) - getEntryTimestamp(a))
-    .slice(0, 10);
+    .slice(0, RECENT_READS_LIMIT);
 };
 
 /**
@@ -195,13 +215,14 @@ export const getRecentReads = async (userId?: string, forceSync = false): Promis
         const res = await api.get("/recent-reads", { timeout: 7000 });
         if (res.data?.success && Array.isArray(res.data?.data)) {
           const serverReads: IRecentRead[] = res.data.data;
-          if (serverReads.length > 0) {
-            const queuedMap = await readOfflineQueueMap();
-            const mergedList = mergeRecentReadsPreservingNewer(serverReads, localReads, queuedMap);
-            ramRecentReadsCache.set(key, mergedList);
-            await AsyncStorage.setItem(key, JSON.stringify(mergedList)).catch(() => {});
-            return mergedList;
-          }
+          const queuedMap = await readOfflineQueueMap();
+          const mergedList =
+            serverReads.length > 0
+              ? mergeRecentReadsPreservingNewer(serverReads, localReads, queuedMap)
+              : localReads.filter((item) => Boolean(queuedMap[getEntryId(item)]));
+          ramRecentReadsCache.set(key, mergedList);
+          await AsyncStorage.setItem(key, JSON.stringify(mergedList)).catch(() => {});
+          return mergedList;
         }
       } catch {}
 
@@ -217,6 +238,38 @@ export const getRecentReads = async (userId?: string, forceSync = false): Promis
     console.warn("Failed to load user recent reads:", error);
     return [];
   }
+};
+
+/**
+ * Local-only (0ms RAM -> AsyncStorage fallback) lookup for a chapter's saved position.
+ * Never blocks on a network /recent-reads fetch so audio playback starts immediately.
+ */
+export const getChapterProgressLocal = async (
+  chapterId: string,
+  userId?: string
+): Promise<number> => {
+  const id = String(chapterId || "").trim();
+  if (!id) return 0;
+  try {
+    const key = getRecentReadsKey(userId);
+    const ram = ramRecentReadsCache.get(key);
+    if (ram && ram.length > 0) {
+      const hit = ram.find((r) => getEntryId(r) === id);
+      const parsed = hit ? parseInt(String(hit.readtill || "0"), 10) : 0;
+      return !isNaN(parsed) && parsed > 0 ? parsed : 0;
+    }
+    const raw = await AsyncStorage.getItem(key);
+    if (raw) {
+      const parsedList = JSON.parse(raw);
+      if (Array.isArray(parsedList) && parsedList.length > 0) {
+        ramRecentReadsCache.set(key, parsedList);
+        const hit = parsedList.find((r: IRecentRead) => getEntryId(r) === id);
+        const parsed = hit ? parseInt(String(hit.readtill || "0"), 10) : 0;
+        return !isNaN(parsed) && parsed > 0 ? parsed : 0;
+      }
+    }
+  } catch {}
+  return 0;
 };
 
 /**
@@ -245,10 +298,17 @@ export const savePlaybackProgress = async (
       } catch {}
     }
     const idx = reads.findIndex((item) => getEntryId(item) === id);
-    // The reader screen creates the entry with full metadata. Do not invent one here.
-    if (idx < 0) return;
-
     const total = Math.max(0, Math.floor(Number(totalSeconds) || 0));
+
+    // Even if local list doesn't have metadata (e.g. deep-link / mini-player),
+    // still queue server progress so playback position is not lost.
+    if (idx < 0) {
+      if (resolvedUid !== "guest") {
+        void queueChapterProgress(id, String(pos), total > 0 ? String(total) : "1");
+      }
+      return;
+    }
+
     const next = reads.slice();
     next[idx] = {
       ...next[idx],
@@ -358,19 +418,20 @@ export const saveRecentReads = async (
   try {
     const resolvedUid = await resolveCanonicalUserId(userId);
     const key = getRecentReadsKey(resolvedUid);
+    const cappedReads = Array.isArray(reads) ? reads.slice(0, RECENT_READS_LIMIT) : [];
 
     // 1. Instant RAM Cache Update
-    ramRecentReadsCache.set(key, reads);
+    ramRecentReadsCache.set(key, cappedReads);
 
     // 2. Fast Asynchronous Storage Persistence
-    AsyncStorage.setItem(key, JSON.stringify(reads)).catch(() => {});
+    AsyncStorage.setItem(key, JSON.stringify(cappedReads)).catch(() => {});
 
     // 3. Emit local real-time event for UI listeners
-    DeviceEventEmitter.emit("RECENT_READS_UPDATED", reads);
+    DeviceEventEmitter.emit("RECENT_READS_UPDATED", cappedReads);
 
     // 4. Smart Throttled Cross-Device Cloud Sync
-    if (resolvedUid !== "guest" && reads.length > 0) {
-      const latest = reads[0];
+    if (resolvedUid !== "guest" && cappedReads.length > 0) {
+      const latest = cappedReads[0];
       const rawCId = latest?.content?._id || (latest?.content as any)?.id || latest?.content;
       const chapterId = rawCId ? String(rawCId) : "";
 
