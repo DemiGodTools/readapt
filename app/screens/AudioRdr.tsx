@@ -286,6 +286,7 @@ const {
   }, [user]);
   const { isConnected } = useNetworkStatus();
   const [showCompletionModal, setShowCompletionModal] = useState(false);
+  const [completionReviewOnly, setCompletionReviewOnly] = useState(false);
   const [userAnswersMap, setUserAnswersMap] = useState<Record<string, { selectedIndex: number; isCorrect: boolean }>>({});
 
   useEffect(() => {
@@ -1720,7 +1721,10 @@ const {
             return next;
           });
         }}
-        onOpenCompletionModal={() => setShowCompletionModal(true)}
+        onOpenCompletionModal={(reviewOnly) => {
+          setCompletionReviewOnly(Boolean(reviewOnly));
+          setShowCompletionModal(true);
+        }}
         resolvedChapterId={String(
           (book as any)?._id || chapterId || (currentTrack ? getTrackId(currentTrack) : "") || ""
         ).trim()}
@@ -1740,9 +1744,12 @@ const {
 
       <LevelCompletionModal
         visible={showCompletionModal}
+        reviewOnly={completionReviewOnly}
         onClose={() => {
           setShowCompletionModal(false);
-          setShowQnaModal(false);
+          if (!completionReviewOnly) {
+            setShowQnaModal(false);
+          }
         }}
         onNextLevel={() => {
           setShowCompletionModal(false);

@@ -8,7 +8,8 @@ import {
   Animated,
   Easing,
 } from "react-native";
-import Svg, { Path, Line, Polyline } from "react-native-svg";
+import { MaterialIcons } from "@expo/vector-icons";
+import Svg, { Path } from "react-native-svg";
 import useAuth from "../../hooks/useAuth";
 import pallete from "../../lib/Colors";
 import { IQuestion } from "../../types/Question";
@@ -31,6 +32,8 @@ const OPTION_LABELS = ["A", "B", "C", "D", "E", "F"];
 
 const QuestionCard = ({
   question: rawQuestion,
+  index,
+  total,
   qnaCommentCount = 0,
   initialAnswer,
   onAttempted,
@@ -146,11 +149,55 @@ const QuestionCard = ({
     if (isSelected && !isCorrect) return [styles.optionBox, styles.optionBoxFalse];
     if (!isSelected && isRightAnswer) return [styles.optionBox, styles.optionBoxTrue];
 
-    return [styles.optionBox, { opacity: 0.4 }];
+    return [styles.optionBox, { opacity: 0.42 }];
   };
+
+  const formattedCommentCount =
+    qnaCommentCount > 0
+      ? qnaCommentCount >= 1000
+        ? `${(qnaCommentCount / 1000).toFixed(1)}k`
+        : String(qnaCommentCount)
+      : "0";
 
   return (
     <View style={styles.pollBox}>
+      {typeof index === "number" ? (
+        <View style={styles.cardMetaRow}>
+          <View style={styles.questionIndexPill}>
+            <Text style={styles.questionIndexText}>
+              Q{index + 1}
+            </Text>
+          </View>
+
+          {selectedIndex !== null ? (
+            <View
+              style={[
+                styles.statusBadgePill,
+                {
+                  backgroundColor: isCorrect
+                    ? "rgba(16, 185, 129, 0.14)"
+                    : "rgba(239, 68, 68, 0.14)",
+                },
+              ]}
+            >
+              <MaterialIcons
+                name={isCorrect ? "check-circle" : "cancel"}
+                size={13}
+                color={isCorrect ? "#34D399" : "#FB7185"}
+              />
+              <Text
+                style={[
+                  styles.statusBadgeText,
+                  { color: isCorrect ? "#34D399" : "#FB7185" },
+                ]}
+              >
+                {isCorrect ? "Correct" : "Incorrect"}
+              </Text>
+            </View>
+          ) : null}
+        </View>
+      ) : null}
+
       <Text style={styles.pollQuestion}>
         {question.question || "What is your answer?"}
       </Text>
@@ -159,44 +206,62 @@ const QuestionCard = ({
         {safeOptions.map((opt, optIdx) => {
           const isSelected = selectedIndex === optIdx;
           const isRight = optIdx === Number(question.correct);
-          const showIcon = selectedIndex !== null && (isSelected || isRight);
-          let iconColor = "#9ca3af";
-          if (showIcon) iconColor = isRight ? "#34d399" : "#fb7185";
+          const showResult = selectedIndex !== null && (isSelected || isRight);
+          const accentColor = isRight ? "#34D399" : "#FB7185";
+          const badgeBg = isRight
+            ? "rgba(16, 185, 129, 0.16)"
+            : "rgba(239, 68, 68, 0.16)";
 
           return (
             <TouchableOpacity
               key={`opt_${optIdx}`}
               disabled={selectedIndex !== null}
               onPress={() => handleSelect(optIdx)}
-              activeOpacity={0.7}
-              style={getOptionStyle(optIdx)}>
+              activeOpacity={0.75}
+              style={getOptionStyle(optIdx)}
+            >
               <View style={styles.optionContentRow}>
                 <View
                   style={[
-                    styles.radioOuter,
-                    showIcon && { borderColor: iconColor, backgroundColor: "transparent" },
-                  ]}>
-                  {showIcon ? (
-                    isRight ? (
-                      <Svg width={14} height={14} viewBox="0 0 24 24" fill="none" stroke={iconColor} strokeWidth="3" strokeLinecap="round" strokeLinejoin="round">
-                        <Polyline points="20 6 9 17 4 12" />
-                      </Svg>
-                    ) : (
-                      <Svg width={14} height={14} viewBox="0 0 24 24" fill="none" stroke={iconColor} strokeWidth="3" strokeLinecap="round" strokeLinejoin="round">
-                        <Line x1="18" y1="6" x2="6" y2="18" />
-                        <Line x1="6" y1="6" x2="18" y2="18" />
-                      </Svg>
-                    )
-                  ) : null}
+                    styles.letterCircle,
+                    showResult && {
+                      backgroundColor: badgeBg,
+                      borderColor: isRight
+                        ? "rgba(52, 211, 153, 0.45)"
+                        : "rgba(251, 113, 133, 0.45)",
+                    },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.letterCircleText,
+                      showResult && { color: accentColor },
+                    ]}
+                  >
+                    {OPTION_LABELS[optIdx] || optIdx + 1}
+                  </Text>
                 </View>
+
                 <Text
                   style={[
                     styles.optionLabel,
-                    selectedIndex === optIdx && { color: "#ffffff", fontWeight: "600" },
-                  ]}>
-                  <Text style={{ fontWeight: "700" }}>{OPTION_LABELS[optIdx]} </Text>
+                    (isSelected || (selectedIndex !== null && isRight)) && {
+                      color: "#F8FAFC",
+                      fontWeight: "600",
+                    },
+                  ]}
+                >
                   {opt}
                 </Text>
+
+                {showResult ? (
+                  <MaterialIcons
+                    name={isRight ? "check-circle" : "cancel"}
+                    size={18}
+                    color={accentColor}
+                    style={styles.optionResultIcon}
+                  />
+                ) : null}
               </View>
             </TouchableOpacity>
           );
@@ -211,24 +276,21 @@ const QuestionCard = ({
               opacity: explanationOpacity,
               transform: [{ translateY: explanationTranslateY }],
             },
-          ]}>
+          ]}
+        >
           <View style={styles.explanationHeaderRow}>
-            {isCorrect ? (
-              <Svg width={16} height={16} viewBox="0 0 24 24" fill="none" stroke="#34d399" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round">
-                <Polyline points="20 6 9 17 4 12" />
-              </Svg>
-            ) : (
-              <Svg width={16} height={16} viewBox="0 0 24 24" fill="none" stroke="#fb7185" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round">
-                <Line x1="18" y1="6" x2="6" y2="18" />
-                <Line x1="6" y1="6" x2="18" y2="18" />
-              </Svg>
-            )}
+            <MaterialIcons
+              name="lightbulb-outline"
+              size={14}
+              color={isCorrect ? "#34D399" : "#94A3B8"}
+            />
             <Text
               style={[
                 styles.explanationLabel,
-                { color: isCorrect ? "#34d399" : "#fb7185" },
-              ]}>
-              {isCorrect ? "Correct Explanation" : "Explanation"}
+                { color: isCorrect ? "#34D399" : "#94A3B8" },
+              ]}
+            >
+              Explanation
             </Text>
           </View>
           <Text style={styles.explanationText}>
@@ -243,20 +305,22 @@ const QuestionCard = ({
 
       <View style={styles.pollFooter}>
         <TouchableOpacity
-          style={styles.pollCommentIcon}
-          hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
+          style={styles.pollCommentBtn}
+          hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
           onPress={onCommentClick}
-          activeOpacity={0.7}>
-          <Svg width={18} height={18} viewBox="0 0 24 24" fill="none" stroke="#9ca3af" strokeWidth="2">
+          activeOpacity={0.75}
+        >
+          <Svg
+            width={18}
+            height={18}
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="#94A3B8"
+            strokeWidth="2"
+          >
             <Path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z" />
           </Svg>
-          <Text style={styles.commentCount}>
-            {qnaCommentCount > 0
-              ? qnaCommentCount >= 1000
-                ? `${(qnaCommentCount / 1000).toFixed(1)}k`
-                : qnaCommentCount
-              : "0"}
-          </Text>
+          <Text style={styles.commentCount}>{formattedCommentCount}</Text>
         </TouchableOpacity>
       </View>
     </View>
@@ -266,90 +330,131 @@ const QuestionCard = ({
 const styles = StyleSheet.create({
   pollBox: {
     width: "100%",
-    backgroundColor: "rgba(22, 24, 28, 0.95)",
+    backgroundColor: "#111625",
     borderWidth: 1,
-    borderColor: "rgba(255, 255, 255, 0.12)",
-    borderRadius: 18,
+    borderColor: "rgba(255, 255, 255, 0.08)",
+    borderRadius: 20,
     padding: 20,
     shadowColor: "#000",
-    shadowOffset: { width: 0, height: 4 },
+    shadowOffset: { width: 0, height: 8 },
     shadowOpacity: 0.35,
-    shadowRadius: 8,
-    elevation: 5,
+    shadowRadius: 16,
+    elevation: 6,
+  },
+  cardMetaRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    marginBottom: 14,
+  },
+  questionIndexPill: {
+    backgroundColor: "rgba(255, 255, 255, 0.06)",
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 999,
+  },
+  questionIndexText: {
+    fontSize: 11.5,
+    fontWeight: "700",
+    color: "#94A3B8",
+    letterSpacing: 0.3,
+  },
+  statusBadgePill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 999,
+  },
+  statusBadgeText: {
+    fontSize: 11.5,
+    fontWeight: "600",
   },
   pollQuestion: {
-    fontSize: 17,
+    fontSize: 16.5,
     fontWeight: "600",
-    lineHeight: 25,
-    color: "#ffffff",
-    marginBottom: 20,
+    lineHeight: 24,
+    color: "#F8FAFC",
+    letterSpacing: -0.15,
+    marginBottom: 18,
   },
   pollOptions: {
-    gap: 12,
+    gap: 10,
   },
   optionBox: {
     flexDirection: "row",
     alignItems: "center",
-    paddingVertical: 14,
-    paddingHorizontal: 16,
-    borderRadius: 12,
-    borderWidth: 1.5,
-    borderColor: "rgba(255, 255, 255, 0.12)",
-    backgroundColor: "rgba(255, 255, 255, 0.04)",
+    paddingVertical: 13,
+    paddingHorizontal: 14,
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: "rgba(255, 255, 255, 0.08)",
+    backgroundColor: "rgba(255, 255, 255, 0.03)",
   },
   optionBoxTrue: {
-    borderColor: "rgba(52, 211, 153, 0.6)",
-    backgroundColor: "rgba(52, 211, 153, 0.12)",
+    borderColor: "rgba(52, 211, 153, 0.45)",
+    backgroundColor: "rgba(16, 185, 129, 0.1)",
   },
   optionBoxFalse: {
-    borderColor: "rgba(251, 113, 133, 0.6)",
-    backgroundColor: "rgba(251, 113, 133, 0.12)",
+    borderColor: "rgba(251, 113, 133, 0.45)",
+    backgroundColor: "rgba(239, 68, 68, 0.1)",
   },
   optionContentRow: {
+    flex: 1,
     flexDirection: "row",
     alignItems: "center",
-    gap: 14,
+    gap: 12,
   },
-  radioOuter: {
-    width: 22,
-    height: 22,
-    borderRadius: 11,
-    borderWidth: 2,
-    borderColor: "rgba(255, 255, 255, 0.3)",
+  letterCircle: {
+    width: 28,
+    height: 28,
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: "rgba(255, 255, 255, 0.12)",
+    backgroundColor: "rgba(255, 255, 255, 0.05)",
     alignItems: "center",
     justifyContent: "center",
-    backgroundColor: "transparent",
+  },
+  letterCircleText: {
+    fontSize: 12,
+    fontWeight: "700",
+    color: "#CBD5E1",
   },
   optionLabel: {
-    fontSize: 15,
-    color: "#e5e7eb",
-    lineHeight: 22,
-    fontWeight: "400",
-    flexShrink: 1,
+    flex: 1,
+    fontSize: 14.5,
+    color: "#CBD5E1",
+    lineHeight: 21,
+    fontWeight: "500",
+  },
+  optionResultIcon: {
+    marginLeft: 4,
   },
   explanationBox: {
-    marginTop: 18,
-    padding: 14,
+    marginTop: 16,
+    padding: 13,
     borderRadius: 12,
-    backgroundColor: "rgba(255, 255, 255, 0.05)",
+    backgroundColor: "rgba(255, 255, 255, 0.035)",
     borderWidth: 1,
-    borderColor: "rgba(255, 255, 255, 0.1)",
+    borderColor: "rgba(255, 255, 255, 0.07)",
   },
   explanationHeaderRow: {
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
-    marginBottom: 6,
+    marginBottom: 5,
   },
   explanationLabel: {
-    fontSize: 13,
+    fontSize: 11,
     fontWeight: "700",
     textTransform: "uppercase",
+    letterSpacing: 0.4,
   },
   explanationText: {
-    fontSize: 14,
-    lineHeight: 22,
-    color: "#d1d5db",
+    fontSize: 13.5,
+    lineHeight: 20,
+    color: "#CBD5E1",
   },
   pollFooter: {
     flexDirection: "row",
@@ -357,19 +462,22 @@ const styles = StyleSheet.create({
     marginTop: 16,
     paddingTop: 12,
     borderTopWidth: 1,
-    borderTopColor: "rgba(255, 255, 255, 0.08)",
+    borderTopColor: "rgba(255, 255, 255, 0.06)",
   },
-  pollCommentIcon: {
+  pollCommentBtn: {
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
-    paddingHorizontal: 10,
+    paddingHorizontal: 12,
     paddingVertical: 6,
-    borderRadius: 50,
+    borderRadius: 999,
+    backgroundColor: "rgba(255, 255, 255, 0.04)",
+    borderWidth: 1,
+    borderColor: "rgba(255, 255, 255, 0.07)",
   },
   commentCount: {
-    fontSize: 14,
-    color: "#9ca3af",
+    fontSize: 12.5,
+    color: "#94A3B8",
     fontWeight: "600",
   },
 });

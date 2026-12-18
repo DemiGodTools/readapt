@@ -15,6 +15,7 @@ import {
   Modal,
   Easing,
   StyleSheet,
+  useWindowDimensions,
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Source } from "react-native-pdf";
@@ -108,6 +109,7 @@ const THEME_CYCLE: CanvasTheme[] = ["light", "dim", "dark"];
 
 const BookReaderScreen = ({ route, navigation }: Props) => {
   const insets = useSafeAreaInsets();
+  const { width: windowWidth, height: windowHeight } = useWindowDimensions();
   const scrollRef = useRef<any>(null);
   const scrollY = useRef(new Animated.Value(MORPH_DISTANCE)).current;
   const currentScrollYRef = useRef(MORPH_DISTANCE);
@@ -170,6 +172,7 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
   const [showQnaPanel, setShowQnaPanel] = useState(false);
   const [solvedIds, setSolvedIds] = useState<Set<string>>(new Set());
   const [showCompletionModal, setShowCompletionModal] = useState(false);
+  const [completionReviewOnly, setCompletionReviewOnly] = useState(false);
   const [userAnswersMap, setUserAnswersMap] = useState<
     Record<string, { selectedIndex: number; isCorrect: boolean }>
   >({});
@@ -256,7 +259,7 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
     removeAllTracks();
   }, [removeAllTracks]);
 
-  const fullHeight = SCREEN_HEIGHT + insets.top + insets.bottom;
+  const fullHeight = windowHeight + insets.top + insets.bottom;
   const cardHeight = fullHeight * CARD_SCALE;
   const targetCenterY =
     CONTAINER_PADDING_TOP +
@@ -287,6 +290,7 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
     downloadPercent,
     deviceRamMb,
     setDeviceRamMb,
+    lowMemoryMode,
     reportFirstPageRendered,
     handleLowMemoryWarning,
     startSessionLoad,
@@ -663,13 +667,15 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
     const isRemote =
       pdfPath.startsWith("http://") || pdfPath.startsWith("https://");
     if (isRemote) {
+      const needsBearer = pdfPath.includes("/api/media/");
       return {
         uri: pdfPath,
         stream: true,
         cache: false,
-        headers: accessToken
-          ? { Authorization: `Bearer ${accessToken}` }
-          : undefined,
+        headers:
+          needsBearer && accessToken
+            ? { Authorization: `Bearer ${accessToken}` }
+            : undefined,
       };
     }
     return {
@@ -862,10 +868,7 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
 
   const handleCollapseReader = useCallback(() => {
     isDraggingScrollRef.current = false;
-    setIsLocked(true);
-    requestAnimationFrame(() => {
-      snapTo(MORPH_DISTANCE);
-    });
+    snapTo(MORPH_DISTANCE);
   }, [snapTo]);
 
   const handleScrollLayout = useCallback(() => {
@@ -1446,6 +1449,7 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
             canvasTheme={canvasTheme}
             dimOpacityShared={dimOpacityShared}
             deviceRamMb={deviceRamMb}
+            lowMemoryMode={lowMemoryMode}
             isScreenCaptured={isScreenCaptured}
             hideExpandBadge={showComments || showDetailsPanel || isTocOpen}
             disableOuterTouches={showComments || showDetailsPanel || isTocOpen}
@@ -1493,7 +1497,7 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
             scrollEventThrottle={16}
             showsVerticalScrollIndicator={false}
           >
-            <View style={styles.falseHeight} />
+            <View style={[styles.falseHeight, { width: windowWidth }]} />
 
             <ReaderMetaSection
               activeChapterId={activeChapterId}
@@ -1689,7 +1693,10 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
                 return next;
               });
             }}
-            onOpenCompletionModal={() => setShowCompletionModal(true)}
+            onOpenCompletionModal={(reviewOnly) => {
+              setCompletionReviewOnly(Boolean(reviewOnly));
+              setShowCompletionModal(true);
+            }}
             resolvedChapterId={String(book?._id || activeChapterId || "").trim()}
             book={book}
             reloadChapter={reloadChapter}
@@ -1713,9 +1720,12 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
 
           <LevelCompletionModal
             visible={showCompletionModal}
+            reviewOnly={completionReviewOnly}
             onClose={() => {
               setShowCompletionModal(false);
-              setShowQnaPanel(false);
+              if (!completionReviewOnly) {
+                setShowQnaPanel(false);
+              }
             }}
             onNextLevel={() => {
               setShowCompletionModal(false);

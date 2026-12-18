@@ -36,9 +36,7 @@ import { checkAndOpenSeriesGateIfBlocked } from "../../lib/seriesAccessGuard";
 import pallete from "../../lib/Colors";
 import BannerSkelly, { BANNER_CARD_WIDTH, BANNER_CARD_HEIGHT } from "./BannerSkelly";
 import CachedImage from "./CachedImage";
-import { createShimmerPlaceholder } from "react-native-shimmer-placeholder";
-
-const Shimmer = createShimmerPlaceholder(LinearGradient);
+import Shimmer from "./Shimmer";
 const { width } = Dimensions.get("window");
 const AnimatedPressable = Animated.createAnimatedComponent(Pressable);
 

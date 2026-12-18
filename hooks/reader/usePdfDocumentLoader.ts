@@ -16,6 +16,7 @@ import {
   normalizeMediaUrl,
   PdfCacheManager,
   purgeLegacyDocumentPdfCaches,
+  stripMediaUrlQuery,
   verifyPdfFileIntegrity,
 } from "../../lib/pdfCacheManager";
 import { IQuestion } from "../../types/Question";
@@ -121,6 +122,7 @@ export const usePdfDocumentLoader = ({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [downloadPercent, setDownloadPercent] = useState<number>(0);
   const [deviceRamMb, setDeviceRamMb] = useState<number | null>(null);
+  const [lowMemoryMode, setLowMemoryMode] = useState<boolean>(false);
   const loadStartAtRef = useRef<number>(Date.now());
   const ttfpLoggedRef = useRef<boolean>(false);
 
@@ -247,8 +249,8 @@ export const usePdfDocumentLoader = ({
             setBook((prev) => ({ ...(prev || {}), ...cleanParsedCh }));
             if (cachedQuestions.length > 0) setQuestions(cachedQuestions);
           }
-          if (parsedCh.media) {
-            storedMediaUrl = normalizeMediaUrl(parsedCh.media);
+          if (parsedCh.streamUrl || parsedCh.media) {
+            storedMediaUrl = normalizeMediaUrl(parsedCh.streamUrl || parsedCh.media);
           }
         }
 
@@ -285,7 +287,10 @@ export const usePdfDocumentLoader = ({
 
         // 3. Stream/download into bounded cache if not yet mounted
         const initialMedia = normalizeMediaUrl(
-          initialBookParam?.media || initialBookParam?.content?.media
+          initialBookParam?.streamUrl ||
+            initialBookParam?.media ||
+            initialBookParam?.content?.streamUrl ||
+            initialBookParam?.content?.media
         );
         const targetUrlToFetch = storedMediaUrl || initialMedia;
 
@@ -348,9 +353,13 @@ export const usePdfDocumentLoader = ({
 
           if (chapter?.data?.data) {
             const freshData: BookPopulated = chapter.data.data;
-            const freshMediaUrl = normalizeMediaUrl(freshData.media);
+            const freshMediaUrl = normalizeMediaUrl(
+              (freshData as any).streamUrl || freshData.media
+            );
             const urlChangedInDb = Boolean(
-              storedMediaUrl && freshMediaUrl && storedMediaUrl !== freshMediaUrl
+              storedMediaUrl &&
+                freshMediaUrl &&
+                stripMediaUrlQuery(storedMediaUrl) !== stripMediaUrlQuery(freshMediaUrl)
             );
 
             if (urlChangedInDb) {
@@ -555,6 +564,7 @@ export const usePdfDocumentLoader = ({
     }
     loadStartAtRef.current = Date.now();
     ttfpLoggedRef.current = false;
+    setLowMemoryMode(false);
     setPdfPathSynced(initialUri);
     setDownloadPercent(0);
     setLoadError(null);
@@ -600,6 +610,17 @@ export const usePdfDocumentLoader = ({
         setPdfPathSynced(null);
 
         if (wasRemoteStream && currentUri && isConnected) {
+          const isExpiredUrl =
+            errStr.includes("403") || errStr.includes("410") || errStr.includes("expired");
+          if (isExpiredUrl) {
+            // Signed CDN URL expired -> clear stale path and fetch a fresh signed URL from API
+            void loadChapterAndPdfFast(
+              activeChapterId,
+              sessionCancelledRef.current,
+              sessionAbortRef.current?.signal
+            );
+            return;
+          }
           // Streaming failed -> fall back cleanly to full verified cache download
           void downloadAndMountPdf(
             activeChapterId,
@@ -629,7 +650,14 @@ export const usePdfDocumentLoader = ({
       setPdfPathSynced(null);
       setLoadError("Unable to open PDF. The file may be unavailable or corrupted.");
     },
-    [activeChapterId, setPdfPathSynced, startSessionLoad]
+    [
+      activeChapterId,
+      isConnected,
+      downloadAndMountPdf,
+      loadChapterAndPdfFast,
+      setPdfPathSynced,
+      startSessionLoad,
+    ]
   );
 
   const reportFirstPageRendered = useCallback(
@@ -654,6 +682,7 @@ export const usePdfDocumentLoader = ({
   );
 
   const handleLowMemoryWarning = useCallback(() => {
+    setLowMemoryMode(true);
     logAnalyticsBreadcrumb(
       `[PDF] Low memory warning chapter=${activeChapterId} ramMb=${deviceRamMb || "unknown"}`
     );
@@ -672,6 +701,7 @@ export const usePdfDocumentLoader = ({
     downloadPercent,
     deviceRamMb,
     setDeviceRamMb,
+    lowMemoryMode,
     reportFirstPageRendered,
     handleLowMemoryWarning,
     startSessionLoad,

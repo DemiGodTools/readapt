@@ -24,7 +24,7 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 import { useFocusEffect, useNavigation } from "@react-navigation/native";
 import { NativeStackNavigationProp } from "@react-navigation/native-stack";
 import Svg, { Path } from "react-native-svg";
-import { createShimmerPlaceholder } from "react-native-shimmer-placeholder";
+import Shimmer from "../../components/props/Shimmer";
 import * as Haptics from "expo-haptics";
 import Animated, {
   useSharedValue,
@@ -46,7 +46,6 @@ import { RootStackParamList } from "../../components/nav/MainNavigation";
 import { useNetworkStatus } from "../../hooks/useNetwork";
 import pallete from "../../lib/Colors";
 
-const Shimmer = createShimmerPlaceholder(LinearGradient);
 const CACHE_KEY = "@cached_categories_tree";
 const GUTTER = 18;
 const MAX_REFRESH_SPINNER_MS = 3500;

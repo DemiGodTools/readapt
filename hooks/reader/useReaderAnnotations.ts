@@ -1,4 +1,5 @@
 import { useState, useRef, useEffect, useCallback, useLayoutEffect } from "react";
+import { useWindowDimensions } from "react-native";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as Haptics from "expo-haptics";
 import {
@@ -8,7 +9,6 @@ import {
   AnnotationTool,
   ChapterAnnotations,
   IS_LOW_END_DEVICE,
-  SCREEN_WIDTH,
 } from "../../types/Reader";
 
 interface UseReaderAnnotationsParams {
@@ -47,6 +47,7 @@ export const useReaderAnnotations = ({
   fullHeight,
   onRequestConfirmClear,
 }: UseReaderAnnotationsParams) => {
+  const { width: windowWidth } = useWindowDimensions();
   const [isAnnotating, setIsAnnotating] = useState(false);
   const [selectedTool, setSelectedTool] = useState<AnnotationTool>("marker");
   const [selectedColor, setSelectedColor] = useState<string>(
@@ -312,6 +313,7 @@ export const useReaderAnnotations = ({
     currentToolSize,
     currentToolOpacity,
     fullHeight,
+    windowWidth,
     userId,
     activeChapterId,
     currentPage,
@@ -324,6 +326,7 @@ export const useReaderAnnotations = ({
     currentToolSize,
     currentToolOpacity,
     fullHeight,
+    windowWidth,
     userId,
     activeChapterId,
     currentPage,
@@ -336,7 +339,7 @@ export const useReaderAnnotations = ({
     const pts = stroke.points;
     const len = pts.length;
     if (len === 0) return;
-    const w = SCREEN_WIDTH;
+    const w = Math.max(1, toolConfigRef.current.windowWidth);
     const h = Math.max(1, toolConfigRef.current.fullHeight);
 
     if (len === 1) {
@@ -391,8 +394,9 @@ export const useReaderAnnotations = ({
       rafIdRef.current = null;
     }
 
+    const w = Math.max(1, cfg.windowWidth);
     const h = Math.max(1, cfg.fullHeight);
-    const normX = Math.max(0, Math.min(1, x / SCREEN_WIDTH));
+    const normX = Math.max(0, Math.min(1, x / w));
     const normY = Math.max(0, Math.min(1, y / h));
 
     activeStrokeRef.current = {
@@ -404,7 +408,7 @@ export const useReaderAnnotations = ({
       points: [{ x: normX, y: normY }],
     };
     lastPointRef.current = { x: normX, y: normY };
-    const px = (normX * SCREEN_WIDTH).toFixed(1);
+    const px = (normX * w).toFixed(1);
     const py = (normY * h).toFixed(1);
     committedBezierPrefixRef.current = `M ${px} ${py}`;
     committedIdxRef.current = 1;
@@ -419,8 +423,9 @@ export const useReaderAnnotations = ({
       if (!cfg.isAnnotating || !activeStrokeRef.current || !lastPointRef.current) {
         return;
       }
+      const w = Math.max(1, cfg.windowWidth);
       const h = Math.max(1, cfg.fullHeight);
-      const normX = Math.max(0, Math.min(1, x / SCREEN_WIDTH));
+      const normX = Math.max(0, Math.min(1, x / w));
       const normY = Math.max(0, Math.min(1, y / h));
       const dx = normX - lastPointRef.current.x;
       const dy = normY - lastPointRef.current.y;
@@ -474,6 +479,11 @@ export const useReaderAnnotations = ({
     if (autoSaveTimerRef.current) {
       clearTimeout(autoSaveTimerRef.current);
       autoSaveTimerRef.current = null;
+      const { userId: uid, chapterId, page } = loadedPageMetaRef.current;
+      const snapshot = latestStrokesRef.current;
+      if (chapterId) {
+        void persistPageStrokes(uid, chapterId, page, snapshot);
+      }
     }
     if (rafIdRef.current !== null) {
       cancelAnimationFrame(rafIdRef.current);

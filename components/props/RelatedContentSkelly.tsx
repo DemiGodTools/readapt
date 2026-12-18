@@ -4,10 +4,9 @@
 // and stats row) so the section does not jump when the real cards arrive.
 import React from "react";
 import { StyleSheet, View } from "react-native";
-import { createShimmerPlaceholder } from "react-native-shimmer-placeholder";
+import Shimmer from "./Shimmer";
 import { LinearGradient } from "expo-linear-gradient";
 
-const Shimmer = createShimmerPlaceholder(LinearGradient);
 const SHIMMER_COLORS: string[] = ["#191525", "#221e2e", "#191525"];
 
 function SkeletonCard() {

@@ -1,7 +1,7 @@
 // File: components/props/BannerSkelly.tsx
 import React, { useEffect } from "react";
 import { View, StyleSheet, Dimensions, Platform } from "react-native";
-import { createShimmerPlaceholder } from "react-native-shimmer-placeholder";
+import Shimmer from "./Shimmer";
 import { LinearGradient } from "expo-linear-gradient";
 import Animated, {
   useSharedValue,
@@ -13,7 +13,6 @@ import Animated, {
 } from "react-native-reanimated";
 import pallete from "../../lib/Colors";
 
-const Shimmer = createShimmerPlaceholder(LinearGradient);
 const { width } = Dimensions.get("window");
 
 export const BANNER_CARD_WIDTH = Math.min(Math.round(width * 0.74), 285);

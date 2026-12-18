@@ -6,6 +6,7 @@ import {
   ActivityIndicator,
   Animated,
   StyleSheet,
+  useWindowDimensions,
 } from "react-native";
 import Pdf, { Source } from "react-native-pdf";
 import Svg, { Polyline, Line } from "react-native-svg";
@@ -23,7 +24,6 @@ import {
   CanvasTheme,
   CARD_RADIUS,
   IS_LOW_END_DEVICE,
-  SCREEN_WIDTH,
 } from "../../types/Reader";
 import { AnnotationOverlay } from "./AnnotationOverlay";
 
@@ -34,6 +34,7 @@ interface MemoizedPdfCanvasProps {
   maxScaleTuned: number;
   antialiasingTuned: boolean;
   canvasBgColor: string;
+  windowWidth: number;
   onPageChanged: (page: number, numberOfPages: number) => void;
   onLoadComplete: (numberOfPages: number) => void;
   onPageSingleTap: () => void;
@@ -52,6 +53,7 @@ const MemoizedPdfCanvas = memo(
     maxScaleTuned,
     antialiasingTuned,
     canvasBgColor,
+    windowWidth,
     onPageChanged,
     onLoadComplete,
     onPageSingleTap,
@@ -139,14 +141,17 @@ const MemoizedPdfCanvas = memo(
         onDeviceRam={handleDeviceRam}
         onScreenCaptureChange={handleScreenCapture}
         onLowMemory={handleLowMem}
-        style={[styles.singlePdfView, { backgroundColor: canvasBgColor }]}
+        style={[styles.singlePdfView, { width: windowWidth, backgroundColor: canvasBgColor }]}
       />
     );
   },
   (prevProps, nextProps) =>
     prevProps.source.uri === nextProps.source.uri &&
     prevProps.initialPage === nextProps.initialPage &&
-    prevProps.canvasBgColor === nextProps.canvasBgColor
+    prevProps.canvasBgColor === nextProps.canvasBgColor &&
+    prevProps.maxScaleTuned === nextProps.maxScaleTuned &&
+    prevProps.antialiasingTuned === nextProps.antialiasingTuned &&
+    prevProps.windowWidth === nextProps.windowWidth
 );
 
 interface PdfViewerStageProps {
@@ -158,6 +163,7 @@ interface PdfViewerStageProps {
   canvasTheme: CanvasTheme;
   dimOpacityShared: SharedValue<number>;
   deviceRamMb: number | null;
+  lowMemoryMode?: boolean;
   isScreenCaptured: boolean;
   hideExpandBadge: boolean;
   disableOuterTouches: boolean;
@@ -200,6 +206,7 @@ export const PdfViewerStage = memo(
     canvasTheme,
     dimOpacityShared,
     deviceRamMb,
+    lowMemoryMode = false,
     isScreenCaptured,
     hideExpandBadge,
     disableOuterTouches,
@@ -232,9 +239,11 @@ export const PdfViewerStage = memo(
     currentToolOpacity,
   }: PdfViewerStageProps) => {
     const insets = useSafeAreaInsets();
-    const isLowRam = deviceRamMb !== null ? deviceRamMb < 3600 : IS_LOW_END_DEVICE;
-    const maxScaleTuned = isLowRam ? 2.2 : 3.0;
-    const antialiasingTuned = !isLowRam;
+    const { width: windowWidth } = useWindowDimensions();
+    const isLowRam =
+      lowMemoryMode || (deviceRamMb !== null ? deviceRamMb < 3600 : IS_LOW_END_DEVICE);
+    const maxScaleTuned = lowMemoryMode ? 1.6 : isLowRam ? 2.2 : 3.0;
+    const antialiasingTuned = !isLowRam && !lowMemoryMode;
     const [isZoomed, setIsZoomed] = useState(false);
 
     const handleScaleUpdate = useCallback(
@@ -273,6 +282,7 @@ export const PdfViewerStage = memo(
         style={[
           styles.morphFrame,
           {
+            width: windowWidth,
             height: fullHeight,
             transform: [
               { translateY },
@@ -286,6 +296,7 @@ export const PdfViewerStage = memo(
           style={[
             styles.morphFrameInner,
             {
+              width: windowWidth,
               borderRadius: isLocked ? CARD_RADIUS : 0,
               height: fullHeight,
               backgroundColor: currentBgColor,
@@ -297,7 +308,7 @@ export const PdfViewerStage = memo(
             <View
               style={[
                 styles.pdfBackdropContainer,
-                { height: fullHeight, backgroundColor: currentBgColor },
+                { width: windowWidth, height: fullHeight, backgroundColor: currentBgColor },
               ]}
             >
               <MemoizedPdfCanvas
@@ -308,6 +319,7 @@ export const PdfViewerStage = memo(
                 maxScaleTuned={maxScaleTuned}
                 antialiasingTuned={antialiasingTuned}
                 canvasBgColor={currentBgColor}
+                windowWidth={windowWidth}
                 onPageChanged={onPageChanged}
                 onLoadComplete={onLoadComplete}
                 onPageSingleTap={onPageSingleTap}
@@ -331,7 +343,7 @@ export const PdfViewerStage = memo(
               )}
 
               <AnnotationOverlay
-                visible={!isLocked}
+                visible={!isLocked && (!isZoomed || isAnnotating)}
                 isAnnotating={isAnnotating}
                 onDrawBegin={onDrawBegin}
                 onDrawMove={onDrawMove}
@@ -463,21 +475,16 @@ const styles = StyleSheet.create({
     zIndex: 10,
     elevation: 10,
     left: 0,
-    width: SCREEN_WIDTH,
   },
   morphFrameInner: {
-    width: SCREEN_WIDTH,
     overflow: "hidden",
     alignItems: "center",
     justifyContent: "center",
     borderWidth: 1,
   },
-  pdfBackdropContainer: {
-    width: SCREEN_WIDTH,
-  },
+  pdfBackdropContainer: {},
   singlePdfView: {
     flex: 1,
-    width: SCREEN_WIDTH,
     height: "100%",
     backgroundColor: "transparent",
   },

@@ -28,10 +28,10 @@ index 03e6de2..a9aee8b 100644
  
      @Override
 diff --git a/node_modules/react-native-pdf/android/src/main/java/org/wonday/pdf/PdfView.java b/node_modules/react-native-pdf/android/src/main/java/org/wonday/pdf/PdfView.java
-index e9a1d16..fed611f 100644
+index e9a1d16..92d2de0 100644
 --- a/node_modules/react-native-pdf/android/src/main/java/org/wonday/pdf/PdfView.java
 +++ b/node_modules/react-native-pdf/android/src/main/java/org/wonday/pdf/PdfView.java
-@@ -10,13 +10,26 @@ package org.wonday.pdf;
+@@ -10,13 +10,28 @@ package org.wonday.pdf;
  
  import java.io.File;
  import java.io.IOException;
@@ -42,7 +42,9 @@ index e9a1d16..fed611f 100644
 +import java.security.MessageDigest;
 +import java.util.Arrays;
 +import java.util.Comparator;
++import java.util.HashSet;
 +import java.util.Locale;
++import java.util.Set;
 +
 +import android.app.ActivityManager;
  import android.content.ContentResolver;
@@ -60,7 +62,7 @@ index e9a1d16..fed611f 100644
  import android.view.View;
  import android.view.ViewGroup;
  import android.util.Log;
-@@ -26,6 +39,10 @@ import android.view.MotionEvent;
+@@ -26,6 +41,10 @@ import android.view.MotionEvent;
  import android.graphics.Canvas;
  import android.graphics.pdf.PdfRenderer;
  
@@ -71,7 +73,7 @@ index e9a1d16..fed611f 100644
  import io.legere.pdfiumandroid.util.Config;
  import io.legere.pdfiumandroid.util.ConfigKt;
  import io.legere.pdfiumandroid.util.AlreadyClosedBehavior;
-@@ -40,6 +57,7 @@ import com.github.barteksc.pdfviewer.listener.OnErrorListener;
+@@ -40,6 +59,7 @@ import com.github.barteksc.pdfviewer.listener.OnErrorListener;
  import com.github.barteksc.pdfviewer.listener.OnTapListener;
  import com.github.barteksc.pdfviewer.listener.OnDrawListener;
  import com.github.barteksc.pdfviewer.listener.OnPageScrollListener;
@@ -79,7 +81,7 @@ index e9a1d16..fed611f 100644
  import com.github.barteksc.pdfviewer.util.FitPolicy;
  import com.github.barteksc.pdfviewer.util.Constants;
  import com.github.barteksc.pdfviewer.link.LinkHandler;
-@@ -64,6 +82,8 @@ import com.google.gson.Gson;
+@@ -64,6 +84,8 @@ import com.google.gson.Gson;
  
  import org.wonday.pdf.events.TopChangeEvent;
  
@@ -88,7 +90,7 @@ index e9a1d16..fed611f 100644
  public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompleteListener,OnErrorListener,OnTapListener,OnDrawListener,OnPageScrollListener, LinkHandler {
      private int page = 1;               // start from 1
      private boolean horizontal = false;
-@@ -89,14 +109,45 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
+@@ -89,14 +111,45 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
      private float originalWidth = 0;
      private float lastPageWidth = 0;
      private float lastPageHeight = 0;
@@ -134,7 +136,7 @@ index e9a1d16..fed611f 100644
      }
  
      @Override
-@@ -104,6 +155,7 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
+@@ -104,6 +157,7 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
          // pdf lib page start from 0, convert it to our page (start from 1)
          page = page+1;
          this.page = page;
@@ -142,7 +144,7 @@ index e9a1d16..fed611f 100644
          showLog(format("%s %s / %s", path, page, numberOfPages));
  
          WritableMap event = Arguments.createMap();
-@@ -116,7 +168,11 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
+@@ -116,7 +170,11 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
          TopChangeEvent tce = new TopChangeEvent(surfaceId, getId(), event);
  
          if (dispatcher != null) {
@@ -155,7 +157,7 @@ index e9a1d16..fed611f 100644
          }
  
  //        ReactContext reactContext = (ReactContext)this.getContext();
-@@ -154,6 +210,10 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
+@@ -154,6 +212,10 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
          float width = pageSize.getWidth();
          float height = pageSize.getHeight();
  
@@ -166,7 +168,7 @@ index e9a1d16..fed611f 100644
          this.zoomTo(this.scale);
          WritableMap event = Arguments.createMap();
  
-@@ -170,24 +230,16 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
+@@ -170,24 +232,16 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
          if (dispatcher != null) {
              dispatcher.dispatchEvent(tce);
          }
@@ -194,7 +196,7 @@ index e9a1d16..fed611f 100644
          }
  
          ThemedReactContext context = (ThemedReactContext) getContext();
-@@ -213,8 +265,15 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
+@@ -213,8 +267,15 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
  
          // maybe change by other instance, restore zoom setting
          Constants.Pinch.MINIMUM_ZOOM = this.minScale;
@@ -212,7 +214,7 @@ index e9a1d16..fed611f 100644
      }
  
      @Override
-@@ -254,13 +313,14 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
+@@ -254,13 +315,14 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
              originalWidth = pageWidth;
          }
  
@@ -231,7 +233,7 @@ index e9a1d16..fed611f 100644
              ThemedReactContext context = (ThemedReactContext) getContext();
              EventDispatcher dispatcher = UIManagerHelper.getEventDispatcherForReactTag(context, getId());
              int surfaceId = UIManagerHelper.getSurfaceId(this);
-@@ -270,18 +330,21 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
+@@ -270,18 +332,21 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
              if (dispatcher != null) {
                  dispatcher.dispatchEvent(tce);
              }
@@ -259,7 +261,7 @@ index e9a1d16..fed611f 100644
      @Override
      protected void onAttachedToWindow() {
          super.onAttachedToWindow();
-@@ -289,6 +352,13 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
+@@ -289,6 +354,13 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
              this.drawPdf();
      }
  
@@ -273,7 +275,7 @@ index e9a1d16..fed611f 100644
      private int getPdfPageCount(File pdfFile) throws IOException {
          ParcelFileDescriptor fileDescriptor =
                  ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY);
-@@ -303,17 +373,51 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
+@@ -303,17 +375,51 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
          showLog(format("drawPdf path:%s %s", this.path, this.page));
  
          if (this.path != null){
@@ -329,7 +331,7 @@ index e9a1d16..fed611f 100644
                  ContentResolver contentResolver = getContext().getContentResolver();
                  InputStream inputStream = null;
                  Uri uri = Uri.parse(this.path);
-@@ -338,6 +442,7 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
+@@ -338,6 +444,7 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
                  .password(this.password)
                  .enableAntialiasing(this.enableAntialiasing)
                  .pageFitPolicy(this.fitPolicy)
@@ -337,7 +339,7 @@ index e9a1d16..fed611f 100644
                  .pageSnap(this.pageSnap)
                  .autoSpacing(this.autoSpacing)
                  .pageFling(this.pageFling)
-@@ -545,4 +650,392 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
+@@ -545,4 +652,427 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
              }
          }
      }
@@ -359,11 +361,19 @@ index e9a1d16..fed611f 100644
 +        private HandlerThread handlerThread;
 +        private Thread prefetchThread;
 +        private final Object ioLock = new Object();
++        private final Set<Integer> inFlightChunks = new HashSet<>();
++        private volatile int activeForegroundReaders = 0;
 +
 +        RangeHttpDocumentSource(Context context, String url) {
 +            this.appContext = context.getApplicationContext();
 +            this.originalUrl = url;
 +            this.resolvedUrl = url;
++        }
++
++        private static String stripQueryForCacheKey(String url) {
++            if (url == null) return "";
++            int q = url.indexOf('?');
++            return q >= 0 ? url.substring(0, q) : url;
 +        }
 +
 +        private static String sha256Short(String input) {
@@ -475,57 +485,73 @@ index e9a1d16..fed611f 100644
 +        private void ensureChunkLoaded(int chunkIdx) throws IOException {
 +            if (closed || chunkIdx < 0 || chunkIdx >= chunkReady.length) return;
 +            synchronized (ioLock) {
-+                if (closed || chunkReady[chunkIdx]) return;
-+            }
-+
-+            long start = (long) chunkIdx * CHUNK_SIZE;
-+            long end = Math.min(totalSize - 1L, start + CHUNK_SIZE - 1L);
-+            int expected = (int) (end - start + 1L);
-+            String rangeVal = "bytes=" + start + "-" + end;
-+
-+            byte[] buf = new byte[expected];
-+            int filled = 0;
-+            HttpURLConnection conn = openFollowingRedirects(this.resolvedUrl, rangeVal);
-+            try {
-+                int code = conn.getResponseCode();
-+                if ((code == 403 || code == 410) && !this.resolvedUrl.equals(this.originalUrl)) {
-+                    conn.disconnect();
-+                    this.resolvedUrl = this.originalUrl;
-+                    conn = openFollowingRedirects(this.originalUrl, rangeVal);
-+                    code = conn.getResponseCode();
-+                }
-+                if (code != 206 && code != 200) {
-+                    throw new IOException("HTTP " + code + " reading chunk " + chunkIdx);
-+                }
-+                InputStream is = conn.getInputStream();
-+                if (code == 200 && start > 0) {
-+                    long toSkip = start;
-+                    while (toSkip > 0) {
-+                        long skipped = is.skip(toSkip);
-+                        if (skipped <= 0) break;
-+                        toSkip -= skipped;
++                while (!closed && !chunkReady[chunkIdx] && inFlightChunks.contains(chunkIdx)) {
++                    try {
++                        ioLock.wait(200);
++                    } catch (InterruptedException ie) {
++                        Thread.currentThread().interrupt();
++                        return;
 +                    }
 +                }
-+                while (filled < expected) {
-+                    int r = is.read(buf, filled, expected - filled);
-+                    if (r < 0) break;
-+                    filled += r;
++                if (closed || chunkReady[chunkIdx]) return;
++                inFlightChunks.add(chunkIdx);
++            }
++
++            try {
++                long start = (long) chunkIdx * CHUNK_SIZE;
++                long end = Math.min(totalSize - 1L, start + CHUNK_SIZE - 1L);
++                int expected = (int) (end - start + 1L);
++                String rangeVal = "bytes=" + start + "-" + end;
++
++                byte[] buf = new byte[expected];
++                int filled = 0;
++                HttpURLConnection conn = openFollowingRedirects(this.resolvedUrl, rangeVal);
++                try {
++                    int code = conn.getResponseCode();
++                    if ((code == 403 || code == 410) && !this.resolvedUrl.equals(this.originalUrl)) {
++                        conn.disconnect();
++                        this.resolvedUrl = this.originalUrl;
++                        conn = openFollowingRedirects(this.originalUrl, rangeVal);
++                        code = conn.getResponseCode();
++                    }
++                    if (code != 206 && code != 200) {
++                        throw new IOException("HTTP " + code + " reading chunk " + chunkIdx);
++                    }
++                    InputStream is = conn.getInputStream();
++                    if (code == 200 && start > 0) {
++                        long toSkip = start;
++                        while (toSkip > 0) {
++                            long skipped = is.skip(toSkip);
++                            if (skipped <= 0) break;
++                            toSkip -= skipped;
++                        }
++                    }
++                    while (filled < expected) {
++                        int r = is.read(buf, filled, expected - filled);
++                        if (r < 0) break;
++                        filled += r;
++                    }
++                } finally {
++                    conn.disconnect();
++                }
++
++                if (filled <= 0) {
++                    throw new IOException("Empty read on chunk " + chunkIdx);
++                }
++
++                synchronized (ioLock) {
++                    if (closed || sparseFile == null) return;
++                    sparseFile.seek(start);
++                    sparseFile.write(buf, 0, filled);
++                    if (filled == expected) {
++                        chunkReady[chunkIdx] = true;
++                        saveChunkBit(chunkIdx);
++                    }
 +                }
 +            } finally {
-+                conn.disconnect();
-+            }
-+
-+            if (filled <= 0) {
-+                throw new IOException("Empty read on chunk " + chunkIdx);
-+            }
-+
-+            synchronized (ioLock) {
-+                if (closed || sparseFile == null) return;
-+                sparseFile.seek(start);
-+                sparseFile.write(buf, 0, filled);
-+                if (filled == expected) {
-+                    chunkReady[chunkIdx] = true;
-+                    saveChunkBit(chunkIdx);
++                synchronized (ioLock) {
++                    inFlightChunks.remove(chunkIdx);
++                    ioLock.notifyAll();
 +                }
 +            }
 +        }
@@ -543,7 +569,7 @@ index e9a1d16..fed611f 100644
 +            File cacheDir = new File(appContext.getCacheDir(), "pdf_stream");
 +            if (!cacheDir.exists()) cacheDir.mkdirs();
 +
-+            String key = sha256Short(originalUrl);
++            String key = sha256Short(stripQueryForCacheKey(originalUrl));
 +            File dataFile = new File(cacheDir, key + ".bin");
 +            this.metaFile = new File(cacheDir, key + ".meta");
 +
@@ -654,6 +680,7 @@ index e9a1d16..fed611f 100644
 +                        int toRead = (int) Math.min((long) size, totalSize - offset);
 +                        int startChunk = (int) (offset / CHUNK_SIZE);
 +                        int endChunk = (int) ((offset + toRead - 1L) / CHUNK_SIZE);
++                        activeForegroundReaders++;
 +                        try {
 +                            for (int c = startChunk; c <= endChunk; c++) {
 +                                ensureChunkLoaded(c);
@@ -673,6 +700,8 @@ index e9a1d16..fed611f 100644
 +                            }
 +                        } catch (IOException e) {
 +                            throw new ErrnoException("onRead", OsConstants.EIO);
++                        } finally {
++                            activeForegroundReaders = Math.max(0, activeForegroundReaders - 1);
 +                        }
 +                    }
 +
@@ -690,6 +719,13 @@ index e9a1d16..fed611f 100644
 +                public void run() {
 +                    for (int i = 1; i < chunkReady.length - 1; i++) {
 +                        if (closed || Thread.currentThread().isInterrupted()) break;
++                        while (!closed && activeForegroundReaders > 0) {
++                            try {
++                                Thread.sleep(80);
++                            } catch (InterruptedException ie) {
++                                return;
++                            }
++                        }
 +                        if (!chunkReady[i]) {
 +                            try {
 +                                ensureChunkLoaded(i);
@@ -714,6 +750,7 @@ index e9a1d16..fed611f 100644
 +                this.prefetchThread = null;
 +            }
 +            synchronized (ioLock) {
++                ioLock.notifyAll();
 +                if (this.sparseFile != null) {
 +                    try { this.sparseFile.close(); } catch (Throwable ignored) {}
 +                    this.sparseFile = null;

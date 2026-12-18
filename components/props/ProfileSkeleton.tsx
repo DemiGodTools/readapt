@@ -1,9 +1,8 @@
 import React from "react";
 import { View, StyleSheet } from "react-native";
-import { createShimmerPlaceholder } from "react-native-shimmer-placeholder";
+import Shimmer from "./Shimmer";
 import { LinearGradient } from "expo-linear-gradient";
 
-const Shimmer = createShimmerPlaceholder(LinearGradient);
 
 const SHIMMER_COLORS = ["#141020", "#201a33", "#141020"];
 

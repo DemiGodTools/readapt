@@ -1,10 +1,9 @@
 import React from "react";
 import { View, StyleSheet } from "react-native";
-import { createShimmerPlaceholder } from "react-native-shimmer-placeholder";
+import Shimmer from "./Shimmer";
 import { LinearGradient } from 'expo-linear-gradient';
 import pallete from "../../lib/Colors";
 
-const Shimmer = createShimmerPlaceholder(LinearGradient);
 
 // Common shimmer colors matching your other skeleton card
 const SHIMMER_COLORS = ["#191525", "#221e2e", "#191525"];

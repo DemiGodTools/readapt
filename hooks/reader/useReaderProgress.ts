@@ -45,6 +45,7 @@ export const useReaderProgress = ({
   const progressDebounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
     null
   );
+  const isPdfLoadedRef = useRef<boolean>(false);
 
   const executeSaveProgress = useCallback(
     async (pageToSave?: number, knownTotal?: number, forceSave?: boolean) => {
@@ -147,6 +148,9 @@ export const useReaderProgress = ({
   const onPageChangedHandler = useCallback(
     (newPage: number, numberOfPages?: number) => {
       if (newPage <= 0) return;
+      if (!isPdfLoadedRef.current && newPage === 1 && currentPageRef.current > 1) {
+        return;
+      }
       if (numberOfPages && numberOfPages > 0) {
         setTotalPages((prev) => (prev === numberOfPages ? prev : numberOfPages));
       }
@@ -160,6 +164,7 @@ export const useReaderProgress = ({
 
   const onPdfLoadComplete = useCallback(
     (numberOfPages: number) => {
+      isPdfLoadedRef.current = true;
       if (numberOfPages > 0) {
         PdfCacheManager.setRealPageCount(activeChapterId, numberOfPages);
         totalPagesRef.current = numberOfPages;
@@ -249,6 +254,7 @@ export const useReaderProgress = ({
 
   const resetProgressForChapter = useCallback(
     (page: number, chapterId: string) => {
+      isPdfLoadedRef.current = false;
       const verified = PdfCacheManager.getRealPageCount(chapterId) || 0;
       setTotalPages(verified);
       totalPagesRef.current = verified;

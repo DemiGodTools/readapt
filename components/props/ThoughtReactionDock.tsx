@@ -7,6 +7,8 @@ import {
   useWindowDimensions,
   View,
 } from "react-native";
+import AsyncStorage from "@react-native-async-storage/async-storage";
+import { MaterialIcons } from "@expo/vector-icons";
 import { LinearGradient } from "expo-linear-gradient";
 import { Gesture, GestureDetector } from "react-native-gesture-handler";
 import * as Haptics from "expo-haptics";
@@ -18,20 +20,100 @@ import Animated, {
   SharedValue,
   useAnimatedStyle,
   useSharedValue,
+  withDelay,
   withTiming,
 } from "react-native-reanimated";
 
+const THOUGHT_REACTION_DISCOVERED_KEY = "@thought_reaction_discovered_v1";
+let cachedHasDiscoveredReaction: boolean | null = null;
+
 const DEFAULT_EMOJIS = ["🔥", "💡", "❤️", "👏", "🤯", "✨"] as const;
 
-const REACTION_LABELS: Record<string, string> = {
-  "🔥": "Fired up",
-  "💡": "Insightful",
-  "❤️": "Felt deeply",
-  "👏": "Spot on",
-  "🤯": "Mind blown",
-  "✨": "Pure gold",
-  "🙌": "Resonates",
-  "💯": "100% this",
+const REACTION_LABEL_POOLS: Record<string, readonly string[]> = {
+  "🔥": [
+    "Pure fire",
+    "Hits hard",
+    "So true",
+    "Straight heat",
+    "Needed this",
+    "Real talk",
+    "Big facts",
+    "Zero misses",
+    "Heavy truth",
+    "Bold take",
+    "On point",
+    "Dead on",
+  ],
+  "💡": [
+    "Aha moment",
+    "Click!",
+    "New lens",
+    "Clever angle",
+    "Smart point",
+    "Makes sense",
+    "Eye-opener",
+    "Good catch",
+    "Sharp insight",
+    "Clearer now",
+    "Note taken",
+    "Fresh angle",
+  ],
+  "❤️": [
+    "Felt that",
+    "Hits home",
+    "Love this",
+    "Deeply felt",
+    "So real",
+    "My favorite",
+    "Heartfelt",
+    "Means a lot",
+    "Warm truth",
+    "Close to heart",
+    "Needed to hear",
+    "Pure heart",
+  ],
+  "👏": [
+    "Well said",
+    "Spot on",
+    "Nailed it",
+    "Take a bow",
+    "Respect",
+    "Cleanly put",
+    "Said it best",
+    "Props",
+    "Bravo",
+    "Fair point",
+    "Deserved",
+    "100% this",
+  ],
+  "🤯": [
+    "Mind blown",
+    "Wait, what?!",
+    "Wild take",
+    "Whoa",
+    "Shook",
+    "Next level",
+    "Unreal",
+    "Brain melted",
+    "Plot twist",
+    "Stunned",
+    "Insane point",
+    "Didn't see that",
+  ],
+  "✨": [
+    "Pure gold",
+    "Timeless",
+    "Saved this",
+    "Rare gem",
+    "Chef's kiss",
+    "Magic",
+    "Golden line",
+    "Keep this",
+    "Poetic",
+    "Standout",
+    "Clean",
+    "Quietly brilliant",
+  ],
 };
 
 const FALLBACK_LABELS = [
@@ -41,11 +123,25 @@ const FALLBACK_LABELS = [
   "Spot on",
   "Mind blown",
   "Pure gold",
-];
+] as const;
 
-const getReactionLabel = (emoji: string, index = 0): string => {
-  if (REACTION_LABELS[emoji]) return REACTION_LABELS[emoji];
-  return FALLBACK_LABELS[Math.abs(index) % FALLBACK_LABELS.length];
+const pickNextReactionLabel = (
+  emoji: string,
+  prevLabel: string | null,
+  index = 0
+): string => {
+  const pool = REACTION_LABEL_POOLS[emoji];
+  if (!pool || pool.length === 0) {
+    return FALLBACK_LABELS[Math.abs(index) % FALLBACK_LABELS.length];
+  }
+  if (pool.length === 1) return pool[0];
+
+  const prevIdx = prevLabel ? pool.indexOf(prevLabel) : -1;
+  if (prevIdx === -1) {
+    return pool[Math.floor(Math.random() * pool.length)];
+  }
+  const offset = 1 + Math.floor(Math.random() * (pool.length - 1));
+  return pool[(prevIdx + offset) % pool.length];
 };
 
 interface BurstSpec {
@@ -292,12 +388,52 @@ export const ThoughtSelectedBadge = memo(
     const [activeBurstEmoji, setActiveBurstEmoji] = useState<string | null>(null);
     const burstTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const prevEmojiRef = useRef<string | null>(selectedEmoji);
+    const lastLabelByEmojiRef = useRef<Record<string, string>>({});
+    const [hasDiscovered, setHasDiscovered] = useState<boolean>(
+      () => cachedHasDiscoveredReaction === true
+    );
+    const [reactionLabel, setReactionLabel] = useState<string>(() => {
+      if (!selectedEmoji) return "";
+      const initial = pickNextReactionLabel(
+        selectedEmoji,
+        null,
+        emojis.indexOf(selectedEmoji)
+      );
+      lastLabelByEmojiRef.current[selectedEmoji] = initial;
+      return initial;
+    });
 
     const pillProgress = useSharedValue(selectedEmoji ? 1 : 0);
     const switchPulse = useSharedValue(1);
     const emojiPop = useSharedValue(1);
     const burstProgress = useSharedValue(0);
+    const shineProgress = useSharedValue(0);
+    const pillWidth = useSharedValue(140);
     const pressScale = useSharedValue(1);
+
+    useEffect(() => {
+      if (cachedHasDiscoveredReaction !== null) return;
+      let cancelled = false;
+      AsyncStorage.getItem(THOUGHT_REACTION_DISCOVERED_KEY)
+        .then((val) => {
+          if (cancelled) return;
+          const discovered = val === "1";
+          cachedHasDiscoveredReaction = discovered;
+          if (discovered) setHasDiscovered(true);
+        })
+        .catch(() => {});
+      return () => {
+        cancelled = true;
+      };
+    }, []);
+
+    useEffect(() => {
+      if (selectedEmoji && !hasDiscovered) {
+        cachedHasDiscoveredReaction = true;
+        setHasDiscovered(true);
+        AsyncStorage.setItem(THOUGHT_REACTION_DISCOVERED_KEY, "1").catch(() => {});
+      }
+    }, [selectedEmoji, hasDiscovered]);
 
     useEffect(() => {
       return () => {
@@ -310,12 +446,26 @@ export const ThoughtSelectedBadge = memo(
         prevEmojiRef.current = null;
         pillProgress.value = 0;
         burstProgress.value = 0;
+        shineProgress.value = 0;
         setActiveBurstEmoji(null);
+        setReactionLabel("");
         return;
       }
 
       const wasEmpty = prevEmojiRef.current === null;
+      const emojiChanged = prevEmojiRef.current !== selectedEmoji;
       prevEmojiRef.current = selectedEmoji;
+
+      if (emojiChanged || burstKey > 0) {
+        const prevForEmoji = lastLabelByEmojiRef.current[selectedEmoji] ?? null;
+        const nextLabel = pickNextReactionLabel(
+          selectedEmoji,
+          prevForEmoji,
+          emojis.indexOf(selectedEmoji)
+        );
+        lastLabelByEmojiRef.current[selectedEmoji] = nextLabel;
+        setReactionLabel(nextLabel);
+      }
 
       if (wasEmpty) {
         pillProgress.value = 0;
@@ -336,6 +486,15 @@ export const ThoughtSelectedBadge = memo(
           easing: Easing.linear,
         });
 
+        shineProgress.value = 0;
+        shineProgress.value = withDelay(
+          45,
+          withTiming(1, {
+            duration: 640,
+            easing: Easing.bezier(0.25, 0.8, 0.25, 1),
+          })
+        );
+
         setActiveBurstEmoji(selectedEmoji);
         if (burstTimerRef.current) clearTimeout(burstTimerRef.current);
         burstTimerRef.current = setTimeout(() => {
@@ -343,7 +502,7 @@ export const ThoughtSelectedBadge = memo(
           burstTimerRef.current = null;
         }, BURST_CLEANUP_MS);
       }
-    }, [selectedEmoji, burstKey, pillProgress, switchPulse, emojiPop, burstProgress]);
+    }, [selectedEmoji, burstKey, pillProgress, switchPulse, emojiPop, burstProgress, shineProgress]);
 
     const handlePressIn = useCallback(() => {
       "worklet";
@@ -375,22 +534,55 @@ export const ThoughtSelectedBadge = memo(
 
     const shimmerStyle = useAnimatedStyle(() => {
       "worklet";
-      const raw = Math.min(1, Math.max(0, burstProgress.value / 0.92));
-      const s = 1 - Math.pow(1 - raw, 3);
-      const opacity = s <= 0 || s >= 1 ? 0 : Math.sin(s * Math.PI) * 0.32;
+      const s = shineProgress.value;
+      if (s <= 0 || s >= 1) {
+        return {
+          opacity: 0,
+          transform: [{ translateX: -76 }, { rotate: "20deg" }],
+        };
+      }
+      const opacity = interpolate(
+        s,
+        [0, 0.16, 0.8, 1],
+        [0, 0.85, 0.85, 0],
+        Extrapolation.CLAMP
+      );
+      const startX = -76;
+      const endX = pillWidth.value + 24;
       return {
         opacity,
-        transform: [{ translateX: -50 + s * 220 }, { rotate: "18deg" }],
+        transform: [
+          { translateX: startX + s * (endX - startX) },
+          { rotate: "20deg" },
+        ],
       };
     });
 
-    const reactionLabel = useMemo(() => {
-      if (!selectedEmoji) return "";
-      const idx = emojis.indexOf(selectedEmoji);
-      return getReactionLabel(selectedEmoji, idx);
-    }, [selectedEmoji, emojis]);
+    const ghostAnimatedStyle = useAnimatedStyle(() => ({
+      transform: [{ scale: pressScale.value }],
+    }));
 
-    if (!selectedEmoji) return null;
+    if (!selectedEmoji) {
+      if (!onPress) return null;
+      return (
+        <View style={styles.selectedPillRow}>
+          <Pressable
+            onPress={onPress}
+            onPressIn={handlePressIn}
+            onPressOut={handlePressOut}
+            hitSlop={{ top: 8, bottom: 8, left: 8, right: 12 }}
+            accessibilityLabel="React to thought"
+          >
+            <Animated.View style={[styles.ghostPill, ghostAnimatedStyle]}>
+              <MaterialIcons name="add-reaction" size={14} color="#94A3B8" />
+              <Text style={styles.ghostPillText}>
+                {hasDiscovered ? "React" : "x2 tap to react"}
+              </Text>
+            </Animated.View>
+          </Pressable>
+        </View>
+      );
+    }
 
     return (
       <View style={styles.selectedPillRow}>
@@ -417,16 +609,43 @@ export const ThoughtSelectedBadge = memo(
           <Animated.View
             renderToHardwareTextureAndroid
             shouldRasterizeIOS
+            onLayout={(e) => {
+              pillWidth.value = e.nativeEvent.layout.width;
+            }}
             style={[styles.selectedPill, pillAnimatedStyle]}
           >
             <LinearGradient
-              colors={["rgba(0, 210, 180, 0.22)", "rgba(13, 148, 136, 0.09)"]}
+              colors={["rgba(28, 34, 52, 0.94)", "rgba(14, 18, 28, 0.97)"]}
               start={{ x: 0, y: 0 }}
-              end={{ x: 1, y: 1 }}
+              end={{ x: 0, y: 1 }}
               style={StyleSheet.absoluteFill}
             />
-            <View pointerEvents="none" style={styles.glassTopSheen} />
-            <Animated.View pointerEvents="none" style={[styles.pillShimmer, shimmerStyle]} />
+            <View pointerEvents="none" style={styles.glassInnerBorder} />
+            <LinearGradient
+              pointerEvents="none"
+              colors={[
+                "rgba(255, 255, 255, 0)",
+                "rgba(255, 255, 255, 0.28)",
+                "rgba(255, 255, 255, 0)",
+              ]}
+              start={{ x: 0, y: 0 }}
+              end={{ x: 1, y: 0 }}
+              style={styles.glassTopSheen}
+            />
+            <Animated.View pointerEvents="none" style={[styles.pillShimmer, shimmerStyle]}>
+              <LinearGradient
+                colors={[
+                  "rgba(255, 255, 255, 0)",
+                  "rgba(255, 255, 255, 0.14)",
+                  "rgba(255, 255, 255, 0.34)",
+                  "rgba(255, 255, 255, 0.14)",
+                  "rgba(255, 255, 255, 0)",
+                ]}
+                start={{ x: 0, y: 0.5 }}
+                end={{ x: 1, y: 0.5 }}
+                style={StyleSheet.absoluteFill}
+              />
+            </Animated.View>
 
             <Animated.View style={[styles.selectedPillEmojiWrap, emojiAnimatedStyle]}>
               <Text style={styles.selectedPillEmoji}>{selectedEmoji}</Text>
@@ -605,6 +824,24 @@ const styles = StyleSheet.create({
     position: "relative",
     overflow: "visible",
   },
+  ghostPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    alignSelf: "flex-start",
+    gap: 6,
+    height: 32,
+    paddingHorizontal: 11,
+    borderRadius: 999,
+    backgroundColor: "rgba(255, 255, 255, 0.04)",
+    borderWidth: 1,
+    borderColor: "rgba(255, 255, 255, 0.09)",
+  },
+  ghostPillText: {
+    fontSize: 12,
+    fontWeight: "500",
+    color: "#94A3B8",
+    letterSpacing: 0.15,
+  },
   selectedPill: {
     flexDirection: "row",
     alignItems: "center",
@@ -613,33 +850,34 @@ const styles = StyleSheet.create({
     paddingRight: 13,
     paddingVertical: 5,
     borderRadius: 999,
-    backgroundColor: "rgba(12, 24, 28, 0.85)",
+    backgroundColor: "rgba(18, 22, 34, 0.94)",
     borderWidth: 1,
-    borderColor: "rgba(0, 210, 180, 0.44)",
+    borderColor: "rgba(255, 255, 255, 0.16)",
     overflow: "hidden",
     ...(Platform.OS === "ios"
       ? {
-          shadowColor: "#00D2B4",
-          shadowOffset: { width: 0, height: 3 },
-          shadowOpacity: 0.2,
-          shadowRadius: 8,
+          shadowColor: "#000000",
+          shadowOffset: { width: 0, height: 6 },
+          shadowOpacity: 0.38,
+          shadowRadius: 12,
         }
       : {
-          elevation: 3,
+          elevation: 5,
         }),
   },
   pillShimmer: {
     position: "absolute",
-    top: -12,
-    bottom: -12,
-    width: 34,
-    backgroundColor: "rgba(255, 255, 255, 0.55)",
+    top: -16,
+    bottom: -16,
+    width: 72,
   },
   selectedPillEmojiWrap: {
     width: 24,
     height: 24,
     borderRadius: 999,
-    backgroundColor: "rgba(0, 210, 180, 0.16)",
+    backgroundColor: "rgba(255, 255, 255, 0.08)",
+    borderWidth: 1,
+    borderColor: "rgba(255, 255, 255, 0.1)",
     alignItems: "center",
     justifyContent: "center",
   },
@@ -650,7 +888,7 @@ const styles = StyleSheet.create({
   selectedPillText: {
     fontSize: 12.5,
     fontWeight: "600",
-    color: "#ECFEFF",
+    color: "#F8FAFC",
     letterSpacing: 0.25,
   },
   burstLayer: {

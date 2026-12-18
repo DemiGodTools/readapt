@@ -1,11 +1,10 @@
 import React, { memo, useMemo } from "react";
-import { StyleSheet, View } from "react-native";
+import { StyleSheet, View, useWindowDimensions } from "react-native";
 import { Gesture, GestureDetector } from "react-native-gesture-handler";
 import Svg, { Path } from "react-native-svg";
 import {
   AnnotationStroke,
   buildSmoothSvgPath,
-  SCREEN_WIDTH,
 } from "../../types/Reader";
 
 const MemoizedStrokePath = memo(
@@ -65,6 +64,7 @@ export const AnnotationOverlay = memo(
     currentToolOpacity,
     fullHeight,
   }: AnnotationOverlayProps) => {
+    const { width: windowWidth } = useWindowDimensions();
     const drawGesture = useMemo(
       () =>
         Gesture.Pan()
@@ -95,7 +95,7 @@ export const AnnotationOverlay = memo(
           collapsable={false}
         >
           <Svg
-            width={SCREEN_WIDTH}
+            width={windowWidth}
             height={fullHeight}
             pointerEvents="none"
             style={StyleSheet.absoluteFillObject}
@@ -104,7 +104,7 @@ export const AnnotationOverlay = memo(
               <MemoizedStrokePath
                 key={stroke.id || `stroke-${index}`}
                 stroke={stroke}
-                width={SCREEN_WIDTH}
+                width={windowWidth}
                 height={fullHeight}
               />
             ))}

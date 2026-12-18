@@ -40,7 +40,7 @@ import Animated, {
   Extrapolation,
 } from "react-native-reanimated";
 import Svg, { Line, Polyline, Path } from "react-native-svg";
-import { createShimmerPlaceholder } from "react-native-shimmer-placeholder";
+import Shimmer from "./Shimmer";
 import { LinearGradient } from "expo-linear-gradient";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as SecureStore from "expo-secure-store";
@@ -78,9 +78,9 @@ const BORDER_HAIRLINE = "rgba(255, 255, 255, 0.06)";
 const ACCENT = "#00D2B4";
 const DANGER = "#ef4444";
 
-const Shimmer = createShimmerPlaceholder(LinearGradient);
 const SKELETON_COLORS: string[] = ["#1a1a1a", "#262626", "#1a1a1a"];
 const COMMENTS_STORAGE_PREFIX = "@comments_";
+const PENDING_DELETES_STORAGE_KEY = "@pending_comment_deletes";
 
 // Bounded LRU RAM cache (caps memory to 20 threads across long reading sessions)
 const commentsMemoryCache = new Map<string, Comment[]>();
@@ -90,6 +90,106 @@ const prefetchInFlight = new Set<string>();
 const pendingPostsMap = new Map<string, Comment[]>();
 const cancelledTempIds = new Set<string>();
 const mutationQueueMap = new Map<string, Promise<void>>();
+const pendingDeleteIds = new Set<string>();
+let pendingDeletesLoaded = false;
+let pendingDeletesFlushPromise: Promise<void> | null = null;
+
+type PendingDeleteEntry = {
+  commentId: string;
+  chapterId: string;
+  queuedAt: number;
+};
+
+const readPendingDeletesFromDisk = async (): Promise<PendingDeleteEntry[]> => {
+  try {
+    const raw = await AsyncStorage.getItem(PENDING_DELETES_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+};
+
+const writePendingDeletesToDisk = async (list: PendingDeleteEntry[]) => {
+  try {
+    if (list.length === 0) {
+      await AsyncStorage.removeItem(PENDING_DELETES_STORAGE_KEY);
+    } else {
+      await AsyncStorage.setItem(
+        PENDING_DELETES_STORAGE_KEY,
+        JSON.stringify(list.slice(-100))
+      );
+    }
+  } catch {}
+};
+
+const ensurePendingDeletesLoaded = async () => {
+  if (pendingDeletesLoaded) return;
+  const list = await readPendingDeletesFromDisk();
+  for (const item of list) {
+    if (item?.commentId) pendingDeleteIds.add(String(item.commentId));
+  }
+  pendingDeletesLoaded = true;
+};
+
+const addPendingDelete = async (commentId: string, chapterId: string) => {
+  pendingDeleteIds.add(commentId);
+  const existing = await readPendingDeletesFromDisk();
+  const next = [
+    ...existing.filter((d) => d.commentId !== commentId),
+    { commentId, chapterId, queuedAt: Date.now() },
+  ];
+  await writePendingDeletesToDisk(next);
+};
+
+const removePendingDelete = async (commentId: string) => {
+  pendingDeleteIds.delete(commentId);
+  const existing = await readPendingDeletesFromDisk();
+  const next = existing.filter((d) => d.commentId !== commentId);
+  await writePendingDeletesToDisk(next);
+};
+
+const flushPendingCommentDeletes = async (
+  accessToken?: string | null,
+  userEmail?: string | null
+) => {
+  if (pendingDeletesFlushPromise) return pendingDeletesFlushPromise;
+  pendingDeletesFlushPromise = (async () => {
+    try {
+      await ensurePendingDeletesLoaded();
+      const list = await readPendingDeletesFromDisk();
+      if (list.length === 0) return;
+      const headers = await buildAuthHeaders(accessToken, userEmail);
+      const remaining: PendingDeleteEntry[] = [];
+      for (const item of list) {
+        try {
+          const res = await api.post(
+            "/chapter/comment/remove",
+            { commentId: item.commentId, chapterId: item.chapterId },
+            { headers, timeout: 12000 }
+          );
+          if (res?.data?.success) {
+            pendingDeleteIds.delete(item.commentId);
+          } else {
+            remaining.push(item);
+          }
+        } catch (err: any) {
+          const status = err?.response?.status;
+          if (status === 400 || status === 403 || status === 404) {
+            pendingDeleteIds.delete(item.commentId);
+          } else {
+            remaining.push(item);
+          }
+        }
+      }
+      await writePendingDeletesToDisk(remaining);
+    } finally {
+      pendingDeletesFlushPromise = null;
+    }
+  })();
+  return pendingDeletesFlushPromise;
+};
 
 const enqueueThreadMutation = (
   queueKey: string,
@@ -868,6 +968,7 @@ const CommentsDrawer = ({
       }
 
       try {
+        await ensurePendingDeletesLoaded();
         const headers = await buildAuthHeaders(accessToken, user?.email);
         if (controller.signal.aborted || !mountedRef.current) return;
 
@@ -894,7 +995,9 @@ const CommentsDrawer = ({
 
         if (Array.isArray(freshComments)) {
           setFetchError(null);
-          const valid = stripTempComments(freshComments);
+          const valid = stripTempComments(freshComments).filter(
+            (c) => !pendingDeleteIds.has(String(c._id))
+          );
           if (append) {
             setComments((prev) => {
               const seenIds = new Set(prev.map((c) => String(c._id)));
@@ -1070,13 +1173,17 @@ const CommentsDrawer = ({
     };
   }, [visible, chapterId, isQuestion]);
 
-  // Auto-recover if drawer opened while offline or before auth settled
+  // Auto-recover if drawer opened while offline or before auth settled, and flush pending deletes
   useEffect(() => {
-    if (visible && chapterId && isConnected && fetchError === "offline") {
-      setFetchError(null);
-      void fetchComments(null, false, comments.length > 0);
+    if (visible && chapterId && isConnected) {
+      void flushPendingCommentDeletes(accessToken, user?.email).then(() => {
+        if (fetchError === "offline" && mountedRef.current) {
+          setFetchError(null);
+          void fetchComments(null, false, comments.length > 0);
+        }
+      });
     }
-  }, [visible, chapterId, isConnected, fetchError, fetchComments, comments.length]);
+  }, [visible, chapterId, isConnected, fetchError, fetchComments, comments.length, accessToken, user?.email]);
 
   // Android keyboard sync without double-jump layout fights
   const syncAndroidKeyboardOffset = useCallback(
@@ -1439,7 +1546,11 @@ const CommentsDrawer = ({
         removePendingPost(cacheKey, commentIdToDelete);
         closeConfirmSheet();
         triggerHaptic(12);
-        setComments((prev) => prev.filter((c) => c._id !== commentIdToDelete));
+        setComments((prev) => {
+          const updated = prev.filter((c) => c._id !== commentIdToDelete);
+          persistCommentsCache(cacheKey, updated, onCommentsUpdated);
+          return updated;
+        });
         updateTotalCount(totalCountRef.current - 1);
         showToast({ title: "Comment deleted" });
         return;
@@ -1465,6 +1576,7 @@ const CommentsDrawer = ({
         return updated;
       });
       updateTotalCount(totalCountRef.current - 1);
+      await addPendingDelete(commentIdToDelete, chapterId);
 
       await enqueueThreadMutation(cacheKey, async () => {
         try {
@@ -1473,29 +1585,26 @@ const CommentsDrawer = ({
 
           let res: any = null;
           try {
-            res = await api.delete("/chapter/comment", {
-              params: payload,
-              data: payload,
+            res = await api.post("/chapter/comment/remove", payload, {
               headers,
               timeout: 15000,
             });
           } catch (delErr: any) {
             const status = delErr?.response?.status;
-            if (status === 400 || status === 404 || status === 405) {
-              res = await api.post("/chapter/comment/remove", payload, {
+            if (status === 404 || status === 405) {
+              res = await api.delete("/chapter/comment", {
+                params: payload,
+                data: payload,
                 headers,
                 timeout: 15000,
               });
             } else {
-              throw new Error(
-                delErr?.response?.data?.message ||
-                  delErr?.message ||
-                  "Could not delete comment"
-              );
+              throw delErr;
             }
           }
 
           if (res?.data?.success) {
+            await removePendingDelete(commentIdToDelete);
             void trackEvent("comment_delete", {
               chapter_id: String(chapterId || ""),
               is_qna: Boolean(isQuestion),
@@ -1507,20 +1616,32 @@ const CommentsDrawer = ({
             throw new Error(res?.data?.message || "Failed to delete comment");
           }
         } catch (err: any) {
+          const status = err?.response?.status;
+          const isPermanentReject = status === 403;
           console.error("Delete comment error:", err);
-          setComments((prev) => {
-            if (prev.some((c) => c._id === commentIdToDelete)) return prev;
-            const next = [...prev];
-            const insertAt = Math.min(removedIndex, next.length);
-            next.splice(insertAt, 0, targetComment);
-            persistCommentsCache(cacheKey, next, onCommentsUpdated);
-            return next;
-          });
-          updateTotalCount(totalCountRef.current + 1);
-          if (mountedRef.current) {
-            showToast({
-              title: err?.message || "Could not delete comment. Try again.",
+          if (isPermanentReject) {
+            await removePendingDelete(commentIdToDelete);
+            setComments((prev) => {
+              if (prev.some((c) => c._id === commentIdToDelete)) return prev;
+              const next = [...prev];
+              const insertAt = Math.min(removedIndex, next.length);
+              next.splice(insertAt, 0, targetComment);
+              persistCommentsCache(cacheKey, next, onCommentsUpdated);
+              return next;
             });
+            updateTotalCount(totalCountRef.current + 1);
+            if (mountedRef.current) {
+              showToast({
+                title:
+                  err?.response?.data?.message ||
+                  "You can only delete your own comment.",
+              });
+            }
+          } else {
+            // Transient/network error: keep in @pending_comment_deletes so it flushes on reconnect/reopen
+            if (mountedRef.current) {
+              showToast({ title: "Comment deleted" });
+            }
           }
         } finally {
           deletingIdsRef.current.delete(commentIdToDelete);
@@ -1602,7 +1723,7 @@ const CommentsDrawer = ({
       updateTotalCount(totalCountRef.current + 1);
       triggerHaptic(10);
 
-      void (async () => {
+      void enqueueThreadMutation(cacheKey, async () => {
         try {
           if (cancelledTempIds.has(tempId)) {
             cancelledTempIds.delete(tempId);
@@ -1755,7 +1876,7 @@ const CommentsDrawer = ({
             }
           }
         }
-      })();
+      });
     },
     [
       isConnected,

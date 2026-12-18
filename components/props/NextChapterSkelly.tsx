@@ -1,10 +1,9 @@
 import React from "react";
 import { View, StyleSheet, Dimensions } from "react-native";
-import { createShimmerPlaceholder } from "react-native-shimmer-placeholder";
+import Shimmer from "./Shimmer";
 import { LinearGradient } from "expo-linear-gradient";
 import pallete from "../../lib/Colors";
 
-const Shimmer = createShimmerPlaceholder(LinearGradient);
 
 const CARD_WIDTH = (Dimensions.get("window").width - 64) / 2;
 

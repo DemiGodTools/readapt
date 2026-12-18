@@ -1109,9 +1109,7 @@ const HomeScreen = () => {
           />
         </View>
 
-        <SectionHeader title="Something New" icon={<FeaturedIcon />} />
         <HomeCountdownPill />
-        <BannerSlider banners={bannerList} loading={loading} />
 
         {joinedSeriesId && seriesData && (
           <View style={styles.section}>
@@ -1183,14 +1181,19 @@ const HomeScreen = () => {
                   </View>
                 </View>
 
-                <Svg width={20} height={20} viewBox="0 0 16 16" fill="none">
-                  <Path
-                    fillRule="evenodd"
-                    clipRule="evenodd"
-                    d="M10.853 7.647a.5.5 0 0 1 0 .706l-5 5a.5.5 0 0 1-.706-.706L9.793 8 5.147 3.353a.5.5 0 0 1 .706-.706l5 5Z"
-                    fill={pallete.textwhite}
-                  />
-                </Svg>
+                <View style={styles.progressActionWrap}>
+                  <View style={styles.progressResumePill}>
+                    <Text style={styles.progressResumeText}>Resume</Text>
+                  </View>
+                  <Svg width={18} height={18} viewBox="0 0 16 16" fill="none">
+                    <Path
+                      fillRule="evenodd"
+                      clipRule="evenodd"
+                      d="M10.853 7.647a.5.5 0 0 1 0 .706l-5 5a.5.5 0 0 1-.706-.706L9.793 8 5.147 3.353a.5.5 0 0 1 .706-.706l5 5Z"
+                      fill={pallete.textwhite}
+                    />
+                  </Svg>
+                </View>
               </View>
             </PopButton>
           </View>
@@ -1225,34 +1228,6 @@ const HomeScreen = () => {
           <SkellyCrousel />
         ) : (
           <ContentSlider data={quickPicks} />
-        )}
-
-        {availableSeries && availableSeries.length > 0 && (
-          <>
-            <View style={{ marginTop: 8 }} />
-            <Carousel
-              loop={false}
-              width={280 + 16}
-              height={260}
-              style={{ ...styles.horizontalList, width }}
-              data={availableSeries}
-              pagingEnabled
-              snapEnabled
-              onConfigurePanGesture={(gestureChain: any) =>
-                gestureChain.activeOffsetX([-10, 10]).failOffsetY([-10, 10])
-              }
-              mode="parallax"
-              modeConfig={{
-                parallaxScrollingScale: 0.96,
-                parallaxScrollingOffset: 0,
-              }}
-              renderItem={({ item }: { item: any }) => (
-                <View style={{ width: "100%", marginHorizontal: 0 }}>
-                  {renderSeries({ item: item as ISeries })}
-                </View>
-              )}
-            />
-          </>
         )}
 
         <SectionHeader
@@ -1355,35 +1330,26 @@ const HomeScreen = () => {
           )}
         </View>
 
-        {feedSeriesFour && feedSeriesFour.length > 0 && (
-          <View style={{ marginTop: 12 }}>
-            <Carousel
-              loop={false}
-              width={280 + 16}
-              height={260}
-              style={{ ...styles.horizontalList, width }}
-              data={feedSeriesFour}
-              pagingEnabled
-              snapEnabled
-              onConfigurePanGesture={(gestureChain: any) =>
-                gestureChain.activeOffsetX([-10, 10]).failOffsetY([-10, 10])
-              }
-              mode="parallax"
-              modeConfig={{
-                parallaxScrollingScale: 0.96,
-                parallaxScrollingOffset: 0,
-              }}
-              renderItem={({ item }: { item: any }) => (
-                <View style={{ width: "100%", marginHorizontal: 0 }}>
-                  {renderSeries({ item: item as ISeries })}
-                </View>
-              )}
-            />
-          </View>
-        )}
+        <SectionHeader title="Something New" icon={<FeaturedIcon />} />
+        <BannerSlider banners={bannerList} loading={loading} />
 
         <View style={styles.endOfFeedContainer}>
           <Text style={styles.endOfFeedText}>You're all caught up!</Text>
+          <TouchableOpacity
+            activeOpacity={0.8}
+            onPress={() => navigation.navigate("Categories" as any)}
+            style={styles.exploreCategoriesBtn}
+          >
+            <Text style={styles.exploreCategoriesText}>Explore Categories</Text>
+            <Svg width={14} height={14} viewBox="0 0 16 16" fill="none">
+              <Path
+                fillRule="evenodd"
+                clipRule="evenodd"
+                d="M10.853 7.647a.5.5 0 0 1 0 .706l-5 5a.5.5 0 0 1-.706-.706L9.793 8 5.147 3.353a.5.5 0 0 1 .706-.706l5 5Z"
+                fill="#94A3B8"
+              />
+            </Svg>
+          </TouchableOpacity>
         </View>
       </ScrollView>
 
@@ -1510,6 +1476,24 @@ const styles = StyleSheet.create({
     marginRight: 12,
     minWidth: 0,
   },
+  progressActionWrap: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  progressResumePill: {
+    backgroundColor: "rgba(255, 255, 255, 0.08)",
+    borderWidth: 1,
+    borderColor: "rgba(255, 255, 255, 0.12)",
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 999,
+  },
+  progressResumeText: {
+    fontSize: 11,
+    fontWeight: "600",
+    color: "#F8FAFC",
+  },
   progressTitle: {
     fontSize: 20,
     fontWeight: "600",
@@ -1557,7 +1541,8 @@ const styles = StyleSheet.create({
   endOfFeedContainer: {
     alignItems: "center",
     justifyContent: "center",
-    paddingVertical: 36,
+    paddingVertical: 32,
+    gap: 12,
   },
   endOfFeedText: {
     color: "#6b7280",
@@ -1565,6 +1550,22 @@ const styles = StyleSheet.create({
     fontWeight: "600",
     letterSpacing: 0.8,
     textTransform: "uppercase",
+  },
+  exploreCategoriesBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: 999,
+    backgroundColor: "rgba(255, 255, 255, 0.05)",
+    borderWidth: 1,
+    borderColor: "rgba(255, 255, 255, 0.1)",
+  },
+  exploreCategoriesText: {
+    color: "#CBD5E1",
+    fontSize: 12.5,
+    fontWeight: "600",
   },
 });
 

@@ -1,4 +1,4 @@
-import React, { useState, useRef, memo } from "react";
+import React, { useState, useRef, useEffect, useCallback, memo } from "react";
 import {
   View,
   Text,
@@ -10,13 +10,17 @@ import {
   Dimensions,
   StyleSheet,
 } from "react-native";
+import AsyncStorage from "@react-native-async-storage/async-storage";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import Svg, { Polyline } from "react-native-svg";
+import { MaterialIcons } from "@expo/vector-icons";
 import QuestionCard from "../props/QuestionCard";
 import CommentsDrawer from "../props/Comments";
 import { resolveQnaCommentsCount } from "../../lib/chapterStats";
 
 const { width: SCREEN_WIDTH } = Dimensions.get("window");
+const FINISHED_QNA_PREFIX = "@qna_finished_";
+const finishedQnaMemorySet = new Set<string>();
 
 interface ChapterQnaModalProps {
   visible: boolean;
@@ -34,7 +38,7 @@ interface ChapterQnaModalProps {
   onOpenQnaComments: (qId: string) => void;
   onCloseQnaComments: () => void;
   onQnaCommentCountChange: (nextTotal: number) => void;
-  onOpenCompletionModal?: () => void;
+  onOpenCompletionModal?: (reviewOnly?: boolean) => void;
 }
 
 export const ChapterQnaModal = memo(
@@ -57,13 +61,54 @@ export const ChapterQnaModal = memo(
     onOpenCompletionModal,
   }: ChapterQnaModalProps) => {
     const insets = useSafeAreaInsets();
+    const flatListRef = useRef<FlatList<any>>(null);
     const [currentQnaIndex, setCurrentQnaIndex] = useState(0);
+    const [hasFinishedQna, setHasFinishedQna] = useState(() =>
+      Boolean(resolvedChapterId && finishedQnaMemorySet.has(resolvedChapterId))
+    );
     const viewabilityConfig = useRef({ itemVisiblePercentThreshold: 50 }).current;
     const onViewableItemsChanged = useRef(({ viewableItems }: any) => {
       if (viewableItems && viewableItems.length > 0) {
         setCurrentQnaIndex(viewableItems[0].index);
       }
     }).current;
+
+    useEffect(() => {
+      if (!resolvedChapterId) {
+        setHasFinishedQna(false);
+        return;
+      }
+      if (finishedQnaMemorySet.has(resolvedChapterId)) {
+        setHasFinishedQna(true);
+        return;
+      }
+      let cancelled = false;
+      AsyncStorage.getItem(`${FINISHED_QNA_PREFIX}${resolvedChapterId}`)
+        .then((val) => {
+          if (cancelled) return;
+          const done = val === "1";
+          if (done) finishedQnaMemorySet.add(resolvedChapterId);
+          setHasFinishedQna(done);
+        })
+        .catch(() => {});
+      return () => {
+        cancelled = true;
+      };
+    }, [resolvedChapterId, visible]);
+
+    const handleFinishOrViewResult = useCallback(() => {
+      if (!onOpenCompletionModal) return;
+      if (!hasFinishedQna) {
+        if (resolvedChapterId) {
+          finishedQnaMemorySet.add(resolvedChapterId);
+          AsyncStorage.setItem(`${FINISHED_QNA_PREFIX}${resolvedChapterId}`, "1").catch(() => {});
+        }
+        setHasFinishedQna(true);
+        onOpenCompletionModal(false);
+      } else {
+        onOpenCompletionModal(true);
+      }
+    }, [hasFinishedQna, resolvedChapterId, onOpenCompletionModal]);
 
     const allCompleted = Boolean(
       Array.isArray(questions) &&
@@ -78,12 +123,18 @@ export const ChapterQnaModal = memo(
         visible={visible}
         animationType="slide"
         transparent={false}
-        onRequestClose={onRequestClose}
+        onRequestClose={() => {
+          if (showQnaComments) {
+            onCloseQnaComments();
+            return;
+          }
+          onRequestClose();
+        }}
       >
         <View
           style={{
             flex: 1,
-            backgroundColor: "#08090a",
+            backgroundColor: "#0B0F17",
             paddingTop: insets.top + 8,
             paddingBottom: insets.bottom,
           }}
@@ -91,15 +142,18 @@ export const ChapterQnaModal = memo(
           <View style={styles.qnaHeader}>
             <TouchableOpacity
               onPress={onClose}
+              activeOpacity={0.75}
+              style={styles.headerCloseBtn}
               hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
+              accessibilityLabel="Close Q&A"
             >
               <Svg
-                width={28}
-                height={28}
+                width={22}
+                height={22}
                 viewBox="0 0 24 24"
                 fill="none"
-                stroke="#ffffff"
-                strokeWidth="2.5"
+                stroke="#F8FAFC"
+                strokeWidth="2.3"
                 strokeLinecap="round"
                 strokeLinejoin="round"
               >
@@ -109,11 +163,36 @@ export const ChapterQnaModal = memo(
 
             {allCompleted && onOpenCompletionModal ? (
               <TouchableOpacity
-                onPress={onOpenCompletionModal}
+                onPress={handleFinishOrViewResult}
                 activeOpacity={0.8}
-                style={styles.viewResultsBtn}
+                style={[
+                  styles.headerActionBtn,
+                  hasFinishedQna ? styles.viewResultBtn : styles.finishBtn,
+                ]}
               >
-                <Text style={styles.viewResultsBtnText}>View Results →</Text>
+                <MaterialIcons
+                  name={hasFinishedQna ? "insights" : "task-alt"}
+                  size={15}
+                  color={hasFinishedQna ? "#38BDF8" : "#34D399"}
+                />
+                <Text
+                  style={[
+                    styles.headerActionText,
+                    hasFinishedQna
+                      ? styles.viewResultBtnText
+                      : styles.finishBtnText,
+                  ]}
+                >
+                  {hasFinishedQna ? "View Result" : "Finish"}
+                </Text>
+                {hasFinishedQna ? (
+                  <MaterialIcons
+                    name="chevron-right"
+                    size={16}
+                    color="#94A3B8"
+                    style={styles.viewResultChevron}
+                  />
+                ) : null}
               </TouchableOpacity>
             ) : null}
           </View>
@@ -132,14 +211,25 @@ export const ChapterQnaModal = memo(
                   const isSolved = solvedIds.has(String(q?._id));
                   const isCurrent = i === currentQnaIndex;
 
-                  let bgColor = "#374151";
-                  if (isSolved) bgColor = "#34d399";
-                  else if (isCurrent) bgColor = "#60a5fa";
+                  let bgColor = "rgba(255, 255, 255, 0.14)";
+                  if (isSolved) bgColor = "#10B981";
+                  else if (isCurrent) bgColor = "#38BDF8";
 
                   return (
-                    <View
+                    <TouchableOpacity
                       key={`seg_${i}`}
-                      style={[styles.segmentPill, { backgroundColor: bgColor }]}
+                      activeOpacity={0.75}
+                      onPress={() => {
+                        flatListRef.current?.scrollToIndex({
+                          index: i,
+                          animated: true,
+                        });
+                      }}
+                      style={[
+                        styles.segmentPill,
+                        { backgroundColor: bgColor },
+                        isCurrent && styles.segmentPillActive,
+                      ]}
                     />
                   );
                 })}
@@ -147,17 +237,22 @@ export const ChapterQnaModal = memo(
 
               <View style={styles.progressLegendsRow}>
                 <View style={styles.legendItem}>
-                  <View style={[styles.legendDot, { backgroundColor: "#34d399" }]} />
-                  <Text style={styles.legendText}>Submitted {solvedIds.size}</Text>
+                  <View style={[styles.legendDot, { backgroundColor: "#10B981" }]} />
+                  <Text style={styles.legendText}>Answered {solvedIds.size}</Text>
                 </View>
                 <View style={styles.legendItem}>
-                  <View style={[styles.legendDot, { backgroundColor: "#60a5fa" }]} />
+                  <View style={[styles.legendDot, { backgroundColor: "#38BDF8" }]} />
                   <Text style={styles.legendText}>Current {currentQnaIndex + 1}</Text>
                 </View>
                 <View style={styles.legendItem}>
-                  <View style={[styles.legendDot, { backgroundColor: "#374151" }]} />
+                  <View
+                    style={[
+                      styles.legendDot,
+                      { backgroundColor: "rgba(255, 255, 255, 0.24)" },
+                    ]}
+                  />
                   <Text style={styles.legendText}>
-                    Unanswered {Math.max(0, questions.length - solvedIds.size)}
+                    Remaining {Math.max(0, questions.length - solvedIds.size)}
                   </Text>
                 </View>
               </View>
@@ -167,6 +262,7 @@ export const ChapterQnaModal = memo(
           <View style={{ flex: 1, justifyContent: "center" }}>
             {questions && questions.length > 0 ? (
               <FlatList
+                ref={flatListRef}
                 data={questions}
                 keyExtractor={(item: any, index: number) =>
                   item?._id ? String(item._id) : `q_${index}`
@@ -258,19 +354,50 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    paddingHorizontal: 18,
-    paddingBottom: 12,
+    paddingHorizontal: 20,
+    paddingBottom: 14,
   },
-  viewResultsBtn: {
-    backgroundColor: "#10B981",
+  headerCloseBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: "rgba(255, 255, 255, 0.06)",
+    borderWidth: 1,
+    borderColor: "rgba(255, 255, 255, 0.08)",
+  },
+  headerActionBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    height: 36,
     paddingHorizontal: 14,
-    paddingVertical: 7,
     borderRadius: 999,
+    borderWidth: 1,
+    gap: 6,
   },
-  viewResultsBtnText: {
-    color: "#06101D",
+  finishBtn: {
+    backgroundColor: "rgba(16, 185, 129, 0.14)",
+    borderColor: "rgba(16, 185, 129, 0.35)",
+  },
+  viewResultBtn: {
+    backgroundColor: "rgba(255, 255, 255, 0.07)",
+    borderColor: "rgba(255, 255, 255, 0.14)",
+    paddingRight: 10,
+  },
+  headerActionText: {
     fontSize: 13,
-    fontWeight: "700",
+    fontWeight: "600",
+    letterSpacing: 0.2,
+  },
+  finishBtnText: {
+    color: "#34D399",
+  },
+  viewResultBtnText: {
+    color: "#F8FAFC",
+  },
+  viewResultChevron: {
+    marginLeft: -2,
   },
   segmentedProgressContainer: {
     paddingHorizontal: 20,
@@ -285,23 +412,27 @@ const styles = StyleSheet.create({
   progressTitle: {
     fontSize: 13,
     fontWeight: "600",
-    color: "#ffffff",
+    color: "#F8FAFC",
   },
   progressCount: {
     fontSize: 12,
     fontWeight: "600",
-    color: "#01796F",
+    color: "#38BDF8",
   },
   segmentsRow: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 4,
+    gap: 5,
     marginBottom: 10,
   },
   segmentPill: {
     flex: 1,
     height: 4,
     borderRadius: 2,
+  },
+  segmentPillActive: {
+    height: 5,
+    borderRadius: 2.5,
   },
   progressLegendsRow: {
     flexDirection: "row",
@@ -319,8 +450,8 @@ const styles = StyleSheet.create({
     borderRadius: 3,
   },
   legendText: {
-    fontSize: 11,
-    color: "#9ca3af",
+    fontSize: 11.5,
+    color: "#94A3B8",
   },
   emptyQnaState: {
     alignItems: "center",

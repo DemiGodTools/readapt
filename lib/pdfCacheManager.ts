@@ -1,12 +1,14 @@
 import * as FileSystem from "expo-file-system/legacy";
+import * as Crypto from "expo-crypto";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { getActiveUserId } from "./downloadManager";
 
 const PDF_CACHE_DIR = `${FileSystem.cacheDirectory || ""}pdf_cache/`;
+const PDF_STREAM_CACHE_DIR = `${FileSystem.cacheDirectory || ""}pdf_stream/`;
 const PDF_CACHE_INDEX_KEY = "@readapt_pdf_cache_index_v1";
 const PDF_CANVAS_THEME_KEY = "pdf_canvas_theme";
 const PDF_DIM_OPACITY_KEY = "pdf_dim_opacity";
-const MAX_PDF_CACHE_BYTES = 250 * 1024 * 1024; // 250MB bounded LRU cache
+const MAX_PDF_CACHE_BYTES = 150 * 1024 * 1024; // 150MB bounded LRU cache (paired with 150MB native stream cache)
 const MIN_VALID_PDF_BYTES = 512;
 
 export type CachedCanvasTheme = "light" | "dim" | "dark";
@@ -44,6 +46,13 @@ let legacyCleaned = false;
 export const normalizeMediaUrl = (url?: string | null): string => {
   if (!url || typeof url !== "string") return "";
   return url.trim();
+};
+
+export const stripMediaUrlQuery = (url?: string | null): string => {
+  const clean = normalizeMediaUrl(url);
+  if (!clean) return "";
+  const q = clean.indexOf("?");
+  return q >= 0 ? clean.slice(0, q) : clean;
 };
 
 export const getFastUrlHash = (str: string): string => {
@@ -318,7 +327,7 @@ export const PdfCacheManager = {
     const entry = cacheIndex.get(key);
     if (!entry) return null;
 
-    if (expectedUrl && entry.url !== normalizeMediaUrl(expectedUrl)) {
+    if (expectedUrl && stripMediaUrlQuery(entry.url) !== stripMediaUrlQuery(expectedUrl)) {
       return null;
     }
 
@@ -365,7 +374,7 @@ export const PdfCacheManager = {
 
     // 2. Remove stale older-URL files for the same user+chapter
     const staleEntry = cacheIndex.get(key);
-    if (staleEntry && staleEntry.url !== cleanUrl) {
+    if (staleEntry && stripMediaUrlQuery(staleEntry.url) !== stripMediaUrlQuery(cleanUrl)) {
       await FileSystem.deleteAsync(staleEntry.localUri, { idempotent: true }).catch(
         () => {}
       );
@@ -480,7 +489,9 @@ export const PdfCacheManager = {
     const userId = await getActiveUserId();
     const key = buildUserCacheKey(userId, chapterId);
     const entry = cacheIndex.get(key);
+    const urlsToClear = new Set<string>();
     if (entry) {
+      if (entry.url) urlsToClear.add(stripMediaUrlQuery(entry.url));
       await FileSystem.deleteAsync(entry.localUri, { idempotent: true }).catch(
         () => {}
       );
@@ -494,6 +505,23 @@ export const PdfCacheManager = {
       await FileSystem.deleteAsync(fileUriToDelete, { idempotent: true }).catch(
         () => {}
       );
+    }
+    if (fileUriToDelete && /^https?:\/\//i.test(fileUriToDelete)) {
+      urlsToClear.add(stripMediaUrlQuery(fileUriToDelete));
+    }
+    for (const baseUrl of urlsToClear) {
+      if (!baseUrl) continue;
+      try {
+        const digest = await Crypto.digestStringAsync(
+          Crypto.CryptoDigestAlgorithm.SHA256,
+          baseUrl
+        );
+        const shortHash = digest.slice(0, 24);
+        await Promise.all([
+          FileSystem.deleteAsync(`${PDF_STREAM_CACHE_DIR}${shortHash}.bin`, { idempotent: true }).catch(() => {}),
+          FileSystem.deleteAsync(`${PDF_STREAM_CACHE_DIR}${shortHash}.meta`, { idempotent: true }).catch(() => {}),
+        ]);
+      } catch {}
     }
     await AsyncStorage.multiRemove([
       `fast_pdf_uri_${chapterId}`,

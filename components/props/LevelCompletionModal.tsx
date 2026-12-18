@@ -13,6 +13,7 @@ import {
   BackHandler,
 } from "react-native";
 import Svg, { Path, Circle, Rect } from "react-native-svg";
+import { MaterialIcons } from "@expo/vector-icons";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import {
   Gesture,
@@ -29,6 +30,7 @@ import Animated, {
   Easing,
   runOnJS,
   interpolate,
+  Extrapolation,
 } from "react-native-reanimated";
 
 const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get("window");
@@ -340,6 +342,7 @@ const FallingConfettiPiece = ({
 
 export interface LevelCompletionModalProps {
   visible: boolean;
+  reviewOnly?: boolean;
   onClose: () => void;
   onNextLevel?: () => void;
   contentType?: "framework" | "series" | "standalone";
@@ -371,6 +374,7 @@ const OPTION_LETTERS = ["A", "B", "C", "D", "E", "F"];
 
 export default function LevelCompletionModal({
   visible,
+  reviewOnly = false,
   onClose,
   onNextLevel,
   contentType = "framework",
@@ -389,6 +393,8 @@ export default function LevelCompletionModal({
   const [isReviewOpen, setIsReviewOpen] = useState(false);
 
   const reviewSheetY = useSharedValue(SCREEN_HEIGHT);
+  const reviewDragStartY = useSharedValue(0);
+  const scrollOffset = useSharedValue(0);
   const badgeScale = useSharedValue(0.65);
   const badgeOpacity = useSharedValue(0);
   const haloPulse = useSharedValue(1);
@@ -397,59 +403,74 @@ export default function LevelCompletionModal({
   const actionsEntrance = useSharedValue(0);
 
   useEffect(() => {
-    if (visible) {
-      try {
-        Vibration.vibrate(140);
-      } catch (_) {}
-
-      badgeScale.value = 0.65;
-      badgeOpacity.value = 0;
-      haloPulse.value = 1;
-      headerEntrance.value = 0;
-      cardsEntrance.value = 0;
-      actionsEntrance.value = 0;
-
-      badgeOpacity.value = withTiming(1, {
-        duration: 280,
-        easing: Easing.out(Easing.cubic),
-      });
-      badgeScale.value = withTiming(1, {
-        duration: 360,
-        easing: Easing.out(Easing.cubic),
-      });
-
-      haloPulse.value = withDelay(
-        350,
-        withRepeat(
-          withSequence(
-            withTiming(1.07, {
-              duration: 1300,
-              easing: Easing.inOut(Easing.sin),
-            }),
-            withTiming(1, {
-              duration: 1300,
-              easing: Easing.inOut(Easing.sin),
-            })
-          ),
-          -1,
-          true
-        )
-      );
-
-      headerEntrance.value = withDelay(
-        120,
-        withTiming(1, { duration: 320, easing: Easing.out(Easing.cubic) })
-      );
-      cardsEntrance.value = withDelay(
-        210,
-        withTiming(1, { duration: 340, easing: Easing.out(Easing.cubic) })
-      );
-      actionsEntrance.value = withDelay(
-        300,
-        withTiming(1, { duration: 340, easing: Easing.out(Easing.cubic) })
-      );
+    if (!visible) {
+      setIsReviewOpen(false);
+      reviewSheetY.value = SCREEN_HEIGHT;
+      return;
     }
-  }, [visible]);
+
+    if (reviewOnly) {
+      scrollOffset.value = 0;
+      setIsReviewOpen(true);
+      reviewSheetY.value = SCREEN_HEIGHT;
+      reviewSheetY.value = withTiming(0, {
+        duration: 240,
+        easing: Easing.out(Easing.cubic),
+      });
+      return;
+    }
+
+    try {
+      Vibration.vibrate(140);
+    } catch (_) {}
+
+    badgeScale.value = 0.65;
+    badgeOpacity.value = 0;
+    haloPulse.value = 1;
+    headerEntrance.value = 0;
+    cardsEntrance.value = 0;
+    actionsEntrance.value = 0;
+
+    badgeOpacity.value = withTiming(1, {
+      duration: 280,
+      easing: Easing.out(Easing.cubic),
+    });
+    badgeScale.value = withTiming(1, {
+      duration: 360,
+      easing: Easing.out(Easing.cubic),
+    });
+
+    haloPulse.value = withDelay(
+      350,
+      withRepeat(
+        withSequence(
+          withTiming(1.07, {
+            duration: 1300,
+            easing: Easing.inOut(Easing.sin),
+          }),
+          withTiming(1, {
+            duration: 1300,
+            easing: Easing.inOut(Easing.sin),
+          })
+        ),
+        -1,
+        true
+      )
+    );
+
+    headerEntrance.value = withDelay(
+      120,
+      withTiming(1, { duration: 320, easing: Easing.out(Easing.cubic) })
+    );
+    cardsEntrance.value = withDelay(
+      210,
+      withTiming(1, { duration: 340, easing: Easing.out(Easing.cubic) })
+    );
+    actionsEntrance.value = withDelay(
+      300,
+      withTiming(1, { duration: 340, easing: Easing.out(Easing.cubic) })
+    );
+  }, [visible, reviewOnly]);
 
   const badgeAnimatedStyle = useAnimatedStyle(() => ({
     opacity: badgeOpacity.value,
@@ -540,6 +561,7 @@ export default function LevelCompletionModal({
     : `You've answered all ${totalQuestions} questions in ${levelTitle || `Chapter ${levelNumber}`}.`;
 
   const openReviewSheet = () => {
+    scrollOffset.value = 0;
     setIsReviewOpen(true);
     reviewSheetY.value = withTiming(0, {
       duration: 260,
@@ -547,39 +569,89 @@ export default function LevelCompletionModal({
     });
   };
 
+  const finishCloseReviewSheet = useCallback(() => {
+    setIsReviewOpen(false);
+    if (reviewOnly) {
+      onClose();
+    }
+  }, [reviewOnly, onClose]);
+
   const closeReviewSheet = useCallback(() => {
     reviewSheetY.value = withTiming(
       SCREEN_HEIGHT,
       { duration: 220, easing: Easing.in(Easing.cubic) },
       (finished) => {
         if (finished) {
-          runOnJS(setIsReviewOpen)(false);
+          runOnJS(finishCloseReviewSheet)();
         }
       }
     );
-  }, [reviewSheetY]);
+  }, [reviewSheetY, finishCloseReviewSheet]);
+
+  const nativeScrollGesture = useMemo(() => Gesture.Native(), []);
 
   const reviewGesture = useMemo(
     () =>
       Gesture.Pan()
-        .onChange((event) => {
-          if (event.translationY > 0) reviewSheetY.value = event.translationY;
+        .activeOffsetY(10)
+        .simultaneousWithExternalGesture(nativeScrollGesture)
+        .onStart(() => {
+          "worklet";
+          reviewDragStartY.value = reviewSheetY.value;
+        })
+        .onUpdate((event) => {
+          "worklet";
+          if (scrollOffset.value <= 2 && event.translationY > 0) {
+            reviewSheetY.value = Math.max(
+              0,
+              reviewDragStartY.value + event.translationY
+            );
+          }
         })
         .onEnd((event) => {
-          if (event.translationY > 80 || event.velocityY > 600) {
-            runOnJS(closeReviewSheet)();
+          "worklet";
+          if (
+            reviewSheetY.value > 110 ||
+            (scrollOffset.value <= 2 &&
+              event.velocityY > 600 &&
+              event.translationY > 15)
+          ) {
+            reviewSheetY.value = withTiming(
+              SCREEN_HEIGHT,
+              { duration: 220, easing: Easing.in(Easing.cubic) },
+              (finished) => {
+                if (finished) {
+                  runOnJS(finishCloseReviewSheet)();
+                }
+              }
+            );
           } else {
             reviewSheetY.value = withTiming(0, {
-              duration: 180,
+              duration: 200,
               easing: Easing.out(Easing.cubic),
             });
           }
         }),
-    [closeReviewSheet, reviewSheetY]
+    [
+      finishCloseReviewSheet,
+      nativeScrollGesture,
+      reviewDragStartY,
+      reviewSheetY,
+      scrollOffset,
+    ]
   );
 
   const reviewSheetStyle = useAnimatedStyle(() => ({
     transform: [{ translateY: reviewSheetY.value }],
+  }));
+
+  const reviewBackdropStyle = useAnimatedStyle(() => ({
+    opacity: interpolate(
+      reviewSheetY.value,
+      [0, SCREEN_HEIGHT * 0.82],
+      [1, 0],
+      Extrapolation.CLAMP
+    ),
   }));
 
   useEffect(() => {
@@ -603,7 +675,7 @@ export default function LevelCompletionModal({
     <Modal
       visible={visible}
       animationType="fade"
-      transparent={false}
+      transparent={reviewOnly}
       statusBarTranslucent
       onRequestClose={() => {
         if (isReviewOpen) {
@@ -613,37 +685,44 @@ export default function LevelCompletionModal({
         }
       }}
     >
-      <GestureHandlerRootView style={styles.rootContainer}>
-        {/* Full-screen unclipped confetti shower */}
-        <View style={styles.fullScreenConfettiLayer} pointerEvents="none">
-          {SHOWER_PARTICLES.map((item) => (
-            <FallingConfettiPiece key={item.id} item={item} active={visible} />
-          ))}
-        </View>
+      <GestureHandlerRootView
+        style={[
+          styles.rootContainer,
+          reviewOnly && { backgroundColor: "transparent" },
+        ]}
+      >
+        {!reviewOnly && (
+          <>
+            {/* Full-screen unclipped confetti shower */}
+            <View style={styles.fullScreenConfettiLayer} pointerEvents="none">
+              {SHOWER_PARTICLES.map((item) => (
+                <FallingConfettiPiece key={item.id} item={item} active={visible} />
+              ))}
+            </View>
 
-        {/* Top Header */}
-        <View
-          style={[styles.topBar, { paddingTop: Math.max(insets.top + 8, 20) }]}
-        >
-          <TouchableOpacity
-            style={styles.backBtn}
-            onPress={onClose}
-            hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
-            accessibilityLabel="Close"
-          >
-            <CloseModalIcon />
-          </TouchableOpacity>
+            {/* Top Header */}
+            <View
+              style={[styles.topBar, { paddingTop: Math.max(insets.top + 8, 20) }]}
+            >
+              <TouchableOpacity
+                style={styles.backBtn}
+                onPress={onClose}
+                hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
+                accessibilityLabel="Close"
+              >
+                <CloseModalIcon />
+              </TouchableOpacity>
 
-          <View style={styles.topBarSpacer} />
-        </View>
+              <View style={styles.topBarSpacer} />
+            </View>
 
-        <ScrollView
-          showsVerticalScrollIndicator={false}
-          contentContainerStyle={[
-            styles.scrollContent,
-            { paddingBottom: Math.max(insets.bottom + 24, 32) },
-          ]}
-        >
+            <ScrollView
+              showsVerticalScrollIndicator={false}
+              contentContainerStyle={[
+                styles.scrollContent,
+                { paddingBottom: Math.max(insets.bottom + 24, 32) },
+              ]}
+            >
           {/* Center Burst + Glowing Checkmark Badge */}
           <View style={styles.celebrationWrapper}>
             <View style={styles.burstAnchor} pointerEvents="none">
@@ -770,13 +849,20 @@ export default function LevelCompletionModal({
             </TouchableOpacity>
           </Animated.View>
         </ScrollView>
+          </>
+        )}
 
         {/* Review Answers / Levels Bottom Sheet */}
         {isReviewOpen && (
           <View style={StyleSheet.absoluteFillObject} pointerEvents="box-none">
-            <Pressable style={styles.sheetBackdrop} onPress={closeReviewSheet} />
-            <Animated.View style={[styles.reviewSheetPanel, reviewSheetStyle]}>
-              <GestureDetector gesture={reviewGesture}>
+            <Animated.View style={[styles.sheetBackdrop, reviewBackdropStyle]}>
+              <Pressable
+                style={StyleSheet.absoluteFill}
+                onPress={closeReviewSheet}
+              />
+            </Animated.View>
+            <GestureDetector gesture={reviewGesture}>
+              <Animated.View style={[styles.reviewSheetPanel, reviewSheetStyle]}>
                 <View style={styles.sheetTopArea}>
                   <View style={styles.sheetDragHandle} />
 
@@ -787,13 +873,6 @@ export default function LevelCompletionModal({
                           ? "Review Levels"
                           : "Review Answers"}
                       </Text>
-                      <View style={styles.scorePill}>
-                        <Text style={styles.scorePillText}>
-                          {isAllLevelsCompleted
-                            ? `${totalLevels}/${totalLevels} Levels • ${accuracyRate}% Accuracy`
-                            : `${correctCount}/${totalQuestions} Marks • ${accuracyRate}% Accuracy`}
-                        </Text>
-                      </View>
                     </View>
 
                     <TouchableOpacity
@@ -801,19 +880,76 @@ export default function LevelCompletionModal({
                       onPress={closeReviewSheet}
                       hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
                     >
-                      <CloseIcon />
+                      <MaterialIcons
+                        name="close"
+                        size={18}
+                        color={THEME.textSecondary}
+                      />
                     </TouchableOpacity>
                   </View>
-                </View>
-              </GestureDetector>
 
-              <ScrollView
-                showsVerticalScrollIndicator={true}
-                nestedScrollEnabled={true}
-                bounces={true}
-                style={{ flex: 1 }}
-                contentContainerStyle={styles.questionsReviewScroll}
-              >
+                  <View style={styles.scoreSummaryStrip}>
+                    <View style={styles.scoreStatChip}>
+                      <MaterialIcons
+                        name="task-alt"
+                        size={14}
+                        color={THEME.primaryBlue}
+                      />
+                      <Text style={styles.scoreStatText}>
+                        {isAllLevelsCompleted
+                          ? `${totalLevels}/${totalLevels} Levels`
+                          : `${correctCount}/${totalQuestions} Correct`}
+                      </Text>
+                    </View>
+
+                    <View
+                      style={[
+                        styles.scoreStatChip,
+                        {
+                          backgroundColor:
+                            accuracyRate < 50
+                              ? "rgba(239, 68, 68, 0.12)"
+                              : accuracyRate < 80
+                              ? "rgba(245, 158, 11, 0.12)"
+                              : "rgba(16, 185, 129, 0.12)",
+                          borderColor:
+                            accuracyRate < 50
+                              ? "rgba(239, 68, 68, 0.28)"
+                              : accuracyRate < 80
+                              ? "rgba(245, 158, 11, 0.28)"
+                              : "rgba(16, 185, 129, 0.28)",
+                        },
+                      ]}
+                    >
+                      <MaterialIcons
+                        name="insights"
+                        size={14}
+                        color={accuracyColor}
+                      />
+                      <Text
+                        style={[
+                          styles.scoreStatText,
+                          { color: accuracyColor },
+                        ]}
+                      >
+                        {accuracyRate}% Accuracy
+                      </Text>
+                    </View>
+                  </View>
+                </View>
+
+                <GestureDetector gesture={nativeScrollGesture}>
+                  <ScrollView
+                    showsVerticalScrollIndicator={true}
+                    nestedScrollEnabled={true}
+                    bounces={true}
+                    scrollEventThrottle={16}
+                    onScroll={(e) => {
+                      scrollOffset.value = e.nativeEvent.contentOffset.y;
+                    }}
+                    style={{ flex: 1 }}
+                    contentContainerStyle={styles.questionsReviewScroll}
+                  >
                 {isAllLevelsCompleted &&
                 levelsSummary &&
                 levelsSummary.length > 0 ? (
@@ -904,67 +1040,55 @@ export default function LevelCompletionModal({
                         ? String(q.explanation).trim()
                         : "";
 
-                    const cardBorderColor = !hasAnswer
-                      ? "rgba(245, 158, 11, 0.4)"
-                      : isAnsCorrect
-                      ? "rgba(16, 185, 129, 0.4)"
-                      : "rgba(239, 68, 68, 0.4)";
                     const badgeBg = !hasAnswer
-                      ? "rgba(245, 158, 11, 0.15)"
+                      ? "rgba(245, 158, 11, 0.14)"
                       : isAnsCorrect
-                      ? "rgba(16, 185, 129, 0.15)"
-                      : "rgba(239, 68, 68, 0.15)";
+                      ? "rgba(16, 185, 129, 0.14)"
+                      : "rgba(239, 68, 68, 0.14)";
                     const statusColor = !hasAnswer
                       ? THEME.warningAmber
                       : isAnsCorrect
                       ? THEME.successGreen
                       : THEME.dangerRed;
+                    const statusIconName = !hasAnswer
+                      ? "radio-button-unchecked"
+                      : isAnsCorrect
+                      ? "check-circle"
+                      : "cancel";
 
                     return (
-                      <View
-                        key={qId}
-                        style={[
-                          styles.reviewCard,
-                          {
-                            borderColor: cardBorderColor,
-                          },
-                        ]}
-                      >
+                      <View key={qId} style={styles.reviewCard}>
                         <View style={styles.reviewCardTopRow}>
-                          <View
-                            style={[
-                              styles.questionNumberPill,
-                              {
-                                backgroundColor: badgeBg,
-                              },
-                            ]}
-                          >
-                            <Text
-                              style={[
-                                styles.questionNumberText,
-                                {
-                                  color: statusColor,
-                                },
-                              ]}
-                            >
-                              Question {idx + 1}
+                          <View style={styles.questionNumberPill}>
+                            <Text style={styles.questionNumberText}>
+                              Q{idx + 1}
                             </Text>
                           </View>
 
-                          <Text
+                          <View
                             style={[
-                              styles.resultStatusText,
-                              {
-                                color: statusColor,
-                              },
+                              styles.resultStatusPill,
+                              { backgroundColor: badgeBg },
                             ]}
                           >
-                            {!hasAnswer
-                              ? "Unanswered"
-                              : isAnsCorrect
-                              ? "✓ Correct (+1)"
-                              : "✗ Incorrect"}
-                          </Text>
+                            <MaterialIcons
+                              name={statusIconName}
+                              size={13}
+                              color={statusColor}
+                            />
+                            <Text
+                              style={[
+                                styles.resultStatusText,
+                                { color: statusColor },
+                              ]}
+                            >
+                              {!hasAnswer
+                                ? "Unanswered"
+                                : isAnsCorrect
+                                ? "Correct  +1"
+                                : "Incorrect"}
+                            </Text>
+                          </View>
                         </View>
 
                         <Text style={styles.questionPromptText}>
@@ -976,38 +1100,62 @@ export default function LevelCompletionModal({
                             styles.optionResultRow,
                             {
                               backgroundColor: !hasAnswer
-                                ? "rgba(245, 158, 11, 0.08)"
+                                ? "rgba(245, 158, 11, 0.07)"
                                 : isAnsCorrect
-                                ? "rgba(16, 185, 129, 0.08)"
-                                : "rgba(239, 68, 68, 0.08)",
+                                ? "rgba(16, 185, 129, 0.07)"
+                                : "rgba(239, 68, 68, 0.07)",
                               borderColor: !hasAnswer
-                                ? "rgba(245, 158, 11, 0.25)"
+                                ? "rgba(245, 158, 11, 0.22)"
                                 : isAnsCorrect
-                                ? "rgba(16, 185, 129, 0.25)"
-                                : "rgba(239, 68, 68, 0.25)",
+                                ? "rgba(16, 185, 129, 0.22)"
+                                : "rgba(239, 68, 68, 0.22)",
                             },
                           ]}
                         >
-                          <Text
+                          <View
                             style={[
-                              styles.optionLetterBadge,
-                              {
-                                color: statusColor,
-                              },
+                              styles.optionLetterCircle,
+                              { backgroundColor: badgeBg },
                             ]}
                           >
-                            {selectedLetter}.
-                          </Text>
+                            <Text
+                              style={[
+                                styles.optionLetterBadge,
+                                { color: statusColor },
+                              ]}
+                            >
+                              {selectedLetter}
+                            </Text>
+                          </View>
                           <Text style={styles.optionContentText}>
                             {selectedText}
                           </Text>
+                          <MaterialIcons
+                            name={
+                              !hasAnswer
+                                ? "remove"
+                                : isAnsCorrect
+                                ? "check"
+                                : "close"
+                            }
+                            size={16}
+                            color={statusColor}
+                            style={{ marginLeft: 8, opacity: 0.9 }}
+                          />
                         </View>
 
                         {!isAnsCorrect && (
                           <View style={styles.correctRevealRow}>
-                            <Text style={styles.correctRevealLabel}>
-                              Correct answer:
-                            </Text>
+                            <View style={styles.correctRevealHeader}>
+                              <MaterialIcons
+                                name="check-circle-outline"
+                                size={13}
+                                color={THEME.successGreen}
+                              />
+                              <Text style={styles.correctRevealLabel}>
+                                Correct Answer
+                              </Text>
+                            </View>
                             <Text style={styles.correctRevealText}>
                               {correctLetter}. {correctText}
                             </Text>
@@ -1016,9 +1164,16 @@ export default function LevelCompletionModal({
 
                         {explanationText ? (
                           <View style={styles.reviewExplanationBox}>
-                            <Text style={styles.reviewExplanationLabel}>
-                              Explanation
-                            </Text>
+                            <View style={styles.reviewExplanationHeader}>
+                              <MaterialIcons
+                                name="lightbulb-outline"
+                                size={13}
+                                color={THEME.textSecondary}
+                              />
+                              <Text style={styles.reviewExplanationLabel}>
+                                Explanation
+                              </Text>
+                            </View>
                             <Text style={styles.reviewExplanationText}>
                               {explanationText}
                             </Text>
@@ -1028,8 +1183,10 @@ export default function LevelCompletionModal({
                     );
                   })
                 )}
-              </ScrollView>
-            </Animated.View>
+                  </ScrollView>
+                </GestureDetector>
+              </Animated.View>
+            </GestureDetector>
           </View>
         )}
       </GestureHandlerRootView>
@@ -1278,21 +1435,25 @@ const styles = StyleSheet.create({
   },
   sheetTopArea: {
     width: "100%",
+    borderBottomWidth: 1,
+    borderBottomColor: "rgba(255, 255, 255, 0.06)",
+    paddingBottom: 14,
+    marginBottom: 12,
   },
   sheetDragHandle: {
-    width: 38,
+    width: 36,
     height: 4,
     borderRadius: 2,
-    backgroundColor: "rgba(255, 255, 255, 0.22)",
+    backgroundColor: "rgba(255, 255, 255, 0.2)",
     alignSelf: "center",
-    marginBottom: 16,
+    marginBottom: 14,
   },
   reviewSheetHeader: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
     paddingHorizontal: 20,
-    marginBottom: 16,
+    marginBottom: 10,
   },
   reviewHeaderLeft: {
     flex: 1,
@@ -1302,106 +1463,157 @@ const styles = StyleSheet.create({
     fontSize: 18,
     fontWeight: "700",
     color: THEME.textPrimary,
+    letterSpacing: -0.2,
   },
-  scorePill: {
-    marginTop: 5,
-    alignSelf: "flex-start",
-    backgroundColor: THEME.primaryBlueSoft,
+  scoreSummaryStrip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    paddingHorizontal: 20,
+  },
+  scoreStatChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    backgroundColor: "rgba(56, 189, 248, 0.1)",
+    borderWidth: 1,
+    borderColor: "rgba(56, 189, 248, 0.24)",
     paddingHorizontal: 10,
-    paddingVertical: 3,
-    borderRadius: 8,
+    paddingVertical: 5,
+    borderRadius: 999,
   },
-  scorePillText: {
+  scoreStatText: {
     fontSize: 12,
-    fontWeight: "700",
+    fontWeight: "600",
     color: THEME.primaryBlue,
   },
   closeSheetBtn: {
-    width: 34,
-    height: 34,
-    borderRadius: 17,
-    backgroundColor: THEME.cardBg,
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    backgroundColor: "rgba(255, 255, 255, 0.06)",
     borderWidth: 1,
-    borderColor: THEME.cardBorder,
+    borderColor: "rgba(255, 255, 255, 0.08)",
     alignItems: "center",
     justifyContent: "center",
   },
   questionsReviewScroll: {
     paddingHorizontal: 20,
     gap: 12,
-    paddingBottom: 30,
+    paddingTop: 2,
+    paddingBottom: 32,
   },
   reviewCard: {
     backgroundColor: THEME.cardBg,
-    borderRadius: 14,
-    padding: 14,
+    borderRadius: 16,
+    padding: 15,
     borderWidth: 1,
+    borderColor: THEME.cardBorder,
   },
   reviewCardTopRow: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    marginBottom: 8,
+    marginBottom: 10,
   },
   questionNumberPill: {
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 6,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 999,
+    backgroundColor: "rgba(255, 255, 255, 0.06)",
   },
   questionNumberText: {
     fontSize: 11,
     fontWeight: "700",
+    color: THEME.textSecondary,
+    letterSpacing: 0.3,
+  },
+  resultStatusPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 999,
   },
   resultStatusText: {
-    fontSize: 12,
+    fontSize: 11.5,
     fontWeight: "600",
   },
   questionPromptText: {
-    fontSize: 14,
+    fontSize: 14.5,
     fontWeight: "600",
     color: THEME.textPrimary,
-    lineHeight: 20,
-    marginBottom: 10,
+    lineHeight: 21,
+    marginBottom: 12,
   },
   optionResultRow: {
     flexDirection: "row",
     alignItems: "center",
     paddingHorizontal: 12,
     paddingVertical: 10,
-    borderRadius: 10,
+    borderRadius: 12,
     borderWidth: 1,
   },
+  optionLetterCircle: {
+    width: 24,
+    height: 24,
+    borderRadius: 12,
+    alignItems: "center",
+    justifyContent: "center",
+    marginRight: 10,
+  },
   optionLetterBadge: {
-    fontSize: 13,
+    fontSize: 12,
     fontWeight: "700",
-    marginRight: 8,
   },
   optionContentText: {
-    fontSize: 13,
+    fontSize: 13.5,
     color: THEME.textPrimary,
+    lineHeight: 19,
     flex: 1,
   },
   correctRevealRow: {
     marginTop: 8,
-    paddingLeft: 4,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    borderRadius: 11,
+    backgroundColor: "rgba(16, 185, 129, 0.07)",
+    borderWidth: 1,
+    borderColor: "rgba(16, 185, 129, 0.2)",
+  },
+  correctRevealHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    marginBottom: 3,
   },
   correctRevealLabel: {
-    fontSize: 11.5,
-    color: THEME.textSecondary,
+    fontSize: 11,
+    fontWeight: "700",
+    color: THEME.successGreen,
+    textTransform: "uppercase",
+    letterSpacing: 0.4,
   },
   correctRevealText: {
-    fontSize: 12.5,
+    fontSize: 13,
     fontWeight: "600",
-    color: THEME.successGreen,
-    marginTop: 1,
+    color: THEME.textPrimary,
+    lineHeight: 18,
   },
   reviewExplanationBox: {
     marginTop: 10,
-    padding: 10,
-    borderRadius: 10,
-    backgroundColor: "rgba(255, 255, 255, 0.04)",
+    padding: 11,
+    borderRadius: 11,
+    backgroundColor: "rgba(255, 255, 255, 0.03)",
     borderWidth: 1,
-    borderColor: "rgba(255, 255, 255, 0.08)",
+    borderColor: "rgba(255, 255, 255, 0.07)",
+  },
+  reviewExplanationHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    marginBottom: 4,
   },
   reviewExplanationLabel: {
     fontSize: 11,
@@ -1409,7 +1621,6 @@ const styles = StyleSheet.create({
     color: THEME.textSecondary,
     textTransform: "uppercase",
     letterSpacing: 0.4,
-    marginBottom: 4,
   },
   reviewExplanationText: {
     fontSize: 12.5,
