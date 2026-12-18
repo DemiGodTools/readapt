@@ -36,6 +36,33 @@ export const isRenderableUrl = (value?: string | null): value is string => {
   return trimmed.length > 0 && trimmed !== "null" && trimmed !== "undefined";
 };
 
+/**
+ * Produces a stable disk-cache key that ignores rotating CDN `?exp=...&sig=...`
+ * query params and unifies `/api/media/<key>` with `cdn.373767.xyz/<key>`.
+ */
+export const getStableImageCacheKey = (value?: string | null): string => {
+  if (!isRenderableUrl(value)) return "";
+  const trimmed = value.trim();
+  const withoutQuery = trimmed.split("?")[0];
+  if (withoutQuery.includes("/api/media/")) {
+    const key = withoutQuery.split("/api/media/")[1]?.replace(/^\/+/, "");
+    if (key) return `media:${decodeURIComponentSafe(key)}`;
+  }
+  if (withoutQuery.startsWith("https://cdn.373767.xyz/") || withoutQuery.startsWith("http://cdn.373767.xyz/")) {
+    const key = withoutQuery.replace(/^https?:\/\/cdn\.373767\.xyz\/+/, "");
+    if (key) return `media:${decodeURIComponentSafe(key)}`;
+  }
+  return trimmed.includes("exp=") && trimmed.includes("sig=") ? withoutQuery : trimmed;
+};
+
+const decodeURIComponentSafe = (val: string): string => {
+  try {
+    return decodeURIComponent(val);
+  } catch {
+    return val;
+  }
+};
+
 const FALLBACK_GRADIENTS: Array<[string, string]> = [
   ["#123a38", "#111026"],
   ["#1d1642", "#0d1b2a"],
@@ -65,15 +92,21 @@ const MAX_WARM_ENTRIES = 400;
 export const prefetchImages = async (
   urls: Array<string | undefined | null>
 ): Promise<void> => {
-  const pending = urls.filter(isRenderableUrl).filter((url) => !warmed.has(url));
+  const pending = urls.filter(isRenderableUrl).filter((url) => {
+    const key = getStableImageCacheKey(url);
+    return !warmed.has(key);
+  });
   if (pending.length === 0) return;
 
-  pending.forEach((url) => warmed.add(url));
+  pending.forEach((url) => warmed.add(getStableImageCacheKey(url)));
   if (warmed.size > MAX_WARM_ENTRIES) warmed.clear();
 
   for (let i = 0; i < pending.length; i += 4) {
     try {
-      await ExpoImage.prefetch(pending.slice(i, i + 4), IMAGE_CACHE_POLICY);
+      await ExpoImage.prefetch(
+        pending.slice(i, i + 4),
+        IMAGE_CACHE_POLICY
+      );
     } catch {
       // Best effort — the image view still loads it if this fails.
     }
@@ -130,8 +163,15 @@ const CachedImage = ({
   const [from, to] = gradientFor(label || "readapt");
   const initial = label.trim().charAt(0).toUpperCase();
 
-  // A new source deserves a fresh attempt even if the previous one failed.
+  const stableKey = getStableImageCacheKey(uri);
+  const prevStableKeyRef = useRef<string>(stableKey);
+
+  // A new source deserves a fresh attempt, but ignore rotating CDN signature refreshes for the same asset.
   useEffect(() => {
+    if (prevStableKeyRef.current === stableKey && loaded) {
+      return;
+    }
+    prevStableKeyRef.current = stableKey;
     if (retryTimerRef.current) {
       clearTimeout(retryTimerRef.current);
       retryTimerRef.current = null;
@@ -145,7 +185,7 @@ const CachedImage = ({
         retryTimerRef.current = null;
       }
     };
-  }, [uri]);
+  }, [stableKey]);
 
   // Recover failed images when the app returns to foreground so transient
   // first-login / offline errors don't stay stuck on the initial placeholder.
@@ -185,14 +225,18 @@ const CachedImage = ({
 
       {showImage ? (
         <ExpoImage
-          key={`${uri}-${retryCount}`}
-          source={headers ? { uri: uri as string, headers } : { uri: uri as string }}
+          key={`${stableKey || uri}-${retryCount}`}
+          source={
+            headers
+              ? { uri: uri as string, headers, ...(stableKey ? { cacheKey: stableKey } : {}) }
+              : { uri: uri as string, ...(stableKey ? { cacheKey: stableKey } : {}) }
+          }
           style={StyleSheet.absoluteFillObject}
           contentFit={contentFit}
           cachePolicy={IMAGE_CACHE_POLICY}
           transition={transition}
           priority={priority}
-          recyclingKey={`${uri}-${retryCount}`}
+          recyclingKey={`${stableKey || uri}-${retryCount}`}
           allowDownscaling
           blurRadius={blurRadius}
           onLoad={() => {
@@ -200,14 +244,13 @@ const CachedImage = ({
             onLoad?.();
           }}
           onError={() => {
-            if (retryCount < 2) {
-              const delay = retryCount === 0 ? 1500 : 3500;
-              setFailed(true);
+            if (retryCount < 3) {
+              const delays = [800, 2000, 4500];
+              const delay = delays[retryCount] ?? 3000;
               if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
               retryTimerRef.current = setTimeout(() => {
                 setRetryCount((c) => c + 1);
                 setFailed(false);
-                setLoaded(false);
               }, delay);
             } else {
               setFailed(true);

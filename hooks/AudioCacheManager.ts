@@ -36,9 +36,33 @@ const ensureCacheDir = async () => {
 const normalizeCacheUrl = (url: string): string => {
   if (!url) return "";
   const clean = url.trim();
-  // Strip rotating HMAC query params (?exp=...&sig=...) so CDN signed URLs hit the same cache entry
+  const withoutQuery = clean.split("?")[0];
+  // Unify `/api/media/<key>` and `https://cdn.373767.xyz/<key>?exp=...&sig=...`
+  if (withoutQuery.includes("/api/media/")) {
+    const key = withoutQuery.split("/api/media/")[1]?.replace(/^\/+/, "");
+    if (key) {
+      try {
+        return `media:${decodeURIComponent(key)}`;
+      } catch {
+        return `media:${key}`;
+      }
+    }
+  }
+  if (
+    withoutQuery.startsWith("https://cdn.373767.xyz/") ||
+    withoutQuery.startsWith("http://cdn.373767.xyz/")
+  ) {
+    const key = withoutQuery.replace(/^https?:\/\/cdn\.373767\.xyz\/+/, "");
+    if (key) {
+      try {
+        return `media:${decodeURIComponent(key)}`;
+      } catch {
+        return `media:${key}`;
+      }
+    }
+  }
   if (clean.includes("exp=") && clean.includes("sig=")) {
-    return clean.split("?")[0];
+    return withoutQuery;
   }
   return clean;
 };

@@ -1533,39 +1533,19 @@ const ProfileScreen = () => {
       setUploadProgress(0.32);
 
       let lastReportedRatio = 0.32;
-      let progressTickTimer: ReturnType<typeof setInterval> | null = setInterval(() => {
-        if (!isMountedRef.current) return;
-        setUploadProgress((prev) => {
-          if (prev >= 0.94) return prev;
-          const step = prev < 0.7 ? 0.04 : 0.02;
-          return Math.min(0.94, prev + step);
-        });
-      }, 350);
-      const stopProgressTick = () => {
-        if (progressTickTimer) {
-          clearInterval(progressTickTimer);
-          progressTickTimer = null;
-        }
-      };
-
-      let uploaded: Awaited<ReturnType<typeof uploadAvatarVariants>>;
-      try {
-        uploaded = await uploadAvatarVariants(variants, {
-          base64Fallback,
-          onProgress: (ratio) => {
-            const next = 0.32 + ratio * 0.56; // 32% -> 88% when OkHttp reports chunks
-            if (next - lastReportedRatio >= 0.04 || ratio >= 1) {
-              lastReportedRatio = next;
-              if (isMountedRef.current) {
-                setUploadProgress((prev) => Math.max(prev, next));
-              }
+      const uploaded = await uploadAvatarVariants(variants, {
+        base64Fallback,
+        onProgress: (ratio) => {
+          const next = 0.32 + ratio * 0.63; // 32% -> 95% real upload progress
+          if (next - lastReportedRatio >= 0.04 || ratio >= 1) {
+            lastReportedRatio = next;
+            if (isMountedRef.current) {
+              setUploadProgress((prev) => Math.max(prev, next));
             }
-          },
-          timeoutMs: 25000,
-        });
-      } finally {
-        stopProgressTick();
-      }
+          }
+        },
+        timeoutMs: 20000,
+      });
 
       if (isMountedRef.current) {
         setUploadProgress(1);
