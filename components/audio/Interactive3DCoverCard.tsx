@@ -7,7 +7,7 @@ import Reanimated, {
   withTiming,
   runOnJS,
 } from "react-native-reanimated";
-import CachedImage from "../props/CachedImage";
+import { Image as ExpoImage } from "expo-image";
 import { triggerTactileHaptic } from "../props/SmoothAudioSlider";
 
 interface Interactive3DCoverCardProps {
@@ -68,11 +68,13 @@ export const Interactive3DCoverCard = memo(
         <GestureDetector gesture={panGesture}>
           <Reanimated.View style={[style, styles.fs3DCardInner, animatedCardStyle]}>
             {coverUri ? (
-              <CachedImage
-                uri={coverUri}
+              <ExpoImage
+                source={{ uri: coverUri }}
                 style={styles.fsCoverImg}
+                contentFit="cover"
+                cachePolicy="memory-disk"
                 transition={0}
-                showInitial={false}
+                priority="high"
               />
             ) : (
               <View style={[styles.fsCoverImg, styles.coverPlaceholder]}>

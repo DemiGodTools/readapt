@@ -18,7 +18,6 @@ import Reanimated, {
   useSharedValue,
   useAnimatedStyle,
   withTiming,
-  withRepeat,
   cancelAnimation,
   runOnJS,
   clamp,
@@ -205,24 +204,12 @@ export const SmoothAudioSlider = memo(
     const lastLiveTimeRef = useRef(safeCurrentTime);
     const pendingSeekGuardRef = useRef<{ sec: number; until: number } | null>(null);
     const disabledShared = useSharedValue(disabled);
-    const seekingShared = useSharedValue(seeking ? 1 : 0);
-    const seekPulseAnim = useSharedValue(0);
 
-    // Clear, non-blocking feedback that the player is moving to the tapped point.
     useEffect(() => {
-      seekingShared.value = withTiming(seeking ? 1 : 0, { duration: 140 });
-      if (seeking) {
-        seekPulseAnim.value = 0;
-        seekPulseAnim.value = withRepeat(
-          withTiming(1, { duration: 850, easing: Easing.out(Easing.quad) }),
-          -1,
-          false
-        );
-      } else {
-        cancelAnimation(seekPulseAnim);
-        seekPulseAnim.value = 0;
+      if (!seeking) {
+        pendingSeekGuardRef.current = null;
       }
-    }, [seeking, seekingShared, seekPulseAnim]);
+    }, [seeking]);
 
     useEffect(() => {
       durationRef.current = effDuration;
@@ -246,15 +233,13 @@ export const SmoothAudioSlider = memo(
       }
     }, []);
 
-    useEffect(() => {
-      if (!isSeekingRef.current && !isSeekingShared.value) {
-        syncLiveTimeLabel(safeCurrentTime);
-      }
-    }, [safeCurrentTime, syncLiveTimeLabel, isSeekingShared]);
+    // Timeline & label are driven solely by subscribeToPlaybackTime (and defaultValue on mount)
+    // so parent re-renders never overwrite the handle with a stale currentTime prop.
 
     // Stable single subscription: never tears down on parent re-renders
     useEffect(() => {
       if (!active) return;
+      let isFirstSync = true;
       const unsubscribe = subscribeToPlaybackTime((liveTime: number, liveDur: number) => {
         const effDur =
           liveDur > 0 ? liveDur : durationRef.current > 0 ? durationRef.current : 0;
@@ -288,10 +273,14 @@ export const SmoothAudioSlider = memo(
           const nextRatio = effDur > 0 ? Math.max(0, Math.min(1, safeLive / effDur)) : 0;
           const safeRatio = Number.isFinite(nextRatio) ? nextRatio : 0;
 
-          // Smooth 60fps linear glide between 250ms native ticks; avoid hard backward jitter on tiny keyframe snaps
+          // Smooth 60fps linear glide between 250ms native ticks; snap immediately on first sync
           const delta = safeLive - lastLiveTimeRef.current;
           lastLiveTimeRef.current = safeLive;
-          if (delta > 0 && delta < 1.2) {
+          if (isFirstSync) {
+            isFirstSync = false;
+            cancelAnimation(ratioAnim);
+            ratioAnim.value = safeRatio;
+          } else if (delta > 0 && delta < 1.2) {
             ratioAnim.value = withTiming(safeRatio, {
               duration: 240,
               easing: Easing.linear,
@@ -336,13 +325,14 @@ export const SmoothAudioSlider = memo(
         setUserScrubbingActive(false);
         onScrubbingChange?.(false);
         const finalSec = finalRatio * durationRef.current;
-        pendingSeekGuardRef.current = { sec: finalSec, until: Date.now() + 1200 };
+        pendingSeekGuardRef.current = { sec: finalSec, until: Date.now() + 1800 };
         lastLiveTimeRef.current = finalSec;
+        isSeekingShared.value = false;
         syncLiveTimeLabel(finalSec);
         triggerTactileHaptic("medium");
         onSeek(finalSec);
       },
-      [onSeek, onScrubbingChange, syncLiveTimeLabel]
+      [onSeek, onScrubbingChange, syncLiveTimeLabel, isSeekingShared]
     );
 
     const onScrubCancel = useCallback(() => {
@@ -458,6 +448,7 @@ export const SmoothAudioSlider = memo(
             "worklet";
             if (!success || disabledShared.value) return;
             cancelAnimation(ratioAnim);
+            isSeekingShared.value = true;
             const w = trackWidth.value > 0 ? trackWidth.value : DEFAULT_TRACK_WIDTH;
             const safeX = Number.isFinite(e.x) ? e.x : 0;
             const finalRatio = clamp(safeX / w, 0, 1);
@@ -465,7 +456,7 @@ export const SmoothAudioSlider = memo(
             ratioAnim.value = safeFinal;
             runOnJS(onScrubCommit)(safeFinal);
           }),
-      [disabledShared, trackWidth, ratioAnim, onScrubCommit]
+      [disabledShared, trackWidth, ratioAnim, isSeekingShared, onScrubCommit]
     );
 
     const composedGesture = useMemo(
@@ -504,15 +495,6 @@ export const SmoothAudioSlider = memo(
       transform: [{ scale: rippleScaleAnim.value }],
     }));
 
-    const fillSeekStyle = useAnimatedStyle(() => ({
-      opacity: 1 - 0.45 * seekingShared.value,
-    }));
-
-    const seekRingStyle = useAnimatedStyle(() => ({
-      opacity: (1 - seekPulseAnim.value) * 0.55 * seekingShared.value,
-      transform: [{ scale: 0.4 + seekPulseAnim.value * 1.3 }],
-    }));
-
     return (
       <View style={[styles.container, style]}>
         <GestureDetector gesture={composedGesture}>
@@ -547,7 +529,6 @@ export const SmoothAudioSlider = memo(
                     styles.fillBar,
                     { height: trackHeight, backgroundColor: minimumTrackTintColor },
                     fillStyle,
-                    fillSeekStyle,
                   ]}
                 />
                 {tocPoints.map((pt, i) => (
@@ -590,9 +571,6 @@ export const SmoothAudioSlider = memo(
                 ]}
               >
                 {!isMini && <Reanimated.View style={[styles.rippleHalo, rippleActiveStyle]} />}
-                {seeking && (
-                  <Reanimated.View style={[styles.seekRing, seekRingStyle]} />
-                )}
                 <Reanimated.View
                   style={[
                     styles.verticalThumb,
@@ -617,7 +595,6 @@ export const SmoothAudioSlider = memo(
               style={[
                 styles.timeTextInput,
                 timeTextStyle,
-                seeking && styles.timeTextSeeking,
               ]}
             />
             <TextInput

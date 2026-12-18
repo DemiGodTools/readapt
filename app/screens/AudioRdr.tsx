@@ -19,6 +19,7 @@ import {
   DeviceEventEmitter,
   TouchableOpacity,
   BackHandler,
+  InteractionManager,
 } from "react-native";
 import Svg, {
   Path,
@@ -33,8 +34,15 @@ import { IS_EARLY_ACCESS_FREE, canUserAccessChapter } from "../../lib/entitlemen
 import { checkAndOpenSeriesGateIfBlocked } from "../../lib/seriesAccessGuard";
 import ContentCard from "../../components/props/ContentCard";
 import CachedImage from "../../components/props/CachedImage";
+import { Image as ExpoImage } from "expo-image";
 import { IChapter } from "../../types/Chapter";
-import { extractValidQuestions, getExpectedQnaCount } from "../../lib/questionUtils";
+import {
+  buildFrameworkLevelsSummary,
+  extractValidQuestions,
+  flushPendingQuestionAttempts,
+  getExpectedQnaCount,
+  hydrateChapterAnswersFromUser,
+} from "../../lib/questionUtils";
 import {
   useGlobalAudioActions,
   useAudioIsPlaying,
@@ -190,6 +198,17 @@ const {
   const [isLoading, setIsLoading] = useState(
     () => !isAlreadyActiveTrack && !getSingleDownloadedSync(chapterId)
   );
+  const [isScreenSettled, setIsScreenSettled] = useState(false);
+
+  useEffect(() => {
+    setIsScreenSettled(false);
+    const task = InteractionManager.runAfterInteractions(() => {
+      setIsScreenSettled(true);
+    });
+    return () => {
+      task.cancel();
+    };
+  }, [chapterId]);
   const [showFullscreen, setShowFullscreen] = useState(false);
   const [isFullscreenMounted, setIsFullscreenMounted] = useState(false);
   const [showLyrics, setShowLyrics] = useState(false);
@@ -298,14 +317,39 @@ const {
       })
       .catch(() => {});
   }, [chapterId]);
+
+  useEffect(() => {
+    if (isConnected) {
+      void flushPendingQuestionAttempts();
+    }
+  }, [isConnected]);
+
+  useEffect(() => {
+    if (!chapterId || !questions?.length || !user?.questionsAttempted?.length) return;
+    setUserAnswersMap((prev) => {
+      const { mergedMap, mergedSolvedIds, changed } = hydrateChapterAnswersFromUser(
+        questions,
+        user.questionsAttempted,
+        prev
+      );
+      if (!changed) return prev;
+      setSolvedIds(new Set(mergedSolvedIds));
+      AsyncStorage.multiSet([
+        [`@chapter_qna_answers_${chapterId}`, JSON.stringify(mergedMap)],
+        [`@chapter_solved_qna_${chapterId}`, JSON.stringify(mergedSolvedIds)],
+      ]).catch(() => {});
+      return mergedMap;
+    });
+  }, [chapterId, questions, user?.questionsAttempted]);
   const [showComments, setShowComments] = useState(false);
 
   useEffect(() => {
+    if (!isScreenSettled) return;
     const targetId = String((book as any)?._id || chapterId || "").trim();
     if (targetId) {
       void prefetchComments(targetId, false, accessToken, user?.email);
     }
-  }, [(book as any)?._id, chapterId, accessToken, user?.email]);
+  }, [isScreenSettled, (book as any)?._id, chapterId, accessToken, user?.email]);
   const mainScrollRef = useRef<ScrollView>(null);
   const lastAutoStartedBookIdRef = useRef<string | null>(
     isAlreadyActiveTrack ? chapterId : null
@@ -348,26 +392,24 @@ const {
 
   const fullscreenAnim = useSharedValue(0);
 
-  useEffect(() => {
-    navigation.setOptions({ headerShown: !showFullscreen });
-    return () => {
-      navigation.setOptions({ headerShown: true });
-    };
-  }, [navigation, showFullscreen]);
+  // Header stays mounted so toggling FullscreenAudioOverlay never resizes/jumps AudioRdr layout.
 
   useEffect(() => {
     if (showFullscreen) {
       setIsFullscreenMounted(true);
-      fullscreenAnim.value = withTiming(1, {
-        duration: 250,
-        easing: Easing.bezier(0.2, 0.9, 0.3, 1),
+      const raf1 = requestAnimationFrame(() => {
+        fullscreenAnim.value = withTiming(1, {
+          duration: 185,
+          easing: Easing.out(Easing.quad),
+        });
       });
+      return () => cancelAnimationFrame(raf1);
     } else if (isFullscreenMounted) {
       fullscreenAnim.value = withTiming(
         0,
         {
-          duration: 200,
-          easing: Easing.bezier(0.25, 0.1, 0.25, 1),
+          duration: 160,
+          easing: Easing.in(Easing.quad),
         },
         (finished) => {
           if (finished) {
@@ -381,10 +423,10 @@ const {
   const fullscreenAnimStyle = useAnimatedStyle(() => ({
     transform: [
       {
-        translateY: interpolate(fullscreenAnim.value, [0, 1], [SCREEN_HEIGHT + 60, 0]),
+        translateY: interpolate(fullscreenAnim.value, [0, 1], [64, 0]),
       },
     ],
-    opacity: interpolate(fullscreenAnim.value, [0, 0.05, 1], [0, 1, 1]),
+    opacity: fullscreenAnim.value,
   }));
 
   // Download Progress states
@@ -577,8 +619,9 @@ const {
   }, [chapterId, isConnected]);
 
   useEffect(() => {
+    if (!isScreenSettled) return;
     fetchQuestions();
-  }, [fetchQuestions]);
+  }, [isScreenSettled, fetchQuestions]);
 
   // Note: Next-chapter full-file preloading is intentionally omitted during active
   // streaming so ExoPlayer's SimpleCache & seek Range requests get full bandwidth.
@@ -1089,34 +1132,17 @@ const {
     currentChapterIdx === frameworkChapterList.length - 1
   );
 
-  const levelsSummary = useMemo(() => {
-    if (!frameworkChapterList.length) return [];
-    return frameworkChapterList.map((item: any, idx: number) => {
-      const c = typeof item?.content === "object" ? item.content : null;
-      const isCurrent = idx === currentChapterIdx;
-      let qCount = 0;
-      let correct = 0;
-      if (isCurrent && questions && questions.length > 0) {
-        qCount = questions.length;
-        correct = questions.reduce((acc: number, q: any) => {
-          const userAns = userAnswersMap[String(q?._id || "")];
-          return userAns?.isCorrect === true ? acc + 1 : acc;
-        }, 0);
-      } else {
-        const prevQCount = Array.isArray(c?.questions) ? c.questions.length : 5;
-        qCount = prevQCount;
-        correct = prevQCount;
-      }
-      const accRate = qCount > 0 ? Math.round((correct / qCount) * 100) : 100;
-      return {
-        levelNumber: idx + 1,
-        title: String(c?.title || `Level ${idx + 1}`),
-        totalQuestions: qCount,
-        correctCount: correct,
-        accuracy: accRate,
-      };
-    });
-  }, [frameworkChapterList, currentChapterIdx, questions, userAnswersMap]);
+  const levelsSummary = useMemo(
+    () =>
+      buildFrameworkLevelsSummary(
+        frameworkChapterList,
+        currentChapterIdx,
+        questions,
+        userAnswersMap,
+        user?.questionsAttempted
+      ),
+    [frameworkChapterList, currentChapterIdx, questions, userAnswersMap, user?.questionsAttempted]
+  );
 
   const handleOpenNextLevel = useCallback(() => {
     if (!nextChapterItem) return;
@@ -1376,11 +1402,12 @@ const {
               style={styles.coverGestureTarget}
             >
               {book?.cover ? (
-                <CachedImage
-                  uri={book.cover}
-                  label={book?.title}
+                <ExpoImage
+                  source={{ uri: book.cover }}
                   style={styles.coverImage}
-                  letterSize={72}
+                  contentFit="cover"
+                  cachePolicy="memory-disk"
+                  transition={0}
                   priority="high"
                 />
               ) : (
@@ -1506,7 +1533,7 @@ const {
           </View>
         </View>
 
-        {isFrameworkSeries ? (
+        {!isScreenSettled ? null : isFrameworkSeries ? (
           <FrameworkLevelProgress
             currentChapter={book}
             seriesData={seriesData}
@@ -1629,6 +1656,7 @@ const {
       <FullscreenAudioOverlay
         isFullscreenMounted={isFullscreenMounted}
         showFullscreen={showFullscreen}
+        fullscreenAnim={fullscreenAnim}
         fullscreenAnimStyle={fullscreenAnimStyle}
         flipAnim={flipAnim}
         showLyrics={showLyrics}
@@ -1688,14 +1716,11 @@ const {
               questions.every((q) => q?._id && next.has(String(q._id)));
             if (allCompleted) {
               markChapterQnaCompleted(chapterId);
-              if (completionModalTimerRef.current) clearTimeout(completionModalTimerRef.current);
-              completionModalTimerRef.current = setTimeout(() => {
-                setShowCompletionModal(true);
-              }, 350);
             }
             return next;
           });
         }}
+        onOpenCompletionModal={() => setShowCompletionModal(true)}
         resolvedChapterId={String(
           (book as any)?._id || chapterId || (currentTrack ? getTrackId(currentTrack) : "") || ""
         ).trim()}

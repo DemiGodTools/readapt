@@ -1,11 +1,13 @@
-import React, { useState, useEffect, useCallback, memo } from "react";
-import { View, Text, Pressable, FlatList, ActivityIndicator, StyleSheet } from "react-native";
+import React, { useState, useEffect, useCallback, useMemo, memo } from "react";
+import { View, Text, Pressable, FlatList, ActivityIndicator, StyleSheet, Dimensions, Modal } from "react-native";
+import { Gesture, GestureDetector, GestureHandlerRootView } from "react-native-gesture-handler";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import Svg, { Path, Line, Circle, Polyline, Defs, LinearGradient, Stop, Rect } from "react-native-svg";
 import Reanimated, {
   useAnimatedStyle,
   useSharedValue,
   withTiming,
+  runOnJS,
   Easing,
 } from "react-native-reanimated";
 import { IChapter } from "../../types/Chapter";
@@ -20,6 +22,8 @@ import PlaybackButtons from "./PlaybackButtons";
 import SpeedSheetContainer, { SpeedControlButton } from "./SpeedSheet";
 import TocDrawer from "./TocDrawer";
 import { useAudioLyrics, LyricLine } from "../../hooks/audio/useAudioLyrics";
+
+const { height: OVERLAY_SCREEN_HEIGHT } = Dimensions.get("window");
 
 const colors = {
   accent: "#01796F",
@@ -280,6 +284,7 @@ const LyricsCard = memo(
 interface FullscreenAudioOverlayProps {
   isFullscreenMounted: boolean;
   showFullscreen: boolean;
+  fullscreenAnim: any;
   fullscreenAnimStyle: any;
   flipAnim: any;
   showLyrics: boolean;
@@ -307,6 +312,7 @@ export const FullscreenAudioOverlay = memo(
   ({
     isFullscreenMounted,
     showFullscreen,
+    fullscreenAnim,
     fullscreenAnimStyle,
     flipAnim,
     showLyrics,
@@ -333,6 +339,16 @@ export const FullscreenAudioOverlay = memo(
     const seekTrackId = String((book as any)?._id || "");
     const isAudioSeeking = useAudioIsSeeking(seekTrackId || undefined);
     const bufferedAheadSec = useAudioBufferedAheadSec(seekTrackId || undefined);
+    const [isFullscreenSettled, setIsFullscreenSettled] = useState(false);
+
+    useEffect(() => {
+      if (!showFullscreen) {
+        setIsFullscreenSettled(false);
+        return;
+      }
+      const t = setTimeout(() => setIsFullscreenSettled(true), 250);
+      return () => clearTimeout(t);
+    }, [showFullscreen]);
 
     // Lightweight ref-only time sync (keeps skipBy & updateRecentReads accurate even when fullscreen is closed)
     useEffect(() => {
@@ -360,13 +376,49 @@ export const FullscreenAudioOverlay = memo(
       };
     });
 
+    const swipeDownGesture = useMemo(
+      () =>
+        Gesture.Pan()
+          .activeOffsetY([18, 9999])
+          .failOffsetX([-20, 20])
+          .onUpdate((e) => {
+            "worklet";
+            if (!fullscreenAnim || showLyrics || showToc || showSpeedSheet) return;
+            if (e.translationY > 0) {
+              fullscreenAnim.value = Math.max(0, Math.min(1, 1 - e.translationY / OVERLAY_SCREEN_HEIGHT));
+            }
+          })
+          .onFinalize((e) => {
+            "worklet";
+            if (!fullscreenAnim || showLyrics || showToc || showSpeedSheet) return;
+            if (e.translationY > 110 || e.velocityY > 550) {
+              runOnJS(onCloseFullscreen)();
+            } else {
+              fullscreenAnim.value = withTiming(1, {
+                duration: 160,
+                easing: Easing.out(Easing.cubic),
+              });
+            }
+          }),
+      [fullscreenAnim, showLyrics, showToc, showSpeedSheet, onCloseFullscreen]
+    );
+
     if (!isFullscreenMounted) return null;
 
     return (
-      <Reanimated.View
-        pointerEvents={showFullscreen ? "auto" : "none"}
-        style={[styles.fullscreenOverlayWrapper, fullscreenAnimStyle]}
+      <Modal
+        visible={isFullscreenMounted}
+        transparent
+        statusBarTranslucent
+        animationType="none"
+        onRequestClose={onCloseFullscreen}
       >
+        <GestureHandlerRootView style={{ flex: 1 }}>
+          <GestureDetector gesture={swipeDownGesture}>
+            <Reanimated.View
+              pointerEvents={showFullscreen ? "auto" : "none"}
+              style={[styles.fullscreenOverlayWrapper, fullscreenAnimStyle]}
+            >
         <View style={styles.fullscreenOverlay}>
           <Pressable
             style={[styles.fsCloseTrigger, { top: Math.max(insets.top + 10, 24) }]}
@@ -423,19 +475,21 @@ export const FullscreenAudioOverlay = memo(
               />
             </Reanimated.View>
 
-            <Reanimated.View
-              pointerEvents={showLyrics ? "auto" : "none"}
-              style={[styles.flipCardFace, styles.lyricsCardBack, backCardStyle]}
-            >
-              <LyricsCard
-                book={book}
-                isCurrentBookTrack={isCurrentBookTrack}
-                showLyrics={showLyrics}
-                hasOpenedLyrics={hasOpenedLyrics}
-                seekToSec={seekToSec}
-                currentTimeRef={currentTimeRef}
-              />
-            </Reanimated.View>
+            {(isFullscreenSettled || showLyrics || hasOpenedLyrics) && (
+              <Reanimated.View
+                pointerEvents={showLyrics ? "auto" : "none"}
+                style={[styles.flipCardFace, styles.lyricsCardBack, backCardStyle]}
+              >
+                <LyricsCard
+                  book={book}
+                  isCurrentBookTrack={isCurrentBookTrack}
+                  showLyrics={showLyrics}
+                  hasOpenedLyrics={hasOpenedLyrics}
+                  seekToSec={seekToSec}
+                  currentTimeRef={currentTimeRef}
+                />
+              </Reanimated.View>
+            )}
           </View>
 
           <View style={styles.fullscreenControls} pointerEvents="box-none">
@@ -485,16 +539,23 @@ export const FullscreenAudioOverlay = memo(
             </View>
           </View>
 
-          <SpeedSheetContainer visible={showSpeedSheet} onClose={onCloseSpeedSheet} />
+          {(isFullscreenSettled || showSpeedSheet) && (
+            <SpeedSheetContainer visible={showSpeedSheet} onClose={onCloseSpeedSheet} />
+          )}
 
-          <TocDrawer
-            isOpen={showToc}
-            onClose={onCloseToc}
-            toc={book?.toc}
-            onSelectDuration={seekToSec}
-          />
+          {(isFullscreenSettled || showToc) && (
+            <TocDrawer
+              isOpen={showToc}
+              onClose={onCloseToc}
+              toc={book?.toc}
+              onSelectDuration={seekToSec}
+            />
+          )}
         </View>
-      </Reanimated.View>
+            </Reanimated.View>
+          </GestureDetector>
+        </GestureHandlerRootView>
+      </Modal>
     );
   }
 );

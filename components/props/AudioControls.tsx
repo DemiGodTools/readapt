@@ -4,6 +4,7 @@ import Svg, { Polygon, Rect, Path, Line } from "react-native-svg";
 import {
   useGlobalAudioActions,
   useAudioCurrentTrack,
+  useAudioCurrentTrackId,
   useAudioIsPlaying,
   useAudioIsBuffering,
   useAudioDuration,
@@ -144,31 +145,8 @@ const MiniPlayButton = memo(
 );
 
 export default memo(function AudioControls() {
-  const currentTrack = useAudioCurrentTrack();
-  const isPlaying = useAudioIsPlaying();
-  const isBuffering = useAudioIsBuffering();
-  const liveDuration = useAudioDuration();
-  const isLoaded = useAudioIsLoaded();
-  const audioError = useAudioError();
-  const isSeeking = useAudioIsSeeking();
-  const { togglePlay, seekTo, removeAllTracks, retryCurrentTrack } = useGlobalAudioActions();
-  const insets = useSafeAreaInsets();
-
+  const currentTrackId = useAudioCurrentTrackId();
   const [currentScreen, setCurrentScreen] = useState<string>("");
-  const [sliderSeedTime, setSliderSeedTime] = useState<number>(0);
-
-  const panY = useSharedValue(0);
-  const hasTriggeredOpen = useSharedValue(false);
-  const isDismissingRef = useRef(false);
-  const currentTimeRef = useRef(0);
-  const lastOpenTapRef = useRef(0);
-
-  useEffect(() => {
-    const unsub = subscribeToPlaybackTime((liveTime: number) => {
-      currentTimeRef.current = liveTime;
-    });
-    return unsub;
-  }, []);
 
   // Reliable route tracking including cold-start before navigationRef is ready
   useEffect(() => {
@@ -202,21 +180,60 @@ export default memo(function AudioControls() {
     };
   }, []);
 
+  if (!currentTrackId || currentScreen === "Splash" || currentScreen === "AudioRdr") {
+    return null;
+  }
+
+  return <MiniPlayerBody currentScreen={currentScreen} />;
+});
+
+const MiniPlayerBody = memo(function MiniPlayerBody({
+  currentScreen,
+}: {
+  currentScreen: string;
+}) {
+  const currentTrack = useAudioCurrentTrack();
+  const isPlaying = useAudioIsPlaying();
+  const isBuffering = useAudioIsBuffering();
+  const liveDuration = useAudioDuration();
+  const isLoaded = useAudioIsLoaded();
+  const audioError = useAudioError();
+  const isSeeking = useAudioIsSeeking();
+  const { togglePlay, seekTo, removeAllTracks, retryCurrentTrack } = useGlobalAudioActions();
+  const insets = useSafeAreaInsets();
+
+  const panY = useSharedValue(0);
+  const enterAnim = useSharedValue(0);
+  const hasTriggeredOpen = useSharedValue(false);
+  const isDismissingRef = useRef(false);
+  const currentTimeRef = useRef(0);
+  const lastOpenTapRef = useRef(0);
+
+  useEffect(() => {
+    const unsub = subscribeToPlaybackTime((liveTime: number) => {
+      currentTimeRef.current = liveTime;
+    });
+    return unsub;
+  }, []);
+
   // Default to tab-screen offset on unresolved cold-start so mini-player never overlaps tab bar
   const isTabScreen = currentScreen === "" || TAB_ROUTES.has(currentScreen);
-  const isVisible = Boolean(
-    currentTrack && currentScreen !== "Splash" && currentScreen !== "AudioRdr"
-  );
 
-  // Reset gesture translation & seed slider time cleanly whenever mini-player becomes visible
+  // Smooth GPU entrance when MiniPlayerBody mounts
   useEffect(() => {
-    if (isVisible) {
-      isDismissingRef.current = false;
-      hasTriggeredOpen.value = false;
-      panY.value = 0;
-      setSliderSeedTime(currentTimeRef.current);
-    }
-  }, [isVisible, currentTrack, panY, hasTriggeredOpen]);
+    enterAnim.value = 0;
+    enterAnim.value = withTiming(1, {
+      duration: 220,
+      easing: Easing.bezier(0.22, 1, 0.36, 1),
+    });
+  }, [enterAnim]);
+
+  // Reset gesture translation cleanly whenever track changes
+  useEffect(() => {
+    isDismissingRef.current = false;
+    hasTriggeredOpen.value = false;
+    panY.value = 0;
+  }, [currentTrack, panY, hasTriggeredOpen]);
 
   const effectiveDuration =
     liveDuration > 0
@@ -272,10 +289,14 @@ export default memo(function AudioControls() {
         if (e.translationY > 0) {
           panY.value = e.translationY;
         } else if (e.translationY < 0) {
-          panY.value = Math.max(-72, e.translationY);
+          panY.value = Math.max(-44, e.translationY * 0.55);
           if (e.translationY < -28 && !hasTriggeredOpen.value) {
             hasTriggeredOpen.value = true;
             runOnJS(handleOpenFullPlayer)();
+            panY.value = withTiming(0, {
+              duration: 160,
+              easing: Easing.out(Easing.cubic),
+            });
           }
         }
       })
@@ -309,7 +330,6 @@ export default memo(function AudioControls() {
       triggerTactileHaptic("light");
       const next = Math.max(0, Math.min(maxDur, currentTimeRef.current + delta));
       currentTimeRef.current = next;
-      setSliderSeedTime(next);
       seekTo(next);
     },
     [effectiveDuration, seekTo]
@@ -327,7 +347,8 @@ export default memo(function AudioControls() {
   );
 
   const animatedStyle = useAnimatedStyle(() => ({
-    transform: [{ translateY: panY.value }],
+    opacity: enterAnim.value,
+    transform: [{ translateY: (1 - enterAnim.value) * 24 + panY.value }],
   }));
 
   const handleToggleOrRetry = useCallback(() => {
@@ -338,7 +359,7 @@ export default memo(function AudioControls() {
     }
   }, [audioError, retryCurrentTrack, togglePlay]);
 
-  if (!isVisible || !currentTrack) {
+  if (!currentTrack) {
     return null;
   }
 
@@ -410,7 +431,7 @@ export default memo(function AudioControls() {
 
               <MiniPlayButton
                 playing={isPlaying}
-                buffering={isBuffering}
+                buffering={isBuffering && isPlaying}
                 hasError={Boolean(audioError)}
                 onToggle={handleToggleOrRetry}
               />
@@ -445,12 +466,12 @@ export default memo(function AudioControls() {
 
       <View style={styles.sliderWrapper}>
         <SmoothAudioSlider
-          currentTime={sliderSeedTime}
+          currentTime={currentTimeRef.current}
           duration={effectiveDuration}
           onSeek={seekTo}
           showTimeLabels={false}
           mini
-          active={isVisible}
+          active
           minimumTrackTintColor="#FFFFFF"
           maximumTrackTintColor="rgba(255, 255, 255, 0.2)"
           thumbTintColor="#FFFFFF"

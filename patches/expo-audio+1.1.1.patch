@@ -1,5 +1,232 @@
+diff --git a/node_modules/expo-audio/android/src/main/java/expo/modules/audio/AudioModule.kt b/node_modules/expo-audio/android/src/main/java/expo/modules/audio/AudioModule.kt
+index 49a53af..e933534 100644
+--- a/node_modules/expo-audio/android/src/main/java/expo/modules/audio/AudioModule.kt
++++ b/node_modules/expo-audio/android/src/main/java/expo/modules/audio/AudioModule.kt
+@@ -22,12 +22,18 @@ import androidx.media3.common.Player
+ import androidx.media3.common.util.Util
+ import androidx.media3.datasource.DataSource
+ import androidx.media3.datasource.DefaultDataSource
++import androidx.media3.datasource.cache.CacheDataSource
++import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
++import androidx.media3.datasource.cache.SimpleCache
+ import androidx.media3.datasource.okhttp.OkHttpDataSource
++import androidx.media3.database.StandaloneDatabaseProvider
+ import androidx.media3.exoplayer.dash.DashMediaSource
+ import androidx.media3.exoplayer.hls.HlsMediaSource
+ import androidx.media3.exoplayer.smoothstreaming.SsMediaSource
+ import androidx.media3.exoplayer.source.MediaSource
+ import androidx.media3.exoplayer.source.ProgressiveMediaSource
++import androidx.media3.extractor.DefaultExtractorsFactory
++import androidx.media3.extractor.mp3.Mp3Extractor
+ import expo.modules.audio.service.AudioControlsService
+ import expo.modules.interfaces.permissions.Permissions
+ import expo.modules.kotlin.Promise
+@@ -40,6 +46,7 @@ import kotlinx.coroutines.runBlocking
+ import okhttp3.OkHttpClient
+ import java.io.File
+ import java.util.concurrent.ConcurrentHashMap
++import java.util.concurrent.TimeUnit
+ import kotlin.math.min
+ 
+ @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+@@ -47,7 +54,11 @@ class AudioModule : Module() {
+   private lateinit var audioManager: AudioManager
+   private val context: Context
+     get() = appContext.reactContext ?: throw Exceptions.ReactContextLost()
+-  private val httpClient = OkHttpClient()
++  private val httpClient = OkHttpClient.Builder()
++    .connectTimeout(15, TimeUnit.SECONDS)
++    .readTimeout(20, TimeUnit.SECONDS)
++    .retryOnConnectionFailure(true)
++    .build()
+ 
+   private val players = ConcurrentHashMap<String, AudioPlayer>()
+   private val recorders = ConcurrentHashMap<String, AudioRecorder>()
+@@ -562,12 +573,21 @@ class AudioModule : Module() {
+     }
+ 
+     val factory = when (uri.scheme) {
+-      "http", "https" -> httpDataSourceFactory(source.headers)
++      "http", "https" -> cachedHttpDataSourceFactory(source.headers)
+       else -> DefaultDataSource.Factory(context)
+     }
+     return buildMediaSourceFactory(factory, mediaItem)
+   }
+ 
++  private fun cachedHttpDataSourceFactory(headers: Map<String, String>?): DataSource.Factory {
++    val upstream = httpDataSourceFactory(headers)
++    val cache = getOrCreateAudioCache(context) ?: return upstream
++    return CacheDataSource.Factory()
++      .setCache(cache)
++      .setUpstreamDataSourceFactory(upstream)
++      .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
++  }
++
+   private fun httpDataSourceFactory(headers: Map<String, String>?): DataSource.Factory {
+     return OkHttpDataSource.Factory(httpClient).apply {
+       headers?.let { headers ->
+@@ -619,7 +639,11 @@ class AudioModule : Module() {
+       CONTENT_TYPE_SS -> SsMediaSource.Factory(factory)
+       CONTENT_TYPE_DASH -> DashMediaSource.Factory(factory)
+       CONTENT_TYPE_HLS -> HlsMediaSource.Factory(factory)
+-      CONTENT_TYPE_OTHER -> ProgressiveMediaSource.Factory(factory)
++      CONTENT_TYPE_OTHER -> {
++        val extractorsFactory = DefaultExtractorsFactory()
++          .setMp3ExtractorFlags(Mp3Extractor.FLAG_ENABLE_INDEX_SEEKING)
++        ProgressiveMediaSource.Factory(factory, extractorsFactory)
++      }
+       else -> throw IllegalStateException("Unsupported type: $type")
+     }.createMediaSource(mediaItem)
+   }
+@@ -636,5 +660,22 @@ class AudioModule : Module() {
+ 
+   companion object {
+     val TAG: String = AudioModule::class.java.simpleName
++    private const val EXO_CACHE_SIZE_BYTES = 120L * 1024L * 1024L
++    @Volatile
++    private var audioCache: SimpleCache? = null
++
++    fun getOrCreateAudioCache(ctx: Context): SimpleCache? {
++      audioCache?.let { return it }
++      return synchronized(this) {
++        audioCache ?: try {
++          val cacheDir = File(ctx.cacheDir, "exo_audio_cache")
++          val evictor = LeastRecentlyUsedCacheEvictor(EXO_CACHE_SIZE_BYTES)
++          val dbProvider = StandaloneDatabaseProvider(ctx.applicationContext)
++          SimpleCache(cacheDir, evictor, dbProvider).also { audioCache = it }
++        } catch (_: Exception) {
++          null
++        }
++      }
++    }
+   }
+ }
+diff --git a/node_modules/expo-audio/android/src/main/java/expo/modules/audio/AudioPlayer.kt b/node_modules/expo-audio/android/src/main/java/expo/modules/audio/AudioPlayer.kt
+index 320062e..58199d2 100644
+--- a/node_modules/expo-audio/android/src/main/java/expo/modules/audio/AudioPlayer.kt
++++ b/node_modules/expo-audio/android/src/main/java/expo/modules/audio/AudioPlayer.kt
+@@ -4,13 +4,17 @@ import android.Manifest
+ import android.content.Context
+ import android.content.pm.PackageManager
+ import android.media.audiofx.Visualizer
++import android.os.Handler
++import android.os.Looper
+ import android.util.Log
+ import androidx.core.content.ContextCompat
+ import androidx.media3.common.AudioAttributes
+ import androidx.media3.common.C
+ import androidx.media3.common.MediaItem
++import androidx.media3.common.PlaybackException
+ import androidx.media3.common.Player
+ import androidx.media3.common.util.UnstableApi
++import androidx.media3.exoplayer.DefaultLoadControl
+ import androidx.media3.exoplayer.ExoPlayer
+ import androidx.media3.exoplayer.source.MediaSource
+ import expo.modules.audio.service.AudioControlsService
+@@ -44,6 +48,11 @@ class AudioPlayer(
+   ExoPlayer.Builder(context)
+     .setLooper(context.mainLooper)
+     .setAudioAttributes(AudioAttributes.DEFAULT, false)
++    .setLoadControl(
++      DefaultLoadControl.Builder()
++        .setBufferDurationsMs(15_000, 50_000, 500, 1_000)
++        .build()
++    )
+     .setSeekForwardIncrementMs(SEEK_JUMP_INTERVAL_MS)
+     .setSeekBackIncrementMs(SEEK_JUMP_INTERVAL_MS)
+     .build(),
+@@ -64,6 +73,9 @@ class AudioPlayer(
+   private var samplingEnabled = false
+   private var visualizer: Visualizer? = null
+   private var playing = false
++  @Volatile
++  private var isBufferingState = false
++  private val mainHandler = Handler(Looper.getMainLooper())
+   private val context by lazy {
+     appContext.reactContext
+       ?: throw Exceptions.ReactContextLost()
+@@ -131,41 +143,53 @@ class AudioPlayer(
+       }
+     }
+       .onStart {
+-        sendPlayerUpdate()
++        emitPlayerUpdateOnMain()
+       }
+       .onEach {
+-        if (playing) {
+-          sendPlayerUpdate()
++        if (playing || isBufferingState) {
++          emitPlayerUpdateOnMain()
+         }
+       }
+       .launchIn(playerScope)
+   }
+ 
++  private fun emitPlayerUpdateOnMain(map: Map<String, Any?>? = null) {
++    if (Looper.myLooper() == Looper.getMainLooper()) {
++      val data = currentStatus()
++      val body = map?.let { data + it } ?: data
++      emit(PLAYBACK_STATUS_UPDATE, body)
++    } else {
++      mainHandler.post {
++        val data = currentStatus()
++        val body = map?.let { data + it } ?: data
++        emit(PLAYBACK_STATUS_UPDATE, body)
++      }
++    }
++  }
++
+   private fun addPlayerListeners() = ref.addListener(object : Player.Listener {
+     override fun onIsPlayingChanged(isPlaying: Boolean) {
+       playing = isPlaying
+-      playerScope.launch {
+-        sendPlayerUpdate(mapOf("playing" to isPlaying))
+-      }
++      emitPlayerUpdateOnMain(mapOf("playing" to isPlaying))
+       onPlaybackStateChange?.invoke(isPlaying)
+     }
+ 
+     override fun onIsLoadingChanged(isLoading: Boolean) {
+-      playerScope.launch {
+-        sendPlayerUpdate(mapOf("isLoaded" to !isLoading))
+-      }
++      emitPlayerUpdateOnMain(mapOf("isLoaded" to !isLoading))
+     }
+ 
+     override fun onPlaybackStateChanged(playbackState: Int) {
+-      playerScope.launch {
+-        sendPlayerUpdate(mapOf("playbackState" to playbackStateToString(playbackState)))
+-      }
++      isBufferingState = playbackState == Player.STATE_BUFFERING
++      emitPlayerUpdateOnMain(mapOf("playbackState" to playbackStateToString(playbackState)))
++    }
++
++    override fun onPlayerError(error: PlaybackException) {
++      isBufferingState = false
++      emitPlayerUpdateOnMain(mapOf("error" to (error.message ?: "Playback error")))
+     }
+ 
+     override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+-      playerScope.launch {
+-        sendPlayerUpdate()
+-      }
++      emitPlayerUpdateOnMain()
+     }
+   })
+ 
+@@ -188,9 +212,7 @@ class AudioPlayer(
+ 
+   fun seekTo(seekTime: Double) {
+     ref.seekTo((seekTime * 1000L).toLong())
+-    playerScope.launch {
+-      sendPlayerUpdate()
+-    }
++    emitPlayerUpdateOnMain()
+   }
+ 
+   private fun extractAmplitudes(chunk: ByteArray): List<Float> = chunk.map { byte ->
 diff --git a/node_modules/expo-audio/android/src/main/java/expo/modules/audio/service/AudioControlsService.kt b/node_modules/expo-audio/android/src/main/java/expo/modules/audio/service/AudioControlsService.kt
-index 04486e2..bfeb904 100644
+index 04486e2..ea100c8 100644
 --- a/node_modules/expo-audio/android/src/main/java/expo/modules/audio/service/AudioControlsService.kt
 +++ b/node_modules/expo-audio/android/src/main/java/expo/modules/audio/service/AudioControlsService.kt
 @@ -9,6 +9,7 @@ import android.content.Intent
@@ -10,7 +237,23 @@ index 04486e2..bfeb904 100644
  import android.os.Binder
  import android.os.Build
  import android.os.Bundle
-@@ -70,8 +71,15 @@ class AudioControlsService : MediaSessionService() {
+@@ -30,6 +31,7 @@ import expo.modules.audio.Metadata
+ import kotlinx.coroutines.CoroutineScope
+ import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.cancel
++import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.launch
+ import java.net.URL
+ 
+@@ -42,6 +44,7 @@ class AudioControlsService : MediaSessionService() {
+   private var currentOptions: AudioLockScreenOptions? = null
+   private val scope = CoroutineScope(Dispatchers.IO)
+   private var currentArtworkUrl: URL? = null
++  private var currentArtworkBytes: ByteArray? = null
+   private var currentArtwork: Bitmap? = null
+   private val notificationId: Int
+     get() = currentPlayer?.hashCode() ?: CHANNEL_ID.hashCode()
+@@ -70,8 +73,15 @@ class AudioControlsService : MediaSessionService() {
        }
      }
  
@@ -28,7 +271,7 @@ index 04486e2..bfeb904 100644
      return super.onStartCommand(intent, flags, startId)
    }
  
-@@ -170,22 +178,38 @@ class AudioControlsService : MediaSessionService() {
+@@ -170,22 +180,38 @@ class AudioControlsService : MediaSessionService() {
      session.setCustomLayout(customLayout)
    }
  
@@ -78,7 +321,7 @@ index 04486e2..bfeb904 100644
      }
    }
  
-@@ -211,18 +235,32 @@ class AudioControlsService : MediaSessionService() {
+@@ -211,18 +237,33 @@ class AudioControlsService : MediaSessionService() {
      currentMetadata = metadata
      currentOptions = options
  
@@ -87,13 +330,15 @@ index 04486e2..bfeb904 100644
 +    player?.let { applyMediaMetadataToPlayer(it, metadata) }
 +
      metadata?.artworkUrl?.let {
-       loadArtworkFromUrl(it) { bitmap ->
+-      loadArtworkFromUrl(it) { bitmap ->
 -        currentArtwork = bitmap
 -        postOrStartForegroundNotification(startInForeground = false)
++      loadArtworkFromUrl(it) { bitmap, bytes ->
 +        Handler(Looper.getMainLooper()).post {
 +          if (currentPlayer !== player) return@post
 +          currentArtwork = bitmap
-+          player?.let { p -> applyArtworkToPlayer(p, bitmap) }
++          currentArtworkBytes = bytes
++          player?.let { p -> applyArtworkToPlayer(p, bytes) }
 +          postOrStartForegroundNotification(startInForeground = false)
 +        }
        }
@@ -114,35 +359,25 @@ index 04486e2..bfeb904 100644
          .setCallback(AudioMediaSessionCallback())
          .build()
  
-@@ -254,15 +292,84 @@ class AudioControlsService : MediaSessionService() {
+@@ -254,15 +295,54 @@ class AudioControlsService : MediaSessionService() {
      }
    }
  
-+  private fun applyArtworkToPlayer(player: AudioPlayer, bitmap: Bitmap?) {
-+    if (bitmap == null) return
++  private fun applyArtworkToPlayer(player: AudioPlayer, byteArray: ByteArray?) {
++    if (byteArray == null) return
 +    try {
-+      val stream = java.io.ByteArrayOutputStream()
-+      bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream)
-+      val byteArray = stream.toByteArray()
 +      val updated = (player.ref.playlistMetadata ?: androidx.media3.common.MediaMetadata.EMPTY)
 +        .buildUpon()
 +        .setArtworkData(byteArray, androidx.media3.common.MediaMetadata.PICTURE_TYPE_FRONT_COVER)
 +        .build()
 +      player.ref.playlistMetadata = updated
-+      val item = player.ref.currentMediaItem
-+      if (item != null) {
-+        val itemUpdated = item.mediaMetadata.buildUpon()
-+          .setArtworkData(byteArray, androidx.media3.common.MediaMetadata.PICTURE_TYPE_FRONT_COVER)
-+          .build()
-+        player.ref.replaceMediaItem(player.ref.currentMediaItemIndex, item.buildUpon().setMediaMetadata(itemUpdated).build())
-+      }
 +    } catch (_: Exception) {}
 +  }
 +
 +  /**
-+   * Publishes title/artist/album/artwork onto the player's current MediaItem so
-+   * the MediaSession (and therefore the system media player, lock screen and
-+   * Bluetooth) reports real metadata instead of "Unknown song" with no cover.
++   * Publishes title/artist/album/artwork onto playlistMetadata so the MediaSession
++   * (lock screen / Bluetooth) reports real metadata WITHOUT calling replaceMediaItem(),
++   * which would reset ExoPlayer's active buffer/position and cause audio repeats.
 +   */
 +  private fun applyMediaMetadataToPlayer(player: AudioPlayer, metadata: Metadata?) {
 +    if (metadata == null) return
@@ -152,33 +387,12 @@ index 04486e2..bfeb904 100644
 +    metadata.artist?.takeIf { it.isNotBlank() }?.let { builder.setArtist(it) }
 +    metadata.albumTitle?.takeIf { it.isNotBlank() }?.let { builder.setAlbumTitle(it) }
 +    metadata.artworkUrl?.let { builder.setArtworkUri(Uri.parse(it.toString())) }
-+    currentArtwork?.let { bitmap ->
-+      try {
-+        val stream = java.io.ByteArrayOutputStream()
-+        bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream)
-+        builder.setArtworkData(stream.toByteArray(), androidx.media3.common.MediaMetadata.PICTURE_TYPE_FRONT_COVER)
-+      } catch (_: Exception) {}
++    currentArtworkBytes?.let { bytes ->
++      builder.setArtworkData(bytes, androidx.media3.common.MediaMetadata.PICTURE_TYPE_FRONT_COVER)
 +    }
-+    val updated = builder.build()
 +
 +    try {
-+      player.ref.playlistMetadata = updated
-+    } catch (_: Exception) {}
-+
-+    val item = player.ref.currentMediaItem ?: return
-+    val existing = item.mediaMetadata
-+    if (updated == existing) return
-+
-+    // Preserve the current playback position across the media item swap
-+    val positionMs = player.ref.currentPosition
-+    val playWhenReady = player.ref.playWhenReady
-+    try {
-+      player.ref.replaceMediaItem(
-+        player.ref.currentMediaItemIndex,
-+        item.buildUpon().setMediaMetadata(updated).build()
-+      )
-+      player.ref.seekTo(positionMs)
-+      if (playWhenReady) player.ref.play()
++      player.ref.playlistMetadata = builder.build()
 +    } catch (_: Exception) {}
 +  }
 +
@@ -190,19 +404,21 @@ index 04486e2..bfeb904 100644
      currentMetadata = metadata
 +    applyMediaMetadataToPlayer(player, metadata)
      currentMetadata?.artworkUrl?.let {
-       loadArtworkFromUrl(it) { bitmap ->
+-      loadArtworkFromUrl(it) { bitmap ->
 -        currentArtwork = bitmap
 -        postOrStartForegroundNotification(startInForeground = false)
++      loadArtworkFromUrl(it) { bitmap, bytes ->
 +        Handler(Looper.getMainLooper()).post {
 +          if (currentPlayer !== player) return@post
 +          currentArtwork = bitmap
-+          applyArtworkToPlayer(player, bitmap)
++          currentArtworkBytes = bytes
++          applyArtworkToPlayer(player, bytes)
 +          postOrStartForegroundNotification(startInForeground = false)
 +        }
        }
      } ?: postOrStartForegroundNotification(startInForeground = false)
    }
-@@ -275,7 +382,12 @@ class AudioControlsService : MediaSessionService() {
+@@ -275,7 +355,12 @@ class AudioControlsService : MediaSessionService() {
      playbackListener = null
      currentPlayer = null
      currentMetadata = null
@@ -216,7 +432,48 @@ index 04486e2..bfeb904 100644
      mediaSession = null
      stopForeground(STOP_FOREGROUND_REMOVE)
    }
-@@ -322,12 +434,23 @@ class AudioControlsService : MediaSessionService() {
+@@ -298,16 +383,35 @@ class AudioControlsService : MediaSessionService() {
+     return super.onBind(intent) ?: binder
+   }
+ 
+-  private fun loadArtworkFromUrl(url: URL, callback: (Bitmap?) -> Unit) {
++  private fun loadArtworkFromUrl(url: URL, callback: (Bitmap?, ByteArray?) -> Unit) {
+     if (url != currentArtworkUrl) {
+       currentArtworkUrl = url
+-      scope.launch {
++      currentArtworkBytes = null
++      scope.launch(Dispatchers.IO) {
+         try {
+           val inputStream = url.openConnection().getInputStream()
+-          val bitmap = BitmapFactory.decodeStream(inputStream)
+-          callback(bitmap)
++          val decoded = BitmapFactory.decodeStream(inputStream)
++          if (decoded == null) {
++            callback(null, null)
++            return@launch
++          }
++          val maxDim = 512
++          val scaled = if (decoded.width > maxDim || decoded.height > maxDim) {
++            val scale = minOf(maxDim.toFloat() / decoded.width, maxDim.toFloat() / decoded.height)
++            Bitmap.createScaledBitmap(
++              decoded,
++              maxOf(1, (decoded.width * scale).toInt()),
++              maxOf(1, (decoded.height * scale).toInt()),
++              true
++            )
++          } else {
++            decoded
++          }
++          val stream = java.io.ByteArrayOutputStream()
++          scaled.compress(Bitmap.CompressFormat.JPEG, 80, stream)
++          callback(scaled, stream.toByteArray())
+         } catch (e: Exception) {
+-          callback(null)
++          callback(null, null)
+         }
+       }
+     }
+@@ -322,12 +426,23 @@ class AudioControlsService : MediaSessionService() {
    override fun onDestroy() {
      super.onDestroy()
      instance = null
@@ -240,7 +497,7 @@ index 04486e2..bfeb904 100644
      currentPlayer = null
    }
  
-@@ -361,16 +484,27 @@ class AudioControlsService : MediaSessionService() {
+@@ -361,16 +476,27 @@ class AudioControlsService : MediaSessionService() {
        if (service != null) {
          service.setActivePlayerInternal(player, metadata, options)
        } else {

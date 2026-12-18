@@ -1620,19 +1620,7 @@ const CommentsDrawer = ({
           const requestConfig = { headers, timeout: 12000 };
 
           const postCommentOnce = async () => {
-            try {
-              return await api.post("/chapter/comment", payload, requestConfig);
-            } catch (postErr: any) {
-              const status = postErr?.response?.status;
-              if (status === 404 || status === 405) {
-                return await api.post(
-                  isQuestion ? "/question/comment" : "/chapter/comment/add",
-                  payload,
-                  requestConfig
-                );
-              }
-              throw postErr;
-            }
+            return await api.post("/chapter/comment/add", payload, requestConfig);
           };
 
           let res: any;

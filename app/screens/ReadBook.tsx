@@ -52,6 +52,11 @@ import { checkIsDownloaded } from "../../lib/downloadManager";
 import { useNetworkStatus } from "../../hooks/useNetwork";
 import { useGlobalAudioActions } from "../../hooks/useGlobalAudio";
 import ChapterQnaModal from "../../components/reader-shared/ChapterQnaModal";
+import {
+  buildFrameworkLevelsSummary,
+  flushPendingQuestionAttempts,
+  hydrateChapterAnswersFromUser,
+} from "../../lib/questionUtils";
 import ChapterDetailsPanel from "../../components/props/ChapterDetailsPanel";
 import { canUserAccessChapter, getEntitlementState } from "../../lib/entitlements";
 import { PdfCacheManager } from "../../lib/pdfCacheManager";
@@ -512,6 +517,30 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
       cleanupSession?.();
     };
   }, [activeChapterId]);
+
+  useEffect(() => {
+    if (isConnected) {
+      void flushPendingQuestionAttempts();
+    }
+  }, [isConnected]);
+
+  useEffect(() => {
+    if (!activeChapterId || !questions?.length || !user?.questionsAttempted?.length) return;
+    setUserAnswersMap((prev) => {
+      const { mergedMap, mergedSolvedIds, changed } = hydrateChapterAnswersFromUser(
+        questions,
+        user.questionsAttempted,
+        prev
+      );
+      if (!changed) return prev;
+      setSolvedIds(new Set(mergedSolvedIds));
+      AsyncStorage.multiSet([
+        [`@chapter_qna_answers_${activeChapterId}`, JSON.stringify(mergedMap)],
+        [`@chapter_solved_qna_${activeChapterId}`, JSON.stringify(mergedSolvedIds)],
+      ]).catch(() => {});
+      return mergedMap;
+    });
+  }, [activeChapterId, questions, user?.questionsAttempted]);
 
   // Related standalone content loader
   const relatedBookId = String(book?._id || activeChapterId || "");
@@ -1260,34 +1289,17 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
       currentChapterIdx === frameworkChapterList.length - 1
   );
 
-  const levelsSummary = useMemo(() => {
-    if (!frameworkChapterList.length) return [];
-    return frameworkChapterList.map((item: any, idx: number) => {
-      const c = typeof item?.content === "object" ? item.content : null;
-      const isCurrent = idx === currentChapterIdx;
-      let qCount = 0;
-      let correct = 0;
-      if (isCurrent && questions && questions.length > 0) {
-        qCount = questions.length;
-        correct = questions.reduce((acc: number, q: any) => {
-          const userAns = userAnswersMap[q?._id || ""];
-          return userAns?.isCorrect ? acc + 1 : acc;
-        }, 0);
-      } else {
-        const prevQCount = Array.isArray(c?.questions) ? c.questions.length : 5;
-        qCount = prevQCount;
-        correct = prevQCount;
-      }
-      const accRate = qCount > 0 ? Math.round((correct / qCount) * 100) : 100;
-      return {
-        levelNumber: idx + 1,
-        title: String(c?.title || `Level ${idx + 1}`),
-        totalQuestions: qCount,
-        correctCount: correct,
-        accuracy: accRate,
-      };
-    });
-  }, [frameworkChapterList, currentChapterIdx, questions, userAnswersMap]);
+  const levelsSummary = useMemo(
+    () =>
+      buildFrameworkLevelsSummary(
+        frameworkChapterList,
+        currentChapterIdx,
+        questions,
+        userAnswersMap,
+        user?.questionsAttempted
+      ),
+    [frameworkChapterList, currentChapterIdx, questions, userAnswersMap, user?.questionsAttempted]
+  );
 
   const handleOpenNextLevel = useCallback(() => {
     if (!nextChapterItem) return;
@@ -1673,13 +1685,11 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
                   questions.every((q) => q?._id && next.has(String(q._id)));
                 if (allCompleted) {
                   void markChapterQnaCompleted(activeChapterId);
-                  setTimeout(() => {
-                    setShowCompletionModal(true);
-                  }, 350);
                 }
                 return next;
               });
             }}
+            onOpenCompletionModal={() => setShowCompletionModal(true)}
             resolvedChapterId={String(book?._id || activeChapterId || "").trim()}
             book={book}
             reloadChapter={reloadChapter}

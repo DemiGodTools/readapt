@@ -1,4 +1,264 @@
+import AsyncStorage from "@react-native-async-storage/async-storage";
+import { api } from "./api";
 import { IQuestion } from "../types/Question";
+
+const PENDING_ATTEMPTS_KEY = "@pending_question_attempts";
+const MAX_PENDING_ATTEMPTS = 100;
+
+interface PendingAttempt {
+  questionId: string;
+  answerIndex: number;
+  isCorrect: boolean;
+  queuedAt: number;
+}
+
+let flushInFlight: Promise<void> | null = null;
+
+async function readPendingAttempts(): Promise<PendingAttempt[]> {
+  try {
+    const raw = await AsyncStorage.getItem(PENDING_ATTEMPTS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+async function writePendingAttempts(list: PendingAttempt[]): Promise<void> {
+  try {
+    if (list.length === 0) {
+      await AsyncStorage.removeItem(PENDING_ATTEMPTS_KEY);
+    } else {
+      await AsyncStorage.setItem(
+        PENDING_ATTEMPTS_KEY,
+        JSON.stringify(list.slice(-MAX_PENDING_ATTEMPTS))
+      );
+    }
+  } catch {}
+}
+
+async function enqueuePendingAttempt(entry: PendingAttempt): Promise<void> {
+  const existing = await readPendingAttempts();
+  const deduped = existing.filter((item) => item.questionId !== entry.questionId);
+  deduped.push(entry);
+  await writePendingAttempts(deduped);
+}
+
+/**
+ * Submits a question attempt to the backend and queues it for retry if
+ * a transient/network error occurs so answers are never silently lost.
+ */
+export async function submitQuestionAttempt(
+  questionId: string,
+  answerIndex: number,
+  isCorrect: boolean
+): Promise<{ synced: boolean; queued: boolean }> {
+  if (!questionId) return { synced: false, queued: false };
+  try {
+    await api.post(
+      "/question/attempt",
+      {
+        questionId,
+        Answer: answerIndex,
+        iscorrect: isCorrect,
+      },
+      { timeout: 15000 }
+    );
+    return { synced: true, queued: false };
+  } catch (err: any) {
+    const status = err?.response?.status;
+    // Permanent 4xx errors (except 429 rate-limit / 408 timeout) should not retry forever
+    const isPermanentClientError =
+      typeof status === "number" &&
+      status >= 400 &&
+      status < 500 &&
+      status !== 408 &&
+      status !== 429;
+    if (!isPermanentClientError) {
+      await enqueuePendingAttempt({
+        questionId,
+        answerIndex,
+        isCorrect,
+        queuedAt: Date.now(),
+      });
+      return { synced: false, queued: true };
+    }
+    console.warn("Question attempt rejected:", status, err?.message || err);
+    return { synced: false, queued: false };
+  }
+}
+
+/**
+ * Flushes any queued question attempts back to the server.
+ * Safe to call multiple times; backend /question/attempt is idempotent.
+ */
+export async function flushPendingQuestionAttempts(): Promise<void> {
+  if (flushInFlight) return flushInFlight;
+  flushInFlight = (async () => {
+    try {
+      const pending = await readPendingAttempts();
+      if (pending.length === 0) return;
+
+      const remaining: PendingAttempt[] = [];
+      for (const item of pending) {
+        try {
+          await api.post(
+            "/question/attempt",
+            {
+              questionId: item.questionId,
+              Answer: item.answerIndex,
+              iscorrect: item.isCorrect,
+            },
+            { timeout: 15000 }
+          );
+        } catch (err: any) {
+          const status = err?.response?.status;
+          const isPermanentClientError =
+            typeof status === "number" &&
+            status >= 400 &&
+            status < 500 &&
+            status !== 408 &&
+            status !== 429;
+          if (!isPermanentClientError) {
+            remaining.push(item);
+          }
+        }
+      }
+      await writePendingAttempts(remaining);
+    } finally {
+      flushInFlight = null;
+    }
+  })();
+  return flushInFlight;
+}
+
+/**
+ * Merges server-side `user.questionsAttempted` with local `userAnswersMap`
+ * so QnA progress persists across devices and app reinstalls.
+ */
+export function hydrateChapterAnswersFromUser(
+  questions: any[] | null | undefined,
+  userAttempts: any[] | null | undefined,
+  existingMap: Record<string, { selectedIndex: number; isCorrect: boolean }>
+): {
+  mergedMap: Record<string, { selectedIndex: number; isCorrect: boolean }>;
+  mergedSolvedIds: string[];
+  changed: boolean;
+} {
+  if (!Array.isArray(questions) || questions.length === 0 || !Array.isArray(userAttempts) || userAttempts.length === 0) {
+    return {
+      mergedMap: existingMap,
+      mergedSolvedIds: Object.keys(existingMap),
+      changed: false,
+    };
+  }
+
+  const attemptByQId = new Map<string, number>();
+  for (const att of userAttempts) {
+    if (!att) continue;
+    const rawId = att.questionId || (typeof att.question === "object" ? att.question?._id : att.question);
+    const qId = rawId ? String(rawId) : "";
+    const ansIdx = Number(att.answered);
+    if (qId && Number.isInteger(ansIdx) && ansIdx >= 0) {
+      attemptByQId.set(qId, ansIdx);
+    }
+  }
+
+  let changed = false;
+  const mergedMap = { ...existingMap };
+  for (const q of questions) {
+    const qId = q?._id ? String(q._id) : "";
+    if (!qId || mergedMap[qId]) continue;
+    const ansIdx = attemptByQId.get(qId);
+    if (ansIdx !== undefined) {
+      const correctIdx = Number(q.correct);
+      const isCorrect = Number.isInteger(correctIdx) && ansIdx === correctIdx;
+      mergedMap[qId] = { selectedIndex: ansIdx, isCorrect };
+      changed = true;
+    }
+  }
+
+  return {
+    mergedMap,
+    mergedSolvedIds: Object.keys(mergedMap),
+    changed,
+  };
+}
+
+export interface FrameworkLevelSummaryItem {
+  levelNumber: number;
+  title: string;
+  totalQuestions: number;
+  correctCount: number;
+  accuracy: number;
+}
+
+/**
+ * Builds an honest per-level summary for framework completion without
+ * fabricating 100% scores for prior levels.
+ */
+export function buildFrameworkLevelsSummary(
+  frameworkChapterList: any[],
+  currentChapterIdx: number,
+  currentQuestions: any[] | null | undefined,
+  userAnswersMap: Record<string, { selectedIndex: number; isCorrect: boolean }>,
+  userAttempts: any[] | null | undefined
+): FrameworkLevelSummaryItem[] {
+  if (!Array.isArray(frameworkChapterList) || frameworkChapterList.length === 0) {
+    return [];
+  }
+
+  const attemptByQId = new Map<string, number>();
+  if (Array.isArray(userAttempts)) {
+    for (const att of userAttempts) {
+      if (!att) continue;
+      const rawId = att.questionId || (typeof att.question === "object" ? att.question?._id : att.question);
+      const qId = rawId ? String(rawId) : "";
+      const ansIdx = Number(att.answered);
+      if (qId && Number.isInteger(ansIdx) && ansIdx >= 0) {
+        attemptByQId.set(qId, ansIdx);
+      }
+    }
+  }
+
+  return frameworkChapterList.map((item: any, idx: number) => {
+    const c = typeof item?.content === "object" ? item.content : null;
+    const isCurrent = idx === currentChapterIdx;
+    let qCount = 0;
+    let correct = 0;
+
+    if (isCurrent && Array.isArray(currentQuestions) && currentQuestions.length > 0) {
+      qCount = currentQuestions.length;
+      correct = currentQuestions.reduce((acc: number, q: any) => {
+        const userAns = userAnswersMap[String(q?._id || "")];
+        return userAns?.isCorrect === true ? acc + 1 : acc;
+      }, 0);
+    } else if (Array.isArray(c?.questions) && c.questions.length > 0) {
+      qCount = c.questions.length;
+      for (const q of c.questions) {
+        if (q && typeof q === "object" && q._id !== undefined && q.correct !== undefined) {
+          const ansIdx = attemptByQId.get(String(q._id));
+          if (ansIdx !== undefined && ansIdx === Number(q.correct)) {
+            correct++;
+          }
+        }
+      }
+    } else {
+      qCount = typeof c?.questionsCount === "number" ? c.questionsCount : 0;
+      correct = 0;
+    }
+
+    const accRate = qCount > 0 ? Math.round((correct / qCount) * 100) : 0;
+    return {
+      levelNumber: idx + 1,
+      title: String(c?.title || `Level ${idx + 1}`),
+      totalQuestions: qCount,
+      correctCount: correct,
+      accuracy: accRate,
+    };
+  });
+}
 
 /**
  * Filters raw question arrays (which may contain unpopulated ObjectId strings

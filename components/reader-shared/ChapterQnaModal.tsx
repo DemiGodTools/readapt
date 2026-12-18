@@ -34,6 +34,7 @@ interface ChapterQnaModalProps {
   onOpenQnaComments: (qId: string) => void;
   onCloseQnaComments: () => void;
   onQnaCommentCountChange: (nextTotal: number) => void;
+  onOpenCompletionModal?: () => void;
 }
 
 export const ChapterQnaModal = memo(
@@ -53,6 +54,7 @@ export const ChapterQnaModal = memo(
     onOpenQnaComments,
     onCloseQnaComments,
     onQnaCommentCountChange,
+    onOpenCompletionModal,
   }: ChapterQnaModalProps) => {
     const insets = useSafeAreaInsets();
     const [currentQnaIndex, setCurrentQnaIndex] = useState(0);
@@ -62,6 +64,12 @@ export const ChapterQnaModal = memo(
         setCurrentQnaIndex(viewableItems[0].index);
       }
     }).current;
+
+    const allCompleted = Boolean(
+      Array.isArray(questions) &&
+        questions.length > 0 &&
+        questions.every((q) => q?._id && solvedIds.has(String(q._id)))
+    );
 
     if (!visible) return null;
 
@@ -98,6 +106,16 @@ export const ChapterQnaModal = memo(
                 <Polyline points="6 9 12 15 18 9" />
               </Svg>
             </TouchableOpacity>
+
+            {allCompleted && onOpenCompletionModal ? (
+              <TouchableOpacity
+                onPress={onOpenCompletionModal}
+                activeOpacity={0.8}
+                style={styles.viewResultsBtn}
+              >
+                <Text style={styles.viewResultsBtnText}>View Results →</Text>
+              </TouchableOpacity>
+            ) : null}
           </View>
 
           {questions && questions.length > 0 && (
@@ -239,8 +257,20 @@ const styles = StyleSheet.create({
   qnaHeader: {
     flexDirection: "row",
     alignItems: "center",
+    justifyContent: "space-between",
     paddingHorizontal: 18,
     paddingBottom: 12,
+  },
+  viewResultsBtn: {
+    backgroundColor: "#10B981",
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    borderRadius: 999,
+  },
+  viewResultsBtnText: {
+    color: "#06101D",
+    fontSize: 13,
+    fontWeight: "700",
   },
   segmentedProgressContainer: {
     paddingHorizontal: 20,

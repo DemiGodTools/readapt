@@ -7,9 +7,6 @@ import {
   TouchableOpacity,
   Animated,
   Easing,
-  LayoutAnimation,
-  Platform,
-  UIManager,
 } from "react-native";
 import Svg, { Path, Line, Polyline } from "react-native-svg";
 import useAuth from "../../hooks/useAuth";
@@ -17,16 +14,8 @@ import pallete from "../../lib/Colors";
 import { IQuestion } from "../../types/Question";
 import { api } from "../../lib/api";
 import { useToast } from "../../hooks/useToast";
-import { updateStreak } from "../../hooks/useStreak";
-import { useUser } from "../../hooks/useUser";
 import { useNetworkStatus } from "../../hooks/useNetwork";
-
-if (
-  Platform.OS === "android" &&
-  UIManager.setLayoutAnimationEnabledExperimental
-) {
-  UIManager.setLayoutAnimationEnabledExperimental(true);
-}
+import { submitQuestionAttempt } from "../../lib/questionUtils";
 
 type Props = {
   question: any;
@@ -60,7 +49,6 @@ const QuestionCard = ({
 
   const { accessToken } = useAuth();
   const { showToast } = useToast();
-  const { user } = useUser();
   const { isConnected } = useNetworkStatus();
 
   const [selectedIndex, setSelectedIndex] = useState<number | null>(
@@ -105,10 +93,11 @@ const QuestionCard = ({
     }
     if (selectedIndex !== null || submitting) return;
 
-    const correct = optIndex === Number(question.correct);
-    
-    LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
-    
+    const correctIdx = Number(question?.correct);
+    const hasValidCorrect =
+      Number.isInteger(correctIdx) && correctIdx >= 0 && correctIdx < safeOptions.length;
+    const correct = hasValidCorrect ? optIndex === correctIdx : false;
+
     setSelectedIndex(optIndex);
     setIsCorrect(correct);
     setSubmitting(true);
@@ -135,27 +124,9 @@ const QuestionCard = ({
       return;
     }
 
-    if (user?._id || user?.userId) {
-      updateStreak(user?._id || user?.userId);
-    }
-
     try {
       if (accessToken && question?._id) {
-        api
-          .post(
-            "/question/attempt",
-            {
-              questionId: question._id,
-              Answer: optIndex,
-              iscorrect: correct,
-            },
-            {
-              timeout: 15000,
-            }
-          )
-          .catch((err) => {
-            console.warn("Question attempt sync failed:", err?.message || err);
-          });
+        await submitQuestionAttempt(String(question._id), optIndex, correct);
       }
     } catch (err) {
       console.log("Question attempt error:", err);
@@ -164,10 +135,6 @@ const QuestionCard = ({
       onAttempted?.(correct, optIndex);
     }
   };
-
-  useEffect(() => {
-   // User progress loading is temp disabled
-  }, [user?.questionsAttempted, question?._id]);
 
   const getOptionStyle = (optIndex: number) => {
     if (selectedIndex === null) return styles.optionBox;
@@ -236,7 +203,7 @@ const QuestionCard = ({
         })}
       </View>
 
-      {showExplanation && question.explanation ? (
+      {showExplanation ? (
         <Animated.View
           style={[
             styles.explanationBox,
@@ -264,7 +231,13 @@ const QuestionCard = ({
               {isCorrect ? "Correct Explanation" : "Explanation"}
             </Text>
           </View>
-          <Text style={styles.explanationText}>{question.explanation}</Text>
+          <Text style={styles.explanationText}>
+            {question.explanation && String(question.explanation).trim().length > 0
+              ? question.explanation
+              : isCorrect
+              ? "Great job! You selected the right answer."
+              : "Review the highlighted correct option above."}
+          </Text>
         </Animated.View>
       ) : null}
 

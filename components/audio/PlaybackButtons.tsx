@@ -135,6 +135,7 @@ export const PlaybackButtons = memo(
     }));
 
     const iconStroke = canSeek ? colors.ctlSkipIcon : "rgba(255,255,255,0.25)";
+    const showLoadingSpinner = isBuffering && isPlaying;
 
     return (
       <View style={styles.playbackButtonsRow}>
@@ -163,7 +164,7 @@ export const PlaybackButtons = memo(
           <Reanimated.View style={[styles.mainPlayBtn, mainPlayAnimStyle]}>
             <Reanimated.View pointerEvents="none" style={[styles.playRippleCircle, rippleAnimStyle]} />
             <Reanimated.View style={[styles.mainPlayInner, mainPlayInnerStyle]}>
-              {isBuffering ? (
+              {showLoadingSpinner ? (
                 <ActivityIndicator size="small" color={colors.ctlPillIcon} />
               ) : isPlaying ? (
                 <Svg width={18} height={18} viewBox="0 0 24 24" fill="none">
@@ -176,7 +177,7 @@ export const PlaybackButtons = memo(
                 </Svg>
               )}
               <Text style={styles.playBtnText}>
-                {audioError ? "Retry" : isBuffering ? "Loading" : isPlaying ? "Pause" : "Play"}
+                {audioError ? "Retry" : showLoadingSpinner ? "Loading" : isPlaying ? "Pause" : "Play"}
               </Text>
             </Reanimated.View>
           </Reanimated.View>

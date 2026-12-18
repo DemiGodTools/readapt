@@ -1,33 +1,61 @@
-import React, { useState, useEffect, useMemo, useRef } from "react";
-import { View, Text, StyleSheet, Pressable, Animated } from "react-native";
+// File: components/nav/TopNav.tsx
+import React, { useState, useEffect, useMemo, useCallback, memo } from "react";
+import { View, Text, StyleSheet, Pressable } from "react-native";
+import {
+  useFonts,
+  Poppins_500Medium,
+  Poppins_600SemiBold,
+} from "@expo-google-fonts/poppins";
 import AsyncStorage from "@react-native-async-storage/async-storage";
-import pallete from "../../lib/Colors";
 import { useNavigation } from "@react-navigation/native";
 import { NativeStackNavigationProp } from "@react-navigation/native-stack";
-import { RootStackParamList } from "./MainNavigation";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import Animated, {
+  useSharedValue,
+  useAnimatedStyle,
+  withTiming,
+  cancelAnimation,
+  Easing,
+} from "react-native-reanimated";
+import pallete from "../../lib/Colors";
+import { RootStackParamList } from "./MainNavigation";
 import { useUser } from "../../hooks/useUser";
 import PlanPill from "./PlanPill";
 import StreakBadge from "../props/StreakBadge";
 
 type NavigationProp = NativeStackNavigationProp<RootStackParamList>;
 
-const TopNav = () => {
+const PRESS_TIMING = {
+  duration: 110,
+  easing: Easing.out(Easing.quad),
+};
+
+const TopNav = memo(() => {
+  const [fontsLoaded] = useFonts({
+    Poppins_500Medium,
+    Poppins_600SemiBold,
+  });
   const insets = useSafeAreaInsets();
   const navigation = useNavigation<NavigationProp>();
   const { user } = useUser();
-  const scaleAnim = useRef(new Animated.Value(1)).current;
 
-  // Smart new-vs-returning user detection:
-  // Synchronous check on mount so there is zero layout flicker
+  const [showEarlyChip, setShowEarlyChip] = useState(false);
+
+  const profileScale = useSharedValue(1);
+  const planScale = useSharedValue(1);
+
+  // Synchronous check on mount to avoid layout flicker
   const [isNewUser, setIsNewUser] = useState<boolean>(() => {
     if (!user) return false;
     const createdTime = user.createdAt ? new Date(user.createdAt).getTime() : 0;
-    const isRecent = createdTime > 0 && Date.now() - createdTime < 36 * 60 * 60 * 1000;
+    const isRecent =
+      createdTime > 0 && Date.now() - createdTime < 36 * 60 * 60 * 1000;
     const hasActivity = Boolean(
       (user.recentReads && user.recentReads.length > 0) ||
-        ((user as any)?.questionsAttempted && (user as any).questionsAttempted.length > 0) ||
-        ((user as any)?.streakData?.currentStreak && (user as any).streakData.currentStreak > 0)
+        ((user as any)?.questionsAttempted &&
+          (user as any).questionsAttempted.length > 0) ||
+        ((user as any)?.streakData?.currentStreak &&
+          (user as any).streakData.currentStreak > 0)
     );
     return isRecent && !hasActivity;
   });
@@ -36,16 +64,24 @@ const TopNav = () => {
     const activeId = user?._id || (user as any)?.userId;
     if (!activeId) return;
 
+    let mounted = true;
+
     const checkUserStatus = async () => {
       try {
         const key = `readapt_first_seen_${activeId}`;
         const seen = await AsyncStorage.getItem(key);
+        if (!mounted) return;
+
         if (!seen) {
-          const createdTime = user?.createdAt ? new Date(user.createdAt).getTime() : 0;
-          const isRecent = createdTime > 0 && Date.now() - createdTime < 48 * 60 * 60 * 1000;
+          const createdTime = user?.createdAt
+            ? new Date(user.createdAt).getTime()
+            : 0;
+          const isRecent =
+            createdTime > 0 && Date.now() - createdTime < 48 * 60 * 60 * 1000;
           const hasActivity = Boolean(
             (user?.recentReads && user.recentReads.length > 0) ||
-              ((user as any)?.questionsAttempted && (user as any).questionsAttempted.length > 0)
+              ((user as any)?.questionsAttempted &&
+                (user as any).questionsAttempted.length > 0)
           );
           if (!hasActivity || isRecent) {
             setIsNewUser(true);
@@ -58,111 +94,204 @@ const TopNav = () => {
     };
 
     checkUserStatus();
-  }, [user?._id, (user as any)?.userId, user?.createdAt, user?.recentReads?.length]);
+    return () => {
+      mounted = false;
+    };
+  }, [
+    user?._id,
+    (user as any)?.userId,
+    user?.createdAt,
+    user?.recentReads?.length,
+  ]);
 
-  // Context-aware smart greeting:
-  // - New user: "Welcome to Readapt!"
-  // - Returning user: Time of day greeting ("Good Morning", "Good Afternoon", "Good Evening", or "Welcome Back!")
   const greetingSubtitle = useMemo(() => {
-    if (isNewUser) {
-      return "Welcome to Readapt!";
-    }
+    if (isNewUser) return "Welcome to Readapt";
     const hour = new Date().getHours();
-    if (hour >= 5 && hour < 12) return "Good Morning";
-    if (hour >= 12 && hour < 17) return "Good Afternoon";
-    if (hour >= 17 && hour < 22) return "Good Evening";
-    return "Welcome Back!";
+    if (hour >= 5 && hour < 12) return "Good morning";
+    if (hour >= 12 && hour < 17) return "Good afternoon";
+    if (hour >= 17 && hour < 22) return "Good evening";
+    return "Welcome back";
   }, [isNewUser]);
 
-  const handlePressIn = () => {
-    Animated.spring(scaleAnim, {
-      toValue: 0.92,
-      useNativeDriver: true,
-    }).start();
-  };
+  // First name for greeting
+  const firstName = useMemo(() => {
+    const raw = (user?.name || "").trim();
+    if (!raw) return "Reader";
+    const parts = raw.split(/\s+/).filter(Boolean);
+    return parts[0] || "Reader";
+  }, [user?.name]);
 
-  const handlePressOut = () => {
-    Animated.spring(scaleAnim, { toValue: 1, useNativeDriver: true }).start();
-  };
+  // Profile tap feedback
+  const handleProfilePressIn = useCallback(() => {
+    cancelAnimation(profileScale);
+    profileScale.value = withTiming(0.96, PRESS_TIMING);
+  }, [profileScale]);
 
-  const [showEarlyChip, setShowEarlyChip] = React.useState(false);
+  const handleProfilePressOut = useCallback(() => {
+    cancelAnimation(profileScale);
+    profileScale.value = withTiming(1, PRESS_TIMING);
+  }, [profileScale]);
+
+  const handleProfilePress = useCallback(() => {
+    navigation.navigate("Profile" as never);
+  }, [navigation]);
+
+  // PlanPill tap feedback
+  const handlePlanPressIn = useCallback(() => {
+    cancelAnimation(planScale);
+    planScale.value = withTiming(0.93, PRESS_TIMING);
+  }, [planScale]);
+
+  const handlePlanPressOut = useCallback(() => {
+    cancelAnimation(planScale);
+    planScale.value = withTiming(1, PRESS_TIMING);
+  }, [planScale]);
+
+  const handlePlanLongPress = useCallback(() => {
+    setShowEarlyChip(true);
+  }, []);
+
+  const handlePlanPress = useCallback(() => {
+    navigation.navigate("Subscription");
+  }, [navigation]);
+
+  const handleDismissChip = useCallback(() => {
+    setShowEarlyChip(false);
+  }, []);
+
+  const profileAnimStyle = useAnimatedStyle(() => ({
+    transform: [{ scale: profileScale.value }],
+  }));
+
+  const planAnimStyle = useAnimatedStyle(() => ({
+    transform: [{ scale: planScale.value }],
+  }));
 
   return (
-    <View style={[{ ...styles.navbar }, { paddingTop: insets.top, 
-    height: 70 +insets.top, }]}>
-      <View style={styles.leftContainer}>
-        <Text style={styles.brandName} numberOfLines={1}>{user?.name || "Readapt User"}</Text>
-        <Text style={styles.welcomeBack}>{greetingSubtitle}</Text>
-      </View>
+    <View
+      style={[
+        styles.navbar,
+        {
+          paddingTop: insets.top,
+          height: 68 + insets.top,
+        },
+      ]}
+    >
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`${firstName}, open profile`}
+        style={styles.leftPressable}
+        hitSlop={6}
+        onPressIn={handleProfilePressIn}
+        onPressOut={handleProfilePressOut}
+        onPress={handleProfilePress}
+      >
+        <Animated.View style={[styles.leftContainer, profileAnimStyle]}>
+          <View style={styles.accentBar} />
+          <View style={styles.textBlock}>
+            <Text
+              style={[
+                styles.greetingText,
+                fontsLoaded && { fontFamily: "Poppins_500Medium" },
+              ]}
+              numberOfLines={1}
+              maxFontSizeMultiplier={1.15}
+            >
+              {greetingSubtitle}
+            </Text>
+            <Text
+              style={[
+                styles.userName,
+                fontsLoaded && { fontFamily: "Poppins_600SemiBold", fontWeight: "normal" },
+              ]}
+              numberOfLines={1}
+              maxFontSizeMultiplier={1.2}
+            >
+              {firstName}
+            </Text>
+          </View>
+        </Animated.View>
+      </Pressable>
 
       <View style={styles.rightActions}>
         <StreakBadge />
         <Pressable
-          onPressIn={handlePressIn}
-          onPressOut={handlePressOut}
+          onPressIn={handlePlanPressIn}
+          onPressOut={handlePlanPressOut}
           delayLongPress={250}
-          onLongPress={() => setShowEarlyChip(true)}
-          onPress={() => navigation.navigate("Subscription")}>
-          <Animated.View style={{ transform: [{ scale: scaleAnim }] }}>
+          onLongPress={handlePlanLongPress}
+          onPress={handlePlanPress}
+        >
+          <Animated.View style={planAnimStyle}>
             <PlanPill
               chipVisible={showEarlyChip}
-              onDismissChip={() => setShowEarlyChip(false)}
+              onDismissChip={handleDismissChip}
             />
           </Animated.View>
         </Pressable>
       </View>
     </View>
   );
-};
+});
 
 const styles = StyleSheet.create({
   navbar: {
     position: "absolute",
     left: 0,
     right: 0,
-    backgroundColor: "rgba(5,5,5,0.95)",
+    backgroundColor: "rgba(9, 3, 20, 0.72)",
     borderBottomWidth: 1,
-    borderBottomColor: "rgba(255,255,255,0.1)",
+    borderBottomColor: "rgba(45, 212, 191, 0.09)",
     flexDirection: "row",
     justifyContent: "space-between",
     alignItems: "center",
-    paddingHorizontal: 24,
+    paddingHorizontal: 18,
     zIndex: 100,
   },
-  leftContainer: {
+  leftPressable: {
     flex: 1,
-    marginRight: 10,
+    marginRight: 12,
     justifyContent: "center",
+  },
+  leftContainer: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+  },
+  accentBar: {
+    width: 2.5,
+    height: 28,
+    borderRadius: 999,
+    backgroundColor: "#2DD4BF",
+    shadowColor: "#2DD4BF",
+    shadowOffset: { width: 0, height: 0 },
+    shadowOpacity: 0.45,
+    shadowRadius: 6,
+  },
+  textBlock: {
+    flex: 1,
+    justifyContent: "center",
+  },
+  greetingText: {
+    fontSize: 11,
+    color: pallete.textgray || "#94A3B8",
+    fontWeight: "500",
+    letterSpacing: 0.35,
+    marginBottom: 1,
+  },
+  userName: {
+    fontSize: 18,
+    fontWeight: "700",
+    color: "#F8FAFC",
+    letterSpacing: -0.35,
+    textShadowColor: "rgba(255, 255, 255, 0.14)",
+    textShadowOffset: { width: 0, height: 1 },
+    textShadowRadius: 6,
   },
   rightActions: {
     flexDirection: "row",
     alignItems: "center",
     gap: 8,
-  },
-  brandName: {
-    fontWeight: "700",
-    fontSize: 18,
-    color: pallete.textwhite,
-  },
-  welcomeBack: {
-    fontSize: 10,
-    color: pallete.textgray,
-    textTransform: "uppercase",
-    letterSpacing: 1,
-    fontWeight: "500",
-  },
-  subscriptionIcon: {
-    width: 38,
-    height: 38,
-    backgroundColor: "linear-gradient(135deg, #01796F, #00A36C)",
-    borderRadius: 50,
-    alignItems: "center",
-    justifyContent: "center",
-    shadowColor: "#00A36C",
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.6,
-    shadowRadius: 10,
-    elevation: 8,
   },
 });
 

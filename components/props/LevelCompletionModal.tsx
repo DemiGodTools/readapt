@@ -497,9 +497,14 @@ export default function LevelCompletionModal({
     });
   }
 
-  const accuracyRate = hasQuestions
-    ? Math.round((correctCount / totalQuestions) * 100)
-    : 100;
+  const accuracyRate = useMemo(() => {
+    if (isAllLevelsCompleted && Array.isArray(levelsSummary) && levelsSummary.length > 0) {
+      const sumQ = levelsSummary.reduce((acc, l) => acc + (l.totalQuestions || 0), 0);
+      const sumCorrect = levelsSummary.reduce((acc, l) => acc + (l.correctCount || 0), 0);
+      if (sumQ > 0) return Math.round((sumCorrect / sumQ) * 100);
+    }
+    return hasQuestions ? Math.round((correctCount / totalQuestions) * 100) : 0;
+  }, [isAllLevelsCompleted, levelsSummary, hasQuestions, correctCount, totalQuestions]);
 
   const accuracyColor =
     accuracyRate < 50
@@ -872,21 +877,48 @@ export default function LevelCompletionModal({
                   questions.map((q, idx) => {
                     const qId = String(q?._id ?? idx);
                     const ans = userAnswers[qId];
-                    const selectedIdx = ans?.selectedIndex ?? 0;
+                    const hasAnswer =
+                      ans !== undefined &&
+                      ans !== null &&
+                      typeof ans.selectedIndex === "number";
+                    const selectedIdx = hasAnswer ? ans.selectedIndex : -1;
                     const correctIdx = Number(q?.correct ?? 0);
                     const isAnsCorrect =
-                      ans?.isCorrect ?? selectedIdx === correctIdx;
+                      hasAnswer && (ans?.isCorrect ?? selectedIdx === correctIdx);
 
                     const optionsList: string[] = Array.isArray(q?.options)
                       ? q.options
                       : ["Option A", "Option B", "Option C", "Option D"];
 
-                    const selectedText =
-                      optionsList[selectedIdx] || "Selected option";
-                    const selectedLetter = OPTION_LETTERS[selectedIdx] || "A";
+                    const selectedText = hasAnswer
+                      ? optionsList[selectedIdx] || "Selected option"
+                      : "No answer recorded";
+                    const selectedLetter = hasAnswer
+                      ? OPTION_LETTERS[selectedIdx] || "?"
+                      : "-";
                     const correctText =
                       optionsList[correctIdx] || "Correct option";
                     const correctLetter = OPTION_LETTERS[correctIdx] || "A";
+                    const explanationText =
+                      q?.explanation && String(q.explanation).trim()
+                        ? String(q.explanation).trim()
+                        : "";
+
+                    const cardBorderColor = !hasAnswer
+                      ? "rgba(245, 158, 11, 0.4)"
+                      : isAnsCorrect
+                      ? "rgba(16, 185, 129, 0.4)"
+                      : "rgba(239, 68, 68, 0.4)";
+                    const badgeBg = !hasAnswer
+                      ? "rgba(245, 158, 11, 0.15)"
+                      : isAnsCorrect
+                      ? "rgba(16, 185, 129, 0.15)"
+                      : "rgba(239, 68, 68, 0.15)";
+                    const statusColor = !hasAnswer
+                      ? THEME.warningAmber
+                      : isAnsCorrect
+                      ? THEME.successGreen
+                      : THEME.dangerRed;
 
                     return (
                       <View
@@ -894,9 +926,7 @@ export default function LevelCompletionModal({
                         style={[
                           styles.reviewCard,
                           {
-                            borderColor: isAnsCorrect
-                              ? "rgba(16, 185, 129, 0.4)"
-                              : "rgba(239, 68, 68, 0.4)",
+                            borderColor: cardBorderColor,
                           },
                         ]}
                       >
@@ -905,9 +935,7 @@ export default function LevelCompletionModal({
                             style={[
                               styles.questionNumberPill,
                               {
-                                backgroundColor: isAnsCorrect
-                                  ? "rgba(16, 185, 129, 0.15)"
-                                  : "rgba(239, 68, 68, 0.15)",
+                                backgroundColor: badgeBg,
                               },
                             ]}
                           >
@@ -915,9 +943,7 @@ export default function LevelCompletionModal({
                               style={[
                                 styles.questionNumberText,
                                 {
-                                  color: isAnsCorrect
-                                    ? THEME.successGreen
-                                    : THEME.dangerRed,
+                                  color: statusColor,
                                 },
                               ]}
                             >
@@ -929,13 +955,15 @@ export default function LevelCompletionModal({
                             style={[
                               styles.resultStatusText,
                               {
-                                color: isAnsCorrect
-                                  ? THEME.successGreen
-                                  : THEME.dangerRed,
+                                color: statusColor,
                               },
                             ]}
                           >
-                            {isAnsCorrect ? "✓ Correct (+1)" : "✗ Incorrect"}
+                            {!hasAnswer
+                              ? "Unanswered"
+                              : isAnsCorrect
+                              ? "✓ Correct (+1)"
+                              : "✗ Incorrect"}
                           </Text>
                         </View>
 
@@ -947,10 +975,14 @@ export default function LevelCompletionModal({
                           style={[
                             styles.optionResultRow,
                             {
-                              backgroundColor: isAnsCorrect
+                              backgroundColor: !hasAnswer
+                                ? "rgba(245, 158, 11, 0.08)"
+                                : isAnsCorrect
                                 ? "rgba(16, 185, 129, 0.08)"
                                 : "rgba(239, 68, 68, 0.08)",
-                              borderColor: isAnsCorrect
+                              borderColor: !hasAnswer
+                                ? "rgba(245, 158, 11, 0.25)"
+                                : isAnsCorrect
                                 ? "rgba(16, 185, 129, 0.25)"
                                 : "rgba(239, 68, 68, 0.25)",
                             },
@@ -960,9 +992,7 @@ export default function LevelCompletionModal({
                             style={[
                               styles.optionLetterBadge,
                               {
-                                color: isAnsCorrect
-                                  ? THEME.successGreen
-                                  : THEME.dangerRed,
+                                color: statusColor,
                               },
                             ]}
                           >
@@ -983,6 +1013,17 @@ export default function LevelCompletionModal({
                             </Text>
                           </View>
                         )}
+
+                        {explanationText ? (
+                          <View style={styles.reviewExplanationBox}>
+                            <Text style={styles.reviewExplanationLabel}>
+                              Explanation
+                            </Text>
+                            <Text style={styles.reviewExplanationText}>
+                              {explanationText}
+                            </Text>
+                          </View>
+                        ) : null}
                       </View>
                     );
                   })
@@ -1353,6 +1394,27 @@ const styles = StyleSheet.create({
     fontWeight: "600",
     color: THEME.successGreen,
     marginTop: 1,
+  },
+  reviewExplanationBox: {
+    marginTop: 10,
+    padding: 10,
+    borderRadius: 10,
+    backgroundColor: "rgba(255, 255, 255, 0.04)",
+    borderWidth: 1,
+    borderColor: "rgba(255, 255, 255, 0.08)",
+  },
+  reviewExplanationLabel: {
+    fontSize: 11,
+    fontWeight: "700",
+    color: THEME.textSecondary,
+    textTransform: "uppercase",
+    letterSpacing: 0.4,
+    marginBottom: 4,
+  },
+  reviewExplanationText: {
+    fontSize: 12.5,
+    lineHeight: 19,
+    color: THEME.textPrimary,
   },
   levelSummaryCard: {
     backgroundColor: THEME.cardBg,

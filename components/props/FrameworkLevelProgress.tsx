@@ -250,8 +250,18 @@ export default function FrameworkLevelProgress({
     if (Array.isArray(qList)) {
       qList.forEach((q: any) => {
         if (!q || typeof q !== "object") return;
+        const qId = String(q?._id || q?.id || "");
         const qText = q?.question || q?.title;
-        if (qText && userAttempts.some((att) => att.question === qText)) {
+        if (
+          userAttempts.some((att: any) => {
+            const attId = String(
+              att?.questionId ||
+                (typeof att?.question === "object" ? att?.question?._id : att?.question) ||
+                ""
+            );
+            return (qId && attId === qId) || (qText && att?.question === qText);
+          })
+        ) {
           count++;
         }
       });
