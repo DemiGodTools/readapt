@@ -65,7 +65,7 @@ const CONFIRM_SHEET_HEIGHT = 280;
 const MAX_CACHED_COMMENTS = 30;
 const MAX_CACHED_THREADS = 20;
 const SEND_COOLDOWN_MS = 600;
-const SHIMMER_HARD_CAP_MS = 13000; // Exceeds 12s request timeout so cold starts don't falsely error early
+const SHIMMER_HARD_CAP_MS = 26000; // Exceeds 12s timeout + 1 retry so "Could not load" never flashes while still fetching
 
 // Pure Dark Palette (Matches original dark Comments drawer)
 const SURFACE_DRAWER = "#0f0f0f";
@@ -84,7 +84,7 @@ const PENDING_DELETES_STORAGE_KEY = "@pending_comment_deletes";
 
 // Bounded LRU RAM cache (caps memory to 20 threads across long reading sessions)
 const commentsMemoryCache = new Map<string, Comment[]>();
-const prefetchInFlight = new Set<string>();
+const prefetchInFlight = new Map<string, Promise<Comment[] | null>>();
 
 // Module-level pending posts survive drawer close/reopen while Vercel cold-starts
 const pendingPostsMap = new Map<string, Comment[]>();
@@ -388,43 +388,47 @@ export async function prefetchComments(
   isQuestion = false,
   token?: string,
   userEmail?: string
-) {
+): Promise<Comment[] | null> {
   const cleanId = String(chapterId || "").trim();
-  if (!cleanId || cleanId === "undefined" || cleanId === "null") return;
+  if (!cleanId || cleanId === "undefined" || cleanId === "null") return null;
   const cacheKey = commentsCacheKey(cleanId, isQuestion);
-  if (commentsMemoryCache.has(cacheKey) || prefetchInFlight.has(cacheKey)) return;
+  const existing = commentsMemoryCache.get(cacheKey);
+  if (existing && existing.length > 0) return existing;
 
-  prefetchInFlight.add(cacheKey);
-  try {
-    const headers = await buildAuthHeaders(token, userEmail);
-    const res = await api.get("/chapter/comment", {
-      params: { chapterId: cleanId, qna: isQuestion ? 1 : 0, limit: 25 },
-      headers,
-      timeout: 10000,
-    });
-    const fresh = res?.data?.data ?? res?.data?.comments;
-    if (Array.isArray(fresh)) {
-      const clean = stripTempComments(fresh).slice(0, MAX_CACHED_COMMENTS);
-      setMemoryCache(cacheKey, clean);
-      AsyncStorage.setItem(
-        `${COMMENTS_STORAGE_PREFIX}${cacheKey}`,
-        JSON.stringify(clean)
-      ).catch(() => {});
+  const inflight = prefetchInFlight.get(cacheKey);
+  if (inflight) return inflight;
+
+  const reqPromise = (async () => {
+    try {
+      const headers = await buildAuthHeaders(token, userEmail);
+      const res = await api.get("/chapter/comment", {
+        params: { chapterId: cleanId, qna: isQuestion ? 1 : 0, limit: 25 },
+        headers,
+        timeout: 12000,
+      });
+      const fresh = res?.data?.data ?? res?.data?.comments;
+      if (Array.isArray(fresh)) {
+        const clean = stripTempComments(fresh).slice(0, MAX_CACHED_COMMENTS);
+        setMemoryCache(cacheKey, clean);
+        AsyncStorage.setItem(
+          `${COMMENTS_STORAGE_PREFIX}${cacheKey}`,
+          JSON.stringify(clean)
+        ).catch(() => {});
+        return clean;
+      }
+      return null;
+    } catch {
+      return null;
+    } finally {
+      prefetchInFlight.delete(cacheKey);
     }
-  } catch {
-    // Silent prefetch failure is non-fatal
-  } finally {
-    prefetchInFlight.delete(cacheKey);
-  }
+  })();
+
+  prefetchInFlight.set(cacheKey, reqPromise);
+  return reqPromise;
 }
 
-const triggerHaptic = (duration = 12) => {
-  Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {
-    try {
-      Vibration.vibrate(duration);
-    } catch {}
-  });
-};
+const triggerHaptic = (_duration = 12) => {};
 
 const formatDate = (iso: string): string => {
   try {
@@ -1018,6 +1022,31 @@ const CommentsDrawer = ({
 
       try {
         await ensurePendingDeletesLoaded();
+
+        // Coalesce with any in-flight prefetchComments call to avoid duplicate cold-start queries
+        if (!append && !cursorId) {
+          const inflightPrefetch = prefetchInFlight.get(cacheKey);
+          if (inflightPrefetch) {
+            const prefetched = await inflightPrefetch;
+            if (controller.signal.aborted || !mountedRef.current) return;
+            if (Array.isArray(prefetched)) {
+              setFetchError(null);
+              const valid = prefetched.filter(
+                (c) => !pendingDeleteIds.has(String(c._id))
+              );
+              const merged = mergeWithPending(cacheKey, valid);
+              setComments((prev) =>
+                areCommentListsEqual(prev, merged) ? prev : merged
+              );
+              const pendingCount = getPendingPosts(cacheKey).length;
+              updateTotalCount(
+                Math.max(valid.length + pendingCount, totalCountRef.current)
+              );
+              return;
+            }
+          }
+        }
+
         const headers = await buildAuthHeaders(accessToken, user?.email);
         if (controller.signal.aborted || !mountedRef.current) return;
 

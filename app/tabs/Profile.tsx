@@ -1438,9 +1438,6 @@ const ProfileScreen = () => {
   const avatarSource = avatarOverride || avatarUri(user, "md");
 
   const openAvatarPreview = useCallback(() => {
-    try {
-      Vibration.vibrate(14);
-    } catch {}
     setAvatarPreviewVisible(true);
     previewScale.setValue(0.88);
     previewOpacity.setValue(0);
@@ -1567,9 +1564,6 @@ const ProfileScreen = () => {
         updateUser?.({ image: previewUri, imageMd: previewUri, imageSm: previewUri } as any);
       }
 
-      try {
-        Vibration.vibrate(25);
-      } catch {}
       showToast({ title: "Profile photo updated" });
 
       if (avatarResetTimeoutRef.current) clearTimeout(avatarResetTimeoutRef.current);
@@ -1626,9 +1620,6 @@ const ProfileScreen = () => {
   const copyReferral = useCallback(async () => {
     const success = await copyText(referralCode);
     if (success) {
-      try {
-        Vibration.vibrate(14);
-      } catch {}
       setCopied(true);
       if (copyTimeoutRef.current) clearTimeout(copyTimeoutRef.current);
       copyTimeoutRef.current = setTimeout(() => {
@@ -1953,9 +1944,6 @@ const ProfileScreen = () => {
         <Pressable
           onPress={openReferDashboard}
           onLongPress={() => {
-            try {
-              Vibration.vibrate(14);
-            } catch {}
             setShowReferInfo(true);
           }}
           delayLongPress={400}

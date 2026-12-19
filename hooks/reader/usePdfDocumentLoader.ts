@@ -188,10 +188,9 @@ export const usePdfDocumentLoader = ({
   const loadStartAtRef = useRef<number>(Date.now());
   const ttfpLoggedRef = useRef<boolean>(false);
 
-  // Re-enabled with 512 KB chunks, domain-agnostic cache keys, linearized tail-skip,
-  // foreground priority, connection cleanup, and cache-first on Chunk 0.
-  const canUseNativeHttpStreaming =
-    Platform.OS === "android" && Number(Platform.Version) >= 26;
+  // Direct file:// via single-stream PdfCacheManager avoids Android openProxyFileDescriptor
+  // FUSE/Binder IPC overhead (3-4s even on cached books) and gives instant ~150-300ms repeat opens.
+  const canUseNativeHttpStreaming = false;
 
   const retryCountRef = useRef<Map<string, number>>(new Map());
   const sessionAbortRef = useRef<AbortController | null>(null);

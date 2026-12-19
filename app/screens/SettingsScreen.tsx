@@ -12,6 +12,7 @@ import {
   Linking,
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { MaterialIcons } from "@expo/vector-icons";
 import { LinearGradient } from "expo-linear-gradient";
 import Svg, { Path, Circle, Rect, Line, Polyline } from "react-native-svg";
 import { useNavigation } from "@react-navigation/native";
@@ -340,9 +341,11 @@ const SettingsScreen = () => {
 
   const [showEditModal, setShowEditModal] = useState(false);
   const [isUploadingPhoto, setIsUploadingPhoto] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState(0);
   const [visibility, setVisibility] = useState<Visibility>(
     (user?.visibility as Visibility) || "Public"
   );
+  const [isSavingVisibility, setIsSavingVisibility] = useState(false);
   const [showDeleteSheet, setShowDeleteSheet] = useState(false);
   const [deletingAccount, setDeletingAccount] = useState(false);
   const [showHelpSheet, setShowHelpSheet] = useState(false);
@@ -380,15 +383,28 @@ const SettingsScreen = () => {
     [navigation]
   );
 
-  // --- Photo Upload Handling (Offline check + Rollback + Zero Redundant DB Read) ---
+  const lastPhotoUploadAtRef = useRef(0);
+
+  // --- Photo Upload Handling (Offline check + 3s Cooldown + Full Variant Sync + Rollback) ---
   const handlePickPhoto = useCallback(async () => {
     if (isUploadingPhotoRef.current) return;
+
+    const now = Date.now();
+    if (now - lastPhotoUploadAtRef.current < 3000) {
+      showToast({ title: "Please wait a moment before changing photo again." });
+      return;
+    }
+
     if (!isConnected) {
       showToast({ title: "Please connect to the Internet to change your photo." });
       return;
     }
 
-    const previousImage = user?.image;
+    const previousAvatar = {
+      image: user?.image,
+      imageMd: (user as any)?.imageMd,
+      imageSm: (user as any)?.imageSm,
+    };
 
     try {
       const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
@@ -415,7 +431,7 @@ const SettingsScreen = () => {
         mediaTypes: ["images" as any],
         allowsEditing: true,
         aspect: [1, 1],
-        quality: 1,
+        quality: 0.85,
         exif: false,
         selectionLimit: 1,
       });
@@ -426,94 +442,173 @@ const SettingsScreen = () => {
       await validateImageAsset(asset);
 
       isUploadingPhotoRef.current = true;
-      if (isMountedRef.current) setIsUploadingPhoto(true);
+      if (isMountedRef.current) {
+        setIsUploadingPhoto(true);
+        setUploadProgress(5);
+      }
 
       const { variants, previewUri, base64Fallback } = await createAvatarVariants(asset);
       if (!isMountedRef.current) return;
-      updateUser?.({ image: previewUri } as any);
+      setUploadProgress(15);
+      updateUser?.({
+        image: previewUri,
+        imageMd: previewUri,
+        imageSm: previewUri,
+      } as any);
 
       const uploaded = await uploadAvatarVariants(variants, {
         base64Fallback,
         timeoutMs: 30000,
+        onProgress: (ratio) => {
+          if (!isMountedRef.current) return;
+          // Map network upload progress smoothly from 15% to 98%
+          const pct = Math.round(15 + Math.max(0, Math.min(1, ratio)) * 83);
+          setUploadProgress(pct);
+        },
       });
 
       if (!isMountedRef.current) return;
+      lastPhotoUploadAtRef.current = Date.now();
 
       if (uploaded.user) {
-        updateUser?.(uploaded.user);
+        const resolvedImg =
+          uploaded.urls?.image || uploaded.user.image || previewUri;
+        updateUser?.({
+          ...uploaded.user,
+          image: resolvedImg,
+          imageMd: uploaded.urls?.imageMd || uploaded.user.imageMd || resolvedImg,
+          imageSm: uploaded.urls?.imageSm || uploaded.user.imageSm || resolvedImg,
+        });
       } else if (uploaded.urls) {
-        updateUser?.(uploaded.urls as any);
+        const resolvedImg = uploaded.urls.image || previewUri;
+        updateUser?.({
+          image: resolvedImg,
+          imageMd: uploaded.urls.imageMd || resolvedImg,
+          imageSm: uploaded.urls.imageSm || resolvedImg,
+        } as any);
       }
       showToast({ title: "Profile photo updated" });
     } catch (err: any) {
-      // Rollback local preview URI so broken cache path never persists
-      if (previousImage !== undefined) {
-        updateUser?.({ image: previousImage } as any);
-      }
+      // Rollback all local preview URI variants so stale/broken cache never persists
+      updateUser?.(previousAvatar as any);
       if (isMountedRef.current) {
         showToast({ title: err?.message || "Failed to upload photo" });
       }
     } finally {
       isUploadingPhotoRef.current = false;
-      if (isMountedRef.current) setIsUploadingPhoto(false);
+      if (isMountedRef.current) {
+        setIsUploadingPhoto(false);
+        setUploadProgress(0);
+      }
     }
-  }, [isConnected, user?.image, updateUser, showToast]);
+  }, [isConnected, user?.image, (user as any)?.imageMd, (user as any)?.imageSm, updateUser, showToast]);
 
-  // --- Change Visibility (Offline check + 800ms Cooldown + Rollback + Zero Redundant DB Read) ---
+  const savedVisibility: Visibility =
+    (user?.visibility as Visibility) || "Public";
+  const isVisibilityDirty = visibility !== savedVisibility;
+
+  // --- Draft Selection (Zero API hammering) + Explicit Save with Retry ---
   const handleSelectVisibility = useCallback(
-    async (newVis: Visibility) => {
-      if (newVis === visibility || isUpdatingVisRef.current) return;
-
-      const now = Date.now();
-      if (now - lastVisToggleRef.current < 800) return;
-
-      if (!isConnected) {
-        showToast({ title: "You're offline. Connect to change visibility." });
-        return;
-      }
-
-      const prevVis = visibility;
-      lastVisToggleRef.current = now;
-      isUpdatingVisRef.current = true;
+    (newVis: Visibility) => {
+      if (isSavingVisibility || isUpdatingVisRef.current) return;
       setVisibility(newVis);
-      updateUser?.({ visibility: newVis } as any);
-
-      try {
-        Vibration.vibrate(12);
-      } catch {}
-
-      try {
-        const res = await api.post(
-          "/update/visibility",
-          { visibility: newVis },
-          { timeout: 10000 }
-        );
-        if (!isMountedRef.current) return;
-
-        if (res.data?.success !== false) {
-          showToast({ title: `Profile set to ${newVis}` });
-        } else {
-          setVisibility(prevVis);
-          updateUser?.({ visibility: prevVis } as any);
-          showToast({ title: res.data?.message || "Could not update visibility." });
-        }
-      } catch (err: any) {
-        // Strict rollback so UI never drifts from database truth
-        if (isMountedRef.current) {
-          setVisibility(prevVis);
-          showToast({
-            title:
-              err?.response?.data?.message ||
-              "Could not update visibility. Please try again.",
-          });
-        }
-        updateUser?.({ visibility: prevVis } as any);
-      } finally {
-        isUpdatingVisRef.current = false;
-      }
     },
-    [visibility, isConnected, updateUser, showToast]
+    [isSavingVisibility]
   );
+
+  const handleSaveVisibility = useCallback(async () => {
+    if (!isVisibilityDirty || isUpdatingVisRef.current) return;
+
+    const now = Date.now();
+    if (now - lastVisToggleRef.current < 2000) {
+      showToast({ title: "Please wait a moment before updating again." });
+      return;
+    }
+
+    if (!isConnected) {
+      showToast({ title: "You're offline. Connect to save visibility." });
+      return;
+    }
+
+    const targetVis = visibility;
+    isUpdatingVisRef.current = true;
+    setIsSavingVisibility(true);
+
+    const postVisibility = async () => {
+      try {
+        return await api.post(
+          "/update/visibility",
+          { visibility: targetVis },
+          { timeout: 12000 }
+        );
+      } catch (err: any) {
+        if (err?.response?.status === 404) {
+          return await api.post(
+            "/update/profile-setup",
+            {
+              name: user?.name || "",
+              username: user?.userId || "",
+              profession: user?.profession || "Other",
+              bio: user?.bio || "",
+              visibility: targetVis,
+            },
+            { timeout: 12000 }
+          );
+        }
+        throw err;
+      }
+    };
+
+    try {
+      let res: any;
+      try {
+        res = await postVisibility();
+      } catch (firstErr: any) {
+        const status = firstErr?.response?.status;
+        const isTransient =
+          !firstErr?.isOfflineBlocked &&
+          (!status || status >= 500 || firstErr?.code === "ECONNABORTED");
+        if (!isTransient) throw firstErr;
+        await new Promise((r) => setTimeout(r, 450));
+        res = await postVisibility();
+      }
+
+      if (!isMountedRef.current) return;
+
+      if (res?.data?.success !== false) {
+        lastVisToggleRef.current = Date.now();
+        updateUser?.(
+          res?.data?.user || ({ visibility: targetVis } as any)
+        );
+        showToast({ title: `Profile set to ${targetVis}` });
+      } else {
+        throw new Error(res?.data?.message || "Could not update visibility.");
+      }
+    } catch (err: any) {
+      if (isMountedRef.current) {
+        showToast({
+          title:
+            err?.response?.status === 429
+              ? "Too many updates. Please wait a few seconds."
+              : err?.response?.data?.message ||
+                "Could not update visibility. Please try again.",
+        });
+      }
+    } finally {
+      isUpdatingVisRef.current = false;
+      if (isMountedRef.current) setIsSavingVisibility(false);
+    }
+  }, [
+    isVisibilityDirty,
+    isConnected,
+    visibility,
+    user?.name,
+    user?.userId,
+    user?.profession,
+    user?.bio,
+    updateUser,
+    showToast,
+  ]);
 
   // --- Logout (Ref-locked, Clean Sheet UX) ---
   const handleConfirmLogout = useCallback(async () => {
@@ -744,6 +839,60 @@ const SettingsScreen = () => {
               {visibility === "Private" && <View style={styles.radioInner} />}
             </View>
           </Pressable>
+
+          {isVisibilityDirty ? (
+            <View style={styles.visConfirmBar}>
+              <Text style={styles.visConfirmHint} numberOfLines={1}>
+                Switch to {visibility}
+              </Text>
+              <View style={styles.visConfirmActions}>
+                <Pressable
+                  disabled={isSavingVisibility}
+                  onPress={() => setVisibility(savedVisibility)}
+                  style={({ pressed }) => [
+                    styles.visCancelBtn,
+                    pressed && { opacity: 0.7 },
+                  ]}
+                >
+                  <Text style={styles.visCancelText}>Cancel</Text>
+                </Pressable>
+                <Pressable
+                  disabled={isSavingVisibility}
+                  onPress={handleSaveVisibility}
+                  style={({ pressed }) => [
+                    styles.visSaveBtn,
+                    pressed && { opacity: 0.85 },
+                  ]}
+                >
+                  {isSavingVisibility ? (
+                    <ActivityIndicator size="small" color={THEME.textOnTeal} />
+                  ) : (
+                    <Text style={styles.visSaveText}>Save</Text>
+                  )}
+                </Pressable>
+              </View>
+            </View>
+          ) : null}
+        </View>
+
+        {/* Account & Preferences Section */}
+        <View style={styles.section}>
+          <Text style={styles.sectionHeader}>ACCOUNT &amp; PREFERENCES</Text>
+          <View style={styles.cardGroup}>
+            <SettingRow
+              icon={<MaterialIcons name="person-outline" size={19} color="#00D2B4" />}
+              iconBg={THEME.tealSoftBg}
+              label="Account Info"
+              onPress={() => navigation.navigate("AccountInfo" as any)}
+            />
+            <SettingRow
+              icon={<MaterialIcons name="tune" size={19} color="#38BDF8" />}
+              iconBg="rgba(56, 189, 248, 0.14)"
+              label="Notifications & Haptics"
+              isLast
+              onPress={() => navigation.navigate("Preferences" as any)}
+            />
+          </View>
         </View>
 
         {/* Content & History Section */}
@@ -815,6 +964,7 @@ const SettingsScreen = () => {
         onClose={() => setShowEditModal(false)}
         onChangePhoto={handlePickPhoto}
         isUploadingPhoto={isUploadingPhoto}
+        uploadProgress={uploadProgress}
       />
 
       {/* Help Center Sheet (Lazy-mounted) */}
@@ -1098,6 +1248,55 @@ const styles = StyleSheet.create({
     height: 10,
     borderRadius: 5,
     backgroundColor: THEME.tealPrimary,
+  },
+  visConfirmBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    marginTop: 4,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderRadius: 14,
+    backgroundColor: THEME.bgCard,
+    borderWidth: 1,
+    borderColor: THEME.borderTeal,
+  },
+  visConfirmHint: {
+    flex: 1,
+    fontSize: 12.5,
+    fontWeight: "600",
+    color: THEME.textPrimary,
+    marginRight: 10,
+  },
+  visConfirmActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  visCancelBtn: {
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+    borderRadius: 999,
+    backgroundColor: THEME.bgSubtle,
+  },
+  visCancelText: {
+    fontSize: 12,
+    fontWeight: "600",
+    color: THEME.textSecondary,
+  },
+  visSaveBtn: {
+    minWidth: 64,
+    paddingHorizontal: 14,
+    paddingVertical: 6,
+    borderRadius: 999,
+    backgroundColor: THEME.tealPrimary,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  visSaveText: {
+    fontSize: 12,
+    fontWeight: "700",
+    color: THEME.textOnTeal,
   },
   appVersion: {
     fontSize: 11.5,

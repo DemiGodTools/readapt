@@ -183,9 +183,7 @@ const EMOJI_BTN_GAP = 4;
 const DOCK_PADDING_H = 8;
 const DOCK_HEIGHT = 50;
 
-const triggerSelectionHaptic = () => {
-  Haptics.selectionAsync().catch(() => {});
-};
+const triggerSelectionHaptic = () => {};
 
 /**
  * Dual concentric ripple rings + soft center glow driven by a single SharedValue (zero bounce)
@@ -739,9 +737,7 @@ export const ThoughtReactionOverlay = memo(
       };
     });
 
-    const triggerGratification = useCallback(() => {
-      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
-    }, []);
+    const triggerGratification = useCallback(() => {}, []);
 
     const handlePick = useCallback(
       (emoji: string) => {

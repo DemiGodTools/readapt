@@ -178,18 +178,33 @@ const {
   const [book, setBook] = useState<IChapter | null>(() => {
     if (chapterId) {
       const syncDl = getSingleDownloadedSync(chapterId);
+      const cachedStats = getChapterStats(chapterId);
+      const statsPatch = cachedStats
+        ? {
+            ...(cachedStats.commentsCount !== undefined
+              ? { commentsCount: cachedStats.commentsCount }
+              : {}),
+            ...(cachedStats.qnaCommentsCount !== undefined
+              ? { qnaCommentsCount: cachedStats.qnaCommentsCount }
+              : {}),
+            ...(cachedStats.likes !== undefined
+              ? { likes: cachedStats.likes, isLiked: Boolean(cachedStats.liked) }
+              : {}),
+          }
+        : {};
       if (syncDl) {
         return {
           ...(initialData && String(initialData._id) === String(chapterId) ? initialData : {}),
           ...(syncDl as any),
+          ...statsPatch,
           media: syncDl.localUri || syncDl.media,
         } as IChapter;
       }
       if (initialData && String(initialData._id) === String(chapterId)) {
-        return initialData as IChapter;
+        return { ...initialData, ...statsPatch } as IChapter;
       }
       if (isAlreadyActiveTrack && currentTrack) {
-        return currentTrack as IChapter;
+        return { ...currentTrack, ...statsPatch } as IChapter;
       }
     }
     return null;

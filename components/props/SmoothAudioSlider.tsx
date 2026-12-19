@@ -33,19 +33,7 @@ try {
   Haptics = require("expo-haptics");
 } catch (_) {}
 
-export const triggerTactileHaptic = (type: "light" | "medium" | "selection" = "light") => {
-  try {
-    if (Haptics) {
-      if (type === "selection") Haptics.selectionAsync();
-      else if (type === "medium") Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-      else Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-      return;
-    }
-    // Skip high-frequency selection buzz on Android when native expo-haptics isn't linked
-    if (type === "selection") return;
-    Vibration.vibrate(type === "medium" ? 8 : 4);
-  } catch (_) {}
-};
+export const triggerTactileHaptic = (_type: "light" | "medium" | "selection" = "light") => {};
 
 export const formatTime = (sec = 0) => {
   if (isNaN(sec) || sec < 0 || !isFinite(sec)) return "0:00";

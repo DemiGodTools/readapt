@@ -17,31 +17,37 @@ const MAX_STATS_ENTRIES = 250;
 const statsMap = new Map<string, ChapterStats>();
 
 export function resolveCommentsCount(book: any, fallback = 0): number {
-  if (!book) return Math.max(0, fallback);
+  const safeFallback = Math.max(0, fallback);
+  if (!book) return safeFallback;
   if (typeof book.commentsCount === "number" && Number.isFinite(book.commentsCount)) {
-    return Math.max(0, book.commentsCount);
+    const val = Math.max(0, book.commentsCount);
+    return val > 0 ? val : safeFallback;
   }
   if (typeof book.comments === "number" && Number.isFinite(book.comments)) {
-    return Math.max(0, book.comments);
+    const val = Math.max(0, book.comments);
+    return val > 0 ? val : safeFallback;
   }
   if (Array.isArray(book.comments)) {
-    return book.comments.length;
+    return book.comments.length > 0 ? book.comments.length : safeFallback;
   }
-  return Math.max(0, fallback);
+  return safeFallback;
 }
 
 export function resolveQnaCommentsCount(book: any, fallback = 0): number {
-  if (!book) return Math.max(0, fallback);
+  const safeFallback = Math.max(0, fallback);
+  if (!book) return safeFallback;
   if (typeof book.qnaCommentsCount === "number" && Number.isFinite(book.qnaCommentsCount)) {
-    return Math.max(0, book.qnaCommentsCount);
+    const val = Math.max(0, book.qnaCommentsCount);
+    return val > 0 ? val : safeFallback;
   }
   if (typeof book.qnaComments === "number" && Number.isFinite(book.qnaComments)) {
-    return Math.max(0, book.qnaComments);
+    const val = Math.max(0, book.qnaComments);
+    return val > 0 ? val : safeFallback;
   }
   if (Array.isArray(book.qnaComments)) {
-    return book.qnaComments.length;
+    return book.qnaComments.length > 0 ? book.qnaComments.length : safeFallback;
   }
-  return Math.max(0, fallback);
+  return safeFallback;
 }
 
 export function getChapterStats(chapterId?: string | null): ChapterStats | undefined {

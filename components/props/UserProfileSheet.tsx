@@ -12,6 +12,8 @@ import {
   Dimensions,
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { useNavigation } from "@react-navigation/native";
+import { NativeStackNavigationProp } from "@react-navigation/native-stack";
 import Svg, { Path, Rect } from "react-native-svg";
 import {
   Gesture,
@@ -21,17 +23,19 @@ import {
 import Animated, {
   useSharedValue,
   useAnimatedStyle,
-  withSpring,
   withTiming,
+  Easing,
   runOnJS,
   interpolate,
   Extrapolation,
 } from "react-native-reanimated";
-import axios from "axios";
 import CachedImage from "./CachedImage";
 import { ProfessionIcon } from "./ProfessionIcon";
 import { StreakBadge } from "./StreakBadge";
-import { api, LOCAL_API_BASE } from "../../lib/api";
+import { api } from "../../lib/api";
+import { useNetworkStatus } from "../../hooks/useNetwork";
+import { safeNavigate } from "../../lib/safeNav";
+import { RootStackParamList } from "../nav/MainNavigation";
 
 const { height: SCREEN_HEIGHT } = Dimensions.get("window");
 
@@ -71,9 +75,33 @@ export interface PublicUserProfile {
   } | null;
 }
 
-// In-memory client-side cache (TTL: 10 minutes) for 0ms instant renders with zero DB hammering
+// Bounded in-memory client-side cache (TTL: 3 minutes, max 80 entries)
 const profileClientCache = new Map<string, { data: PublicUserProfile; timestamp: number }>();
-const CACHE_TTL_MS = 10 * 60 * 1000;
+const CACHE_TTL_MS = 3 * 60 * 1000;
+const FRESH_SKIP_MS = 30 * 1000;
+const MAX_CACHE_ENTRIES = 80;
+
+const getCachedProfile = (key: string) => {
+  const k = key.toLowerCase();
+  const entry = profileClientCache.get(k);
+  if (!entry) return null;
+  if (Date.now() - entry.timestamp > CACHE_TTL_MS) {
+    profileClientCache.delete(k);
+    return null;
+  }
+  return entry;
+};
+
+const setCachedProfile = (key: string, data: PublicUserProfile) => {
+  const k = key.toLowerCase();
+  if (profileClientCache.has(k)) {
+    profileClientCache.delete(k);
+  } else if (profileClientCache.size >= MAX_CACHE_ENTRIES) {
+    const oldest = profileClientCache.keys().next().value;
+    if (oldest !== undefined) profileClientCache.delete(oldest);
+  }
+  profileClientCache.set(k, { data, timestamp: Date.now() });
+};
 
 type Props = {
   visible: boolean;
@@ -101,14 +129,67 @@ export default function UserProfileSheet({
   initialUser,
 }: Props) {
   const insets = useSafeAreaInsets();
+  const navigation = useNavigation<NativeStackNavigationProp<RootStackParamList>>();
+  const { isConnected } = useNetworkStatus();
   const [profile, setProfile] = useState<PublicUserProfile | null>(null);
   const [loading, setLoading] = useState(false);
+  const [fetchError, setFetchError] = useState(false);
+  const [avatarPreviewVisible, setAvatarPreviewVisible] = useState(false);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const isMountedRef = useRef(true);
 
-  // Draggable animation values (Flutter/Native grade 60/120fps)
+  // Draggable animation values (120fps UI-thread full-sheet drag)
   const translateY = useSharedValue(SCREEN_HEIGHT);
   const startY = useSharedValue(0);
+  const scrollOffset = useSharedValue(0);
   const isClosingRef = useRef(false);
+
+  // Smooth avatar zoom preview values
+  const previewScale = useSharedValue(0.86);
+  const previewOpacity = useSharedValue(0);
+
+  const openAvatarPreview = useCallback(() => {
+    setAvatarPreviewVisible(true);
+    previewScale.value = 0.86;
+    previewOpacity.value = 0;
+    previewScale.value = withTiming(1, {
+      duration: 200,
+      easing: Easing.out(Easing.cubic),
+    });
+    previewOpacity.value = withTiming(1, {
+      duration: 180,
+      easing: Easing.out(Easing.cubic),
+    });
+  }, [previewScale, previewOpacity]);
+
+  const closeAvatarPreview = useCallback(() => {
+    previewScale.value = withTiming(0.88, {
+      duration: 140,
+      easing: Easing.in(Easing.cubic),
+    });
+    previewOpacity.value = withTiming(
+      0,
+      { duration: 150, easing: Easing.in(Easing.cubic) },
+      (finished) => {
+        if (finished) runOnJS(setAvatarPreviewVisible)(false);
+      }
+    );
+  }, [previewScale, previewOpacity]);
+
+  const previewOverlayAnimStyle = useAnimatedStyle(() => ({
+    opacity: previewOpacity.value,
+  }));
+
+  const previewCardAnimStyle = useAnimatedStyle(() => ({
+    transform: [{ scale: previewScale.value }],
+  }));
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   const safeFinishClose = useCallback(() => {
     if (isClosingRef.current) return;
@@ -118,41 +199,70 @@ export default function UserProfileSheet({
 
   const closeWithAnimation = useCallback(() => {
     if (isClosingRef.current) return;
-    translateY.value = withTiming(SCREEN_HEIGHT, { duration: 180 }, (finished) => {
-      if (finished) runOnJS(safeFinishClose)();
-    });
+    translateY.value = withTiming(
+      SCREEN_HEIGHT,
+      { duration: 200, easing: Easing.in(Easing.cubic) },
+      (finished) => {
+        if (finished) runOnJS(safeFinishClose)();
+      }
+    );
   }, [safeFinishClose, translateY]);
 
   useEffect(() => {
     if (visible) {
       isClosingRef.current = false;
+      setAvatarPreviewVisible(false);
+      scrollOffset.value = 0;
       translateY.value = SCREEN_HEIGHT;
-      translateY.value = withSpring(0, { damping: 80, stiffness: 320, mass: 0.9 });
+      translateY.value = withTiming(0, {
+        duration: 240,
+        easing: Easing.out(Easing.cubic),
+      });
     } else {
       translateY.value = SCREEN_HEIGHT;
     }
-  }, [visible, translateY]);
+  }, [visible, translateY, scrollOffset]);
+
+  const nativeScrollGesture = useMemo(() => Gesture.Native(), []);
 
   const panGesture = useMemo(
     () =>
       Gesture.Pan()
+        .activeOffsetY(10)
+        .simultaneousWithExternalGesture(nativeScrollGesture)
         .onStart(() => {
+          "worklet";
           startY.value = translateY.value;
         })
         .onUpdate((event) => {
-          const nextY = startY.value + event.translationY;
-          translateY.value = Math.max(0, nextY);
+          "worklet";
+          if (scrollOffset.value <= 2 && event.translationY > 0) {
+            translateY.value = Math.max(0, startY.value + event.translationY);
+          }
         })
         .onEnd((event) => {
-          if (event.translationY > 85 || event.velocityY > 580) {
-            translateY.value = withTiming(SCREEN_HEIGHT, { duration: 180 }, (finished) => {
-              if (finished) runOnJS(safeFinishClose)();
-            });
+          "worklet";
+          if (
+            translateY.value > 100 ||
+            (scrollOffset.value <= 2 &&
+              event.velocityY > 580 &&
+              event.translationY > 15)
+          ) {
+            translateY.value = withTiming(
+              SCREEN_HEIGHT,
+              { duration: 200, easing: Easing.in(Easing.cubic) },
+              (finished) => {
+                if (finished) runOnJS(safeFinishClose)();
+              }
+            );
           } else {
-            translateY.value = withSpring(0, { damping: 80, stiffness: 320, mass: 0.9 });
+            translateY.value = withTiming(0, {
+              duration: 180,
+              easing: Easing.out(Easing.cubic),
+            });
           }
         }),
-    [safeFinishClose, startY, translateY]
+    [nativeScrollGesture, safeFinishClose, scrollOffset, startY, translateY]
   );
 
   const animatedBackdropStyle = useAnimatedStyle(() => {
@@ -186,18 +296,24 @@ export default function UserProfileSheet({
 
   useEffect(() => {
     if (!visible || !lookupKey) {
-      if (!visible) setProfile(null);
+      if (!visible) {
+        setProfile(null);
+        setFetchError(false);
+      }
       return;
     }
 
-    // 1. Instant RAM Cache hit (0ms paint), followed by background SWR revalidation
-    const cached =
-      profileClientCache.get(lookupKey.toLowerCase()) ||
-      profileClientCache.get(lookupKey);
+    setFetchError(false);
+    const cached = getCachedProfile(lookupKey);
     const seedUser = initialUserRef.current;
 
     if (cached) {
       setProfile(cached.data);
+      // Skip redundant network hit if cache was refreshed within the last 30s
+      if (Date.now() - cached.timestamp < FRESH_SKIP_MS) {
+        setLoading(false);
+        return;
+      }
     } else if (seedUser) {
       // Paint initial known data immediately with 0ms delay while background fetching
       const initIsPrivate = Boolean(
@@ -218,7 +334,13 @@ export default function UserProfileSheet({
       });
     }
 
-    // 2. Always fetch fresh profile from server (Stale-While-Revalidate)
+    if (!isConnected) {
+      setLoading(false);
+      if (!cached && !seedUser) setFetchError(true);
+      return;
+    }
+
+    // Stale-While-Revalidate fetch
     if (abortControllerRef.current) abortControllerRef.current.abort();
     const controller = new AbortController();
     abortControllerRef.current = controller;
@@ -227,48 +349,40 @@ export default function UserProfileSheet({
 
     (async () => {
       try {
-        let res: any = null;
-        try {
-          res = await api.get(`/profile/${encodeURIComponent(lookupKey)}`, {
-            signal: controller.signal,
-            timeout: 12000,
-          });
-        } catch (apiErr: any) {
-          if (apiErr?.name === "CanceledError" || apiErr?.message === "canceled") return;
-          // In DEV, if remote server returns 404 or fails, fallback to local dev server
-          if (__DEV__ && LOCAL_API_BASE) {
-            try {
-              res = await axios.get(
-                `${LOCAL_API_BASE}/user/profile/${encodeURIComponent(lookupKey)}`,
-                {
-                  signal: controller.signal,
-                  timeout: 8000,
-                }
-              );
-            } catch (_) {}
-          }
-          if (!res) throw apiErr;
-        }
+        const res = await api.get(`/profile/${encodeURIComponent(lookupKey)}`, {
+          signal: controller.signal,
+          timeout: 12000,
+        });
+
+        if (controller.signal.aborted || !isMountedRef.current) return;
 
         if (res?.data?.success && res?.data?.data) {
           const freshData: PublicUserProfile = res.data.data;
           setProfile(freshData);
+          setFetchError(false);
 
-          // Seed memory cache with all lookup keys for instant future opens
-          const cacheEntry = { data: freshData, timestamp: Date.now() };
-          profileClientCache.set(lookupKey, cacheEntry);
-          profileClientCache.set(lookupKey.toLowerCase(), cacheEntry);
+          setCachedProfile(lookupKey, freshData);
           if (freshData.userId) {
-            profileClientCache.set(freshData.userId.toLowerCase(), cacheEntry);
+            setCachedProfile(freshData.userId, freshData);
           }
           if (freshData._id) {
-            profileClientCache.set(freshData._id, cacheEntry);
+            setCachedProfile(freshData._id, freshData);
           }
         }
       } catch (err: any) {
-        if (err?.name === "CanceledError" || err?.message === "canceled") return;
+        if (
+          err?.name === "CanceledError" ||
+          err?.message === "canceled" ||
+          controller.signal.aborted ||
+          !isMountedRef.current
+        ) {
+          return;
+        }
+        if (!cached && !seedUser) {
+          setFetchError(true);
+        }
       } finally {
-        if (!controller.signal.aborted) {
+        if (!controller.signal.aborted && isMountedRef.current) {
           setLoading(false);
         }
       }
@@ -277,7 +391,7 @@ export default function UserProfileSheet({
     return () => {
       controller.abort();
     };
-  }, [visible, lookupKey]);
+  }, [visible, lookupKey, isConnected]);
 
   if (!visible) return null;
 
@@ -324,16 +438,16 @@ export default function UserProfileSheet({
           <Pressable style={StyleSheet.absoluteFill} onPress={closeWithAnimation} />
         </Animated.View>
 
-        {/* Draggable animated sheet */}
-        <Animated.View
-          style={[
-            styles.sheetContainer,
-            animatedSheetStyle,
-            { paddingBottom: Math.max(insets.bottom, 16) + 12 },
-          ]}
-        >
-          {/* Pan Gesture Drag Handle (Header & Grabber) */}
-          <GestureDetector gesture={panGesture}>
+        {/* Draggable animated sheet (entire sheet draggable) */}
+        <GestureDetector gesture={panGesture}>
+          <Animated.View
+            style={[
+              styles.sheetContainer,
+              animatedSheetStyle,
+              { paddingBottom: Math.max(insets.bottom, 16) + 12 },
+            ]}
+          >
+            {/* Header & Grabber */}
             <View style={styles.dragHandleArea}>
               <View style={styles.grabberWrap}>
                 <View style={styles.grabber} />
@@ -353,25 +467,35 @@ export default function UserProfileSheet({
                 </TouchableOpacity>
               </View>
             </View>
-          </GestureDetector>
 
-          <ScrollView
-            showsVerticalScrollIndicator={false}
-            contentContainerStyle={styles.scrollContent}
-            bounces={false}
-          >
-            {/* Header: Avatar, Name, Handle + Small Streak Badge, Private Tag, Profession Chip */}
-            <View style={styles.profileHeader}>
-              <View style={styles.avatarWrap}>
-                <CachedImage
-                  key={displayImage || displayName}
-                  uri={displayImage}
-                  label={displayName}
-                  style={styles.avatar}
-                  letterSize={30}
-                  transition={0}
-                />
-              </View>
+            <GestureDetector gesture={nativeScrollGesture}>
+              <ScrollView
+                showsVerticalScrollIndicator={false}
+                contentContainerStyle={styles.scrollContent}
+                bounces={false}
+                scrollEventThrottle={16}
+                onScroll={(e) => {
+                  scrollOffset.value = e.nativeEvent.contentOffset.y;
+                }}
+              >
+                {/* Header: Avatar, Name, Handle + Small Streak Badge, Private Tag, Profession Chip */}
+                <View style={styles.profileHeader}>
+                  <Pressable
+                    onLongPress={openAvatarPreview}
+                    delayLongPress={200}
+                    style={({ pressed }) => [
+                      styles.avatarWrap,
+                      pressed && { opacity: 0.9 },
+                    ]}
+                  >
+                    <CachedImage
+                      uri={displayImage}
+                      label={displayName}
+                      style={styles.avatar}
+                      letterSize={30}
+                      transition={0}
+                    />
+                  </Pressable>
 
               <Text style={styles.name} numberOfLines={1}>
                 {displayName}
@@ -420,10 +544,18 @@ export default function UserProfileSheet({
               </View>
             ) : null}
 
-            {/* Loading Indicator for detailed data */}
+            {/* Loading / Error Indicator for detailed data */}
             {loading && !profile ? (
               <View style={styles.loadingWrap}>
                 <ActivityIndicator size="small" color={THEME.tealPrimary} />
+              </View>
+            ) : fetchError && !profile ? (
+              <View style={styles.loadingWrap}>
+                <Text style={styles.errorHintText}>
+                  {isConnected
+                    ? "Could not load full profile details."
+                    : "You're offline. Connect to load full profile."}
+                </Text>
               </View>
             ) : null}
 
@@ -442,11 +574,22 @@ export default function UserProfileSheet({
                   Learning progress and series details are kept private by the user.
                 </Text>
               </View>
-            ) : joinedSeries && totalCh > 0 ? (
-              /* Public Mode: Joined Series Learning Progress */
-              <View style={styles.seriesCard}>
+            ) : joinedSeries && joinedSeries._id ? (
+              /* Public Mode: Clean Tappable Joined Series Card (No Progress) */
+              <Pressable
+                onPress={() => {
+                  onClose();
+                  safeNavigate(navigation, "SeriesOverview", {
+                    seriesId: String(joinedSeries._id),
+                  });
+                }}
+                style={({ pressed }) => [
+                  styles.seriesCard,
+                  pressed && { opacity: 0.85 },
+                ]}
+              >
                 <View style={styles.seriesHeaderRow}>
-                  <Text style={styles.seriesSectionLabel}>CURRENT LEARNING</Text>
+                  <Text style={styles.seriesSectionLabel}>CURRENTLY LEARNING</Text>
                   <View
                     style={[
                       styles.seriesTypeBadge,
@@ -467,11 +610,11 @@ export default function UserProfileSheet({
                 <View style={styles.seriesContentRow}>
                   {joinedSeries.cover ? (
                     <CachedImage
-                      key={joinedSeries.cover}
                       uri={joinedSeries.cover}
                       label={joinedSeries.title}
                       style={styles.seriesCover}
-                      letterSize={16}
+                      contentFit="cover"
+                      letterSize={18}
                       transition={0}
                     />
                   ) : null}
@@ -479,28 +622,52 @@ export default function UserProfileSheet({
                     <Text style={styles.seriesTitle} numberOfLines={2}>
                       {joinedSeries.title}
                     </Text>
-                    <Text style={styles.seriesProgressText}>
-                      {isFramework
-                        ? `Level ${Math.min(compCh + 1, Math.max(1, totalCh))} of ${totalCh}`
-                        : `${compCh} of ${totalCh} chapters completed`}
-                    </Text>
+                    <View style={styles.seriesExploreRow}>
+                      <Text style={styles.seriesExploreText}>View series</Text>
+                      <Svg
+                        width={13}
+                        height={13}
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke={THEME.tealLight}
+                        strokeWidth={2.4}
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      >
+                        <Path d="M9 18l6-6-6-6" />
+                      </Svg>
+                    </View>
                   </View>
                 </View>
-
-                {/* Progress Bar */}
-                <View style={styles.progressBarBg}>
-                  <View
-                    style={[
-                      styles.progressBarFill,
-                      { width: `${Math.min(100, Math.max(0, progressPercent))}%` },
-                      isFramework && styles.progressBarFillFramework,
-                    ]}
-                  />
-                </View>
-              </View>
+              </Pressable>
             ) : null}
-          </ScrollView>
-        </Animated.View>
+              </ScrollView>
+            </GestureDetector>
+          </Animated.View>
+        </GestureDetector>
+
+        {/* Smooth Tap-Anywhere Avatar Zoom Preview */}
+        {avatarPreviewVisible ? (
+          <Animated.View
+            style={[styles.previewOverlay, previewOverlayAnimStyle]}
+          >
+            <Pressable
+              style={styles.previewTapArea}
+              onPress={closeAvatarPreview}
+            >
+              <Animated.View style={[styles.previewCard, previewCardAnimStyle]}>
+                <CachedImage
+                  uri={displayImage}
+                  label={displayName}
+                  style={styles.previewImage}
+                  contentFit="cover"
+                  letterSize={72}
+                  transition={0}
+                />
+              </Animated.View>
+            </Pressable>
+          </Animated.View>
+        ) : null}
       </GestureHandlerRootView>
     </Modal>
   );
@@ -643,6 +810,11 @@ const styles = StyleSheet.create({
     paddingVertical: 12,
     alignItems: "center",
   },
+  errorHintText: {
+    color: THEME.textMuted,
+    fontSize: 12.5,
+    textAlign: "center",
+  },
   privateCard: {
     backgroundColor: "rgba(255, 255, 255, 0.025)",
     borderWidth: 1,
@@ -714,42 +886,58 @@ const styles = StyleSheet.create({
   seriesContentRow: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 12,
-    marginBottom: 12,
+    gap: 13,
   },
   seriesCover: {
-    width: 44,
-    height: 58,
-    borderRadius: 8,
+    width: 112,
+    aspectRatio: 16 / 9,
+    borderRadius: 10,
     backgroundColor: "rgba(255, 255, 255, 0.05)",
   },
   seriesMeta: {
     flex: 1,
+    justifyContent: "center",
   },
   seriesTitle: {
     color: THEME.textPrimary,
-    fontSize: 14.5,
+    fontSize: 15,
     fontWeight: "700",
-    lineHeight: 19,
-    marginBottom: 4,
+    lineHeight: 20,
+    marginBottom: 6,
   },
-  seriesProgressText: {
+  seriesExploreRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 3,
+  },
+  seriesExploreText: {
     color: THEME.tealLight,
     fontSize: 12,
     fontWeight: "600",
   },
-  progressBarBg: {
-    height: 6,
-    borderRadius: 3,
-    backgroundColor: "rgba(255, 255, 255, 0.08)",
+  previewOverlay: {
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: "rgba(3, 6, 12, 0.88)",
+    zIndex: 100,
+    elevation: 20,
+  },
+  previewTapArea: {
+    flex: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    padding: 24,
+  },
+  previewCard: {
+    width: 256,
+    height: 256,
+    borderRadius: 128,
     overflow: "hidden",
+    borderWidth: 2,
+    borderColor: "rgba(0, 210, 180, 0.45)",
+    backgroundColor: "#111625",
   },
-  progressBarFill: {
+  previewImage: {
+    width: "100%",
     height: "100%",
-    backgroundColor: THEME.tealPrimary,
-    borderRadius: 3,
-  },
-  progressBarFillFramework: {
-    backgroundColor: THEME.amberAccent,
   },
 });

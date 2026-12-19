@@ -16,6 +16,7 @@ import {
 } from "@react-navigation/bottom-tabs";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import Svg, { Circle, Path, Rect } from "react-native-svg";
+import { getHapticsEnabledSync, initPreferences } from "../../lib/preferences";
 
 const Haptics = (() => {
   try {
@@ -56,7 +57,10 @@ export type BottomTabParamList = {
 
 const Tab = createBottomTabNavigator<BottomTabParamList>();
 
+void initPreferences();
+
 const fireTabHaptic = (intensity: "pressIn" | "select" | "longPress") => {
+  if (!getHapticsEnabledSync()) return;
   try {
     if (intensity === "pressIn") {
       Haptics.selectionAsync().catch(() => Vibration.vibrate(4));

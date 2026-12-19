@@ -11,6 +11,7 @@ import { Platform } from "react-native";
 import Constants from "expo-constants";
 import { navigationRef } from "../components/nav/MainNavigation";
 import { api, LOCAL_API_BASE } from "./api";
+import { getNotificationsEnabled } from "./preferences";
 
 const BACKGROUND_NOTIFICATION_TASK = "BACKGROUND_NOTIFICATION_TASK";
 
@@ -109,6 +110,9 @@ export async function displayNotifeeNotification({
   id?: string;
 }): Promise<string | null> {
   try {
+    const enabled = await getNotificationsEnabled();
+    if (!enabled) return null;
+
     if (Platform.OS === "android") {
       await setupNotifeeChannels();
     }

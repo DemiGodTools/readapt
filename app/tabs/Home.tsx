@@ -419,7 +419,6 @@ const HomeScreen = () => {
     (e: any) => {
       lastThoughtTapRef.current = 0;
       if (thoughtDockOpen) return;
-      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
       const pageX = e?.nativeEvent?.pageX ?? 120;
       const pageY = e?.nativeEvent?.pageY ?? 180;
       const localX = pageX - rootOffsetRef.current.x;
@@ -448,7 +447,6 @@ const HomeScreen = () => {
     const now = Date.now();
     if (now - lastThoughtTapRef.current <= 300) {
       lastThoughtTapRef.current = 0;
-      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
       handleSelectThoughtEmoji("🔥");
     } else {
       lastThoughtTapRef.current = now;
@@ -576,6 +574,25 @@ const HomeScreen = () => {
       );
 
       setContinueReading(validReads.length > 0 ? validReads : null);
+
+      // Silently pre-cache top 1 Continue Reading PDF so tapping it opens instantaneously
+      const topRead = validReads[0];
+      const topId = String(topRead?.content?._id || topRead?.content?.id || "").trim();
+      const topType = String(topRead?.content?.type || "pdf").toLowerCase();
+      const topUrl = String(
+        topRead?.content?.streamUrl || topRead?.content?.media || ""
+      ).trim();
+      if (topId && topType === "pdf" && /^https?:\/\//i.test(topUrl)) {
+        const expMatch = topUrl.match(/[?&]exp=(\d+)/);
+        const isExpired = expMatch ? Date.now() + 60_000 >= Number(expMatch[1]) : false;
+        if (!isExpired) {
+          setTimeout(() => {
+            void import("../../lib/pdfCacheManager").then(({ PdfCacheManager }) =>
+              PdfCacheManager.cacheRemotePdf(topId, topUrl)
+            ).catch(() => {});
+          }, 1200);
+        }
+      }
     } catch {
       setContinueReading(null);
     }
@@ -1057,7 +1074,6 @@ const HomeScreen = () => {
 
     if (isCloseToBottom && !hasVibratedAtEnd.current) {
       hasVibratedAtEnd.current = true;
-      Vibration.vibrate(40);
     } else if (!isCloseToBottom && hasVibratedAtEnd.current) {
       hasVibratedAtEnd.current = false;
     }

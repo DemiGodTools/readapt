@@ -1,7 +1,9 @@
 import React, { useEffect, useRef, useState } from "react";
 import { StyleSheet, Text, View } from "react-native";
 import Animated, {
+  cancelAnimation,
   Easing,
+  interpolateColor,
   runOnJS,
   useAnimatedStyle,
   useSharedValue,
@@ -9,41 +11,24 @@ import Animated, {
 } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useNetworkStatus } from "../../hooks/useNetwork";
-import { navigationRef } from "../nav/MainNavigation";
-
-const TAB_ROUTES = ["Home", "Categories", "Search", "Downloads", "Profile"];
 
 type BannerMode = "hidden" | "offline" | "online";
+
+const SLIDE_OFFSET = -48;
 
 export default function NetworkStatusBanner() {
   const { isConnected } = useNetworkStatus();
   const insets = useSafeAreaInsets();
 
-  const [currentScreen, setCurrentScreen] = useState<string>("");
   const [mode, setMode] = useState<BannerMode>("hidden");
   const [mounted, setMounted] = useState(false);
 
   const wasOfflineRef = useRef(false);
   const hideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const translateY = useSharedValue(24);
+  const translateY = useSharedValue(SLIDE_OFFSET);
   const opacity = useSharedValue(0);
-
-  // Track active route so the banner sits above the bottom tab bar on tab screens
-  useEffect(() => {
-    const updateRoute = () => {
-      try {
-        const route = navigationRef.getCurrentRoute();
-        const name = (route as any)?.name ?? "";
-        setCurrentScreen(name);
-      } catch {}
-    };
-    updateRoute();
-    const unsub = navigationRef?.addListener?.("state", updateRoute);
-    return () => {
-      if (typeof unsub === "function") unsub();
-    };
-  }, []);
+  const colorProgress = useSharedValue(0); // 0 = gray (offline), 1 = green (back online)
 
   useEffect(() => {
     if (hideTimerRef.current) {
@@ -55,23 +40,38 @@ export default function NetworkStatusBanner() {
       wasOfflineRef.current = true;
       setMode("offline");
       setMounted(true);
+
+      cancelAnimation(translateY);
+      cancelAnimation(opacity);
+      cancelAnimation(colorProgress);
+
+      colorProgress.value = withTiming(0, { duration: 180 });
       translateY.value = withTiming(0, {
-        duration: 220,
+        duration: 230,
         easing: Easing.out(Easing.cubic),
       });
-      opacity.value = withTiming(1, { duration: 200 });
+      opacity.value = withTiming(1, { duration: 180 });
     } else if (wasOfflineRef.current) {
       wasOfflineRef.current = false;
       setMode("online");
       setMounted(true);
+
+      cancelAnimation(translateY);
+      cancelAnimation(opacity);
+      cancelAnimation(colorProgress);
+
+      colorProgress.value = withTiming(1, {
+        duration: 220,
+        easing: Easing.out(Easing.cubic),
+      });
       translateY.value = withTiming(0, {
         duration: 200,
         easing: Easing.out(Easing.cubic),
       });
-      opacity.value = withTiming(1, { duration: 180 });
+      opacity.value = withTiming(1, { duration: 160 });
 
       hideTimerRef.current = setTimeout(() => {
-        translateY.value = withTiming(24, {
+        translateY.value = withTiming(SLIDE_OFFSET, {
           duration: 240,
           easing: Easing.in(Easing.cubic),
         });
@@ -90,17 +90,23 @@ export default function NetworkStatusBanner() {
         hideTimerRef.current = null;
       }
     };
-  }, [isConnected, opacity, translateY]);
+  }, [isConnected, opacity, translateY, colorProgress]);
 
-  const animStyle = useAnimatedStyle(() => ({
+  const wrapperAnimStyle = useAnimatedStyle(() => ({
     opacity: opacity.value,
     transform: [{ translateY: translateY.value }],
   }));
 
+  const pillColorStyle = useAnimatedStyle(() => ({
+    backgroundColor: interpolateColor(
+      colorProgress.value,
+      [0, 1],
+      ["#52525B", "#16A34A"]
+    ),
+  }));
+
   if (!mounted || mode === "hidden") return null;
 
-  const isTabScreen = TAB_ROUTES.includes(currentScreen);
-  const bottomOffset = isTabScreen ? insets.bottom + 72 : insets.bottom + 10;
   const isOnline = mode === "online";
 
   return (
@@ -108,32 +114,16 @@ export default function NetworkStatusBanner() {
       pointerEvents="none"
       style={[
         styles.wrapper,
-        { bottom: bottomOffset },
-        animStyle,
+        { top: Math.max(insets.top + 6, 12) },
+        wrapperAnimStyle,
       ]}
     >
-      <View
-        style={[
-          styles.card,
-          isOnline ? styles.onlineCard : styles.offlineCard,
-        ]}
-      >
-        <View
-          style={[
-            styles.dot,
-            isOnline ? styles.onlineDot : styles.offlineDot,
-          ]}
-        />
-        <Text
-          style={[
-            styles.text,
-            isOnline ? styles.onlineText : styles.offlineText,
-          ]}
-          numberOfLines={1}
-        >
+      <Animated.View style={[styles.pill, pillColorStyle]}>
+        <View style={styles.dot} />
+        <Text style={styles.text} numberOfLines={1}>
           {isOnline ? "Back online" : "No internet"}
         </Text>
-      </View>
+      </Animated.View>
     </Animated.View>
   );
 }
@@ -147,42 +137,28 @@ const styles = StyleSheet.create({
     elevation: 10,
     alignItems: "center",
   },
-  card: {
+  pill: {
     width: "100%",
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
     paddingVertical: 7,
     paddingHorizontal: 14,
-    borderRadius: 8,
+    borderRadius: 999,
     gap: 8,
-  },
-  offlineCard: {
-    backgroundColor: "#D1D5DB",
-  },
-  onlineCard: {
-    backgroundColor: "#16A34A",
+    borderWidth: 1,
+    borderColor: "rgba(255, 255, 255, 0.14)",
   },
   dot: {
     width: 7,
     height: 7,
     borderRadius: 3.5,
-  },
-  offlineDot: {
-    backgroundColor: "#374151",
-  },
-  onlineDot: {
     backgroundColor: "#FFFFFF",
   },
   text: {
     fontSize: 12.5,
     fontWeight: "600",
     letterSpacing: 0.2,
-  },
-  offlineText: {
-    color: "#111827",
-  },
-  onlineText: {
     color: "#FFFFFF",
   },
 });

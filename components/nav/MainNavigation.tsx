@@ -21,6 +21,8 @@ import SubCategoryOverview from "../../app/screens/SubCategoryOverview";
 import ProfileCreation from "../../app/screens/ProfileCreation"; 
 import SearchScreen from "../../app/screens/SearchScreen"; 
 import SettingsScreen from "../../app/screens/SettingsScreen"; 
+import AccountInfoScreen from "../../app/screens/AccountInfoScreen";
+import PreferencesScreen from "../../app/screens/PreferencesScreen";
 import ReferralCodeScreen from "../../app/screens/ReferralCodeScreen";
 import ReferAndEarnScreen from "../../app/screens/ReferAndEarnScreen"; 
 import { useUser } from "../../hooks/useUser";
@@ -41,6 +43,7 @@ import {
   registerForPushNotificationsAsync,
   setupNotificationListeners,
 } from "../../lib/notifications";
+import { initPreferences } from "../../lib/preferences";
 import { ErrorBoundary } from "../props/ErrorBoundary";
 import { setAnalyticsUser, trackEvent, trackScreenView } from "../../lib/analytics";
 
@@ -60,6 +63,8 @@ export type RootStackParamList = {
   DailyRewards: undefined;
   ProfileCreation: undefined; 
   Settings: undefined; 
+  AccountInfo: undefined;
+  Preferences: undefined;
   ReferralCodeScreen?: { isTestMode?: boolean };
   ReferAndEarn: undefined;
   SubCategoryOverview: {
@@ -308,6 +313,22 @@ export default function MainNavigation() {
           <Stack.Screen 
             name="Settings"
             component={SettingsScreen}
+            options={{
+              headerShown: false,
+            }}
+          />
+
+          <Stack.Screen 
+            name="AccountInfo"
+            component={AccountInfoScreen}
+            options={{
+              headerShown: false,
+            }}
+          />
+
+          <Stack.Screen 
+            name="Preferences"
+            component={PreferencesScreen}
             options={{
               headerShown: false,
             }}

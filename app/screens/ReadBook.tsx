@@ -156,6 +156,7 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
   );
   const dimOpacityShared = useSharedValue(PdfCacheManager.getCachedDimOpacitySync());
   const [isScreenCaptured, setIsScreenCaptured] = useState(false);
+  const [isPdfPageReady, setIsPdfPageReady] = useState(false);
 
   // Download UI state
   const [isDownloading, setIsDownloading] = useState(false);
@@ -390,6 +391,7 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
 
   const onPdfLoadComplete = useCallback(
     (numPages: number) => {
+      setIsPdfPageReady(true);
       baseOnPdfLoadComplete(numPages);
       reportFirstPageRendered(numPages);
     },
@@ -682,6 +684,10 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
     };
   }, [pdfPath, book?.type, isAccessBlocked]);
 
+  useEffect(() => {
+    setIsPdfPageReady(false);
+  }, [activeChapterId, pdfSource?.uri]);
+
   // PDF Viewer callbacks
   const onPdfPageSingleTap = useCallback(() => {
     onUserActivity();
@@ -963,7 +969,6 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
 
   // Actions: 3-Mode Theme Cycle ("light" -> "dim" -> "dark"), Like, Share, Download, QnA
   const cycleCanvasTheme = useCallback(() => {
-    void Haptics.selectionAsync().catch(() => {});
     setCanvasTheme((prev) => {
       const idx = THEME_CYCLE.indexOf(prev);
       const nextTheme = THEME_CYCLE[(idx + 1) % THEME_CYCLE.length];
@@ -998,9 +1003,10 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
     [setShowSizeSlider]
   );
   const handleAcceptResume = useCallback(() => {
+    if (!isPdfPageReady) return;
     goToPage(resumeBanner.page);
     dismissResumeBanner();
-  }, [goToPage, resumeBanner.page, dismissResumeBanner]);
+  }, [isPdfPageReady, goToPage, resumeBanner.page, dismissResumeBanner]);
 
   const handleLike = useCallback(async () => {
     if (!book) return;
@@ -1545,7 +1551,11 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
             canAnnotate={currentEntitlement.canAnnotate}
             onPressAnnotate={handlePressAnnotate}
             onOpenToc={handleOpenToc}
-            resumeBanner={resumeBanner}
+            resumeBanner={
+              isPdfPageReady
+                ? resumeBanner
+                : { visible: false, page: resumeBanner.page }
+            }
             onAcceptResume={handleAcceptResume}
             onDismissResume={dismissResumeBanner}
             showQnaNoticeToast={showQnaNoticeToast}

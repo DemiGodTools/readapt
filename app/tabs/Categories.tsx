@@ -63,9 +63,7 @@ const ESTIMATED_POPULATED_BODY_HEIGHT = 234;
 
 type NavigationProp = NativeStackNavigationProp<RootStackParamList>;
 
-const triggerLightHaptic = () => {
-  Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
-};
+const triggerLightHaptic = () => {};
 
 const ChevronDownIcon = memo(() => (
   <Svg width={16} height={16} viewBox="0 0 24 24" fill="none">
