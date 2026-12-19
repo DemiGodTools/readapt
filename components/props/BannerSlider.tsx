@@ -35,7 +35,7 @@ import { canUserAccessChapter } from "../../lib/entitlements";
 import { checkAndOpenSeriesGateIfBlocked } from "../../lib/seriesAccessGuard";
 import pallete from "../../lib/Colors";
 import BannerSkelly, { BANNER_CARD_WIDTH, BANNER_CARD_HEIGHT } from "./BannerSkelly";
-import CachedImage from "./CachedImage";
+import CachedImage, { prefetchImages } from "./CachedImage";
 import Shimmer from "./Shimmer";
 const { width } = Dimensions.get("window");
 const AnimatedPressable = Animated.createAnimatedComponent(Pressable);
@@ -106,8 +106,6 @@ const NativePaginationDot = memo(
     progress: SharedValue<number>;
     count: number;
   }) => {
-    const accentColor = pallete.accent || "#00D2B4";
-
     const animatedDotStyle = useAnimatedStyle(() => {
       if (count <= 1) return { width: 6, opacity: 0.4 };
 
@@ -121,7 +119,7 @@ const NativePaginationDot = memo(
       const dotWidth = interpolate(
         diff,
         [0, 0.5, 1],
-        [24, 12, 6],
+        [18, 10, 6],
         Extrapolation.CLAMP
       );
       const opacity = interpolate(
@@ -133,13 +131,13 @@ const NativePaginationDot = memo(
       const scale = interpolate(
         diff,
         [0, 1],
-        [1, 0.88],
+        [1, 0.9],
         Extrapolation.CLAMP
       );
       const backgroundColor = interpolateColor(
         diff,
         [0, 0.65, 1],
-        [accentColor, "rgba(255, 255, 255, 0.55)", "rgba(255, 255, 255, 0.35)"]
+        ["#F8FAFC", "rgba(255, 255, 255, 0.5)", "rgba(255, 255, 255, 0.28)"]
       );
 
       return {
@@ -165,22 +163,47 @@ interface BannerCardProps {
 
 const BannerCard = memo(
   ({ item, index, count, progress, isActive, onPress }: BannerCardProps) => {
-    const [imageLoaded, setImageLoaded] = useState(false);
+    const loadedRef = React.useRef(false);
+    const shimmerOpacity = useSharedValue(0);
     const zoomScale = useSharedValue(1);
     const pressScale = useSharedValue(1);
+
+    // Only show shimmer if image hasn't resolved from cache within 90ms (eliminates blink)
+    useEffect(() => {
+      loadedRef.current = false;
+      shimmerOpacity.value = 0;
+      const timer = setTimeout(() => {
+        if (!loadedRef.current) {
+          shimmerOpacity.value = withTiming(1, { duration: 160 });
+        }
+      }, 90);
+      return () => clearTimeout(timer);
+    }, [item?.cover, item?.image, shimmerOpacity]);
+
+    const handleImageSettled = useCallback(() => {
+      loadedRef.current = true;
+      shimmerOpacity.value = withTiming(0, {
+        duration: 220,
+        easing: Easing.out(Easing.cubic),
+      });
+    }, [shimmerOpacity]);
+
+    const shimmerOverlayStyle = useAnimatedStyle(() => ({
+      opacity: shimmerOpacity.value,
+    }));
 
     // Smooth continuous Ken Burns slow zoom loop on active front card
     useEffect(() => {
       if (isActive) {
         zoomScale.value = withRepeat(
           withSequence(
-            withTiming(1.07, {
-              duration: 5200,
-              easing: Easing.bezier(0.25, 0.1, 0.25, 1),
+            withTiming(1.05, {
+              duration: 5600,
+              easing: Easing.inOut(Easing.sin),
             }),
             withTiming(1.0, {
-              duration: 3800,
-              easing: Easing.bezier(0.25, 0.1, 0.25, 1),
+              duration: 4200,
+              easing: Easing.inOut(Easing.sin),
             })
           ),
           -1,
@@ -193,7 +216,7 @@ const BannerCard = memo(
           easing: Easing.out(Easing.cubic),
         });
       }
-    }, [isActive]);
+    }, [isActive, zoomScale]);
 
     // Real-time 120fps UI-Thread Card Container Interpolation during swipe
     const animatedCardContainerStyle = useAnimatedStyle(() => {
@@ -247,18 +270,18 @@ const BannerCard = memo(
       if (signedDiff > count / 2) signedDiff -= count;
       if (signedDiff < -count / 2) signedDiff += count;
 
-      // Opposite horizontal shift creates a deep window-parallax optical effect
+      // Opposite horizontal shift creates a deep window-parallax optical effect without edge gaps
       const parallaxTranslateX = interpolate(
         signedDiff,
         [-1, 0, 1],
-        [-18, 0, 18],
+        [-12, 0, 12],
         Extrapolation.CLAMP
       );
 
       return {
         transform: [
           { translateX: parallaxTranslateX },
-          { scale: zoomScale.value * 1.04 },
+          { scale: zoomScale.value * 1.1 },
         ],
       };
     });
@@ -380,6 +403,16 @@ const BannerCard = memo(
       ctaText = item?.ctaText || "Explore";
     }
 
+    const badgeLabel = isSeries
+      ? isFramework
+        ? "FRAMEWORK"
+        : "SERIES"
+      : isChapter
+      ? isAudio
+        ? "AUDIO"
+        : "READ"
+      : "SPOTLIGHT";
+
     return (
       <AnimatedPressable
         onPressIn={handlePressIn}
@@ -391,15 +424,6 @@ const BannerCard = memo(
           animatedCardContainerStyle,
         ]}
       >
-        {/* Inner MD3 Skeleton while image loads */}
-        {!imageLoaded && (
-          <Shimmer
-            shimmerColors={["#1D162F", "#2E234A", "#1D162F"]}
-            duration={1450}
-            style={StyleSheet.absoluteFillObject}
-          />
-        )}
-
         {/* 3:4 Cover Art with UI-thread Window Parallax + Continuous Ken Burns */}
         {Boolean(item?.cover || item?.image) && (
           <Animated.View
@@ -411,23 +435,40 @@ const BannerCard = memo(
               style={StyleSheet.absoluteFillObject}
               letterSize={72}
               priority={isActive ? "high" : "low"}
-              onLoad={() => setImageLoaded(true)}
-              onError={() => setImageLoaded(true)}
+              onLoad={handleImageSettled}
+              onError={handleImageSettled}
             />
           </Animated.View>
         )}
 
-        {/* Cinematic Gradient Backdrop */}
+        {/* Smoothly faded shimmer overlay (only visible on slow network fetches) */}
+        <Animated.View
+          pointerEvents="none"
+          style={[StyleSheet.absoluteFillObject, shimmerOverlayStyle]}
+        >
+          <Shimmer
+            shimmerColors={["#111625", "#1C2438", "#111625"]}
+            duration={1400}
+            style={StyleSheet.absoluteFillObject}
+          />
+        </Animated.View>
+
+        {/* Cinematic Dark Obsidian Gradient Backdrop */}
         <LinearGradient
           colors={[
-            "rgba(0, 0, 0, 0.42)",
-            "rgba(9, 3, 20, 0.06)",
-            "rgba(9, 3, 20, 0.78)",
-            "rgba(9, 3, 20, 0.98)",
+            "rgba(0, 0, 0, 0.36)",
+            "rgba(11, 15, 23, 0.08)",
+            "rgba(11, 15, 23, 0.82)",
+            "rgba(11, 15, 23, 0.98)",
           ]}
-          locations={[0, 0.32, 0.72, 1]}
+          locations={[0, 0.34, 0.72, 1]}
           style={styles.gradientOverlay}
         />
+
+        {/* Top-left minimal editorial type pill */}
+        <View style={styles.topTypePill}>
+          <Text style={styles.topTypePillText}>{badgeLabel}</Text>
+        </View>
 
         {/* Top Media Tag: ONLY shown for standalone Chapter banners */}
         {isChapter && (
@@ -627,6 +668,11 @@ export default function BannerSlider({
     return banners;
   }, [banners]);
 
+  useEffect(() => {
+    if (data.length === 0) return;
+    prefetchImages(data.map((b) => b?.cover || b?.image));
+  }, [data]);
+
   if (loading) {
     return <BannerSkelly />;
   }
@@ -641,14 +687,14 @@ export default function BannerSlider({
         loop={data.length > 1}
         autoPlay={data.length > 1}
         autoPlayInterval={5200}
-        scrollAnimationDuration={520}
+        scrollAnimationDuration={480}
         withAnimation={{
           type: "spring",
           config: {
-            damping: 22,
-            stiffness: 175,
-            mass: 0.75,
-            overshootClamping: false,
+            damping: 26,
+            stiffness: 220,
+            mass: 0.72,
+            overshootClamping: true,
           },
         }}
         width={BANNER_CARD_WIDTH + 14}
@@ -720,11 +766,11 @@ const styles = StyleSheet.create({
   },
   cardContainer: {
     borderRadius: 22,
-    backgroundColor: pallete.bgcard || "#130C25",
+    backgroundColor: "#111625",
     overflow: "hidden",
     position: "relative",
     borderWidth: 1,
-    borderColor: "rgba(255, 255, 255, 0.13)",
+    borderColor: "rgba(255, 255, 255, 0.12)",
     ...Platform.select({
       ios: {
         shadowColor: "#000",
@@ -748,6 +794,24 @@ const styles = StyleSheet.create({
     ...StyleSheet.absoluteFillObject,
     borderRadius: 22,
   },
+  topTypePill: {
+    position: "absolute",
+    top: 14,
+    left: 14,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 999,
+    backgroundColor: "rgba(11, 15, 23, 0.62)",
+    borderWidth: 1,
+    borderColor: "rgba(255, 255, 255, 0.16)",
+    zIndex: 10,
+  },
+  topTypePillText: {
+    fontSize: 10,
+    fontWeight: "700",
+    color: "#E2E8F0",
+    letterSpacing: 0.7,
+  },
   chapterMediaBadge: {
     position: "absolute",
     top: 14,
@@ -755,16 +819,16 @@ const styles = StyleSheet.create({
     width: 32,
     height: 32,
     borderRadius: 16,
-    backgroundColor: "rgba(0, 0, 0, 0.65)",
+    backgroundColor: "rgba(11, 15, 23, 0.65)",
     borderWidth: 1,
-    borderColor: "rgba(255, 255, 255, 0.22)",
+    borderColor: "rgba(255, 255, 255, 0.18)",
     alignItems: "center",
     justifyContent: "center",
     zIndex: 10,
   },
   audioChapterMediaBadge: {
-    borderColor: "rgba(56, 189, 248, 0.45)",
-    backgroundColor: "rgba(15, 23, 42, 0.75)",
+    borderColor: "rgba(56, 189, 248, 0.42)",
+    backgroundColor: "rgba(11, 15, 23, 0.75)",
   },
   bottomContent: {
     position: "absolute",
@@ -776,15 +840,15 @@ const styles = StyleSheet.create({
   bannerTitle: {
     fontSize: 18,
     fontWeight: "800",
-    color: "#FFFFFF",
+    color: "#F8FAFC",
     lineHeight: 24,
     letterSpacing: -0.3,
     marginBottom: 4,
   },
   bannerAuthor: {
     fontSize: 12,
-    fontWeight: "600",
-    color: "#A1A1AA",
+    fontWeight: "500",
+    color: "#CBD5E1",
     lineHeight: 16,
     marginBottom: 12,
   },
@@ -795,21 +859,21 @@ const styles = StyleSheet.create({
   ctaButton: {
     flexDirection: "row",
     alignItems: "center",
-    backgroundColor: "rgba(255, 255, 255, 0.18)",
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 14,
+    backgroundColor: "rgba(255, 255, 255, 0.12)",
+    paddingHorizontal: 13,
+    paddingVertical: 6.5,
+    borderRadius: 999,
     gap: 6,
     borderWidth: 1,
-    borderColor: "rgba(255, 255, 255, 0.25)",
+    borderColor: "rgba(255, 255, 255, 0.2)",
   },
   seriesCtaButton: {
-    backgroundColor: "rgba(1, 121, 111, 0.45)",
-    borderColor: "#01796F",
+    backgroundColor: "rgba(16, 185, 129, 0.2)",
+    borderColor: "rgba(52, 211, 153, 0.4)",
   },
   frameworkCtaButton: {
-    backgroundColor: "rgba(56, 189, 248, 0.25)",
-    borderColor: "#38bdf8",
+    backgroundColor: "rgba(56, 189, 248, 0.2)",
+    borderColor: "rgba(56, 189, 248, 0.42)",
   },
   ctaButtonText: {
     color: "#FFFFFF",

@@ -49,7 +49,7 @@ import * as Haptics from "expo-haptics";
 import useAuth from "../../hooks/useAuth";
 import PopButton from "./PopButton";
 import { useToast } from "../../hooks/useToast";
-import { api } from "../../lib/api";
+import { api, getApiAccessToken } from "../../lib/api";
 import { useUser } from "../../hooks/useUser";
 import { useNetworkStatus } from "../../hooks/useNetwork";
 import CachedImage from "./CachedImage";
@@ -150,6 +150,55 @@ const removePendingDelete = async (commentId: string) => {
   await writePendingDeletesToDisk(next);
 };
 
+const deleteCommentOnServer = async (
+  commentId: string,
+  chapterId: string,
+  headers: Record<string, string>
+) => {
+  const payload = { commentId, chapterId };
+
+  const attemptPostRemove = () =>
+    api.post("/chapter/comment/remove", payload, { headers, timeout: 15000 });
+
+  const attemptDeleteFallback = () =>
+    api.delete("/chapter/comment", {
+      params: payload,
+      data: payload,
+      headers,
+      timeout: 15000,
+    });
+
+  const isTransient = (err: any) => {
+    const status = err?.response?.status;
+    return (
+      !err?.isOfflineBlocked &&
+      (!status || status >= 500 || err?.code === "ECONNABORTED")
+    );
+  };
+
+  try {
+    return await attemptPostRemove();
+  } catch (firstErr: any) {
+    const status = firstErr?.response?.status;
+    if (status === 404 || status === 405) {
+      return await attemptDeleteFallback();
+    }
+    if (isTransient(firstErr)) {
+      await new Promise((r) => setTimeout(r, 450));
+      try {
+        return await attemptPostRemove();
+      } catch (retryErr: any) {
+        const retryStatus = retryErr?.response?.status;
+        if (retryStatus === 404 || retryStatus === 405) {
+          return await attemptDeleteFallback();
+        }
+        throw retryErr;
+      }
+    }
+    throw firstErr;
+  }
+};
+
 const flushPendingCommentDeletes = async (
   accessToken?: string | null,
   userEmail?: string | null
@@ -164,10 +213,10 @@ const flushPendingCommentDeletes = async (
       const remaining: PendingDeleteEntry[] = [];
       for (const item of list) {
         try {
-          const res = await api.post(
-            "/chapter/comment/remove",
-            { commentId: item.commentId, chapterId: item.chapterId },
-            { headers, timeout: 12000 }
+          const res = await deleteCommentOnServer(
+            item.commentId,
+            item.chapterId,
+            headers
           );
           if (res?.data?.success) {
             pendingDeleteIds.delete(item.commentId);
@@ -293,7 +342,7 @@ const buildAuthHeaders = async (
   userEmail?: string | null
 ): Promise<Record<string, string>> => {
   const headers: Record<string, string> = {};
-  let authToken = token;
+  let authToken = token || getApiAccessToken();
   if (!authToken) {
     try {
       const stored =
@@ -1024,8 +1073,14 @@ const CommentsDrawer = ({
             serverHasMore && Boolean(nextCursorRef.current || valid.length > 0)
           );
           const pendingCount = getPendingPosts(cacheKey).length;
+          const hiddenPendingDeleteCount = Array.isArray(freshComments)
+            ? freshComments.filter((c) => pendingDeleteIds.has(String(c?._id))).length
+            : 0;
           if (serverTotal !== null) {
-            updateTotalCount(Math.max(serverTotal + pendingCount, valid.length + pendingCount));
+            const adjustedServerTotal = Math.max(0, serverTotal - hiddenPendingDeleteCount);
+            updateTotalCount(
+              Math.max(adjustedServerTotal + pendingCount, valid.length + pendingCount)
+            );
           } else if (!append) {
             updateTotalCount(Math.max(valid.length + pendingCount, totalCountRef.current));
           }
@@ -1581,27 +1636,11 @@ const CommentsDrawer = ({
       await enqueueThreadMutation(cacheKey, async () => {
         try {
           const headers = await buildAuthHeaders(accessToken, user?.email);
-          const payload = { commentId: commentIdToDelete, chapterId };
-
-          let res: any = null;
-          try {
-            res = await api.post("/chapter/comment/remove", payload, {
-              headers,
-              timeout: 15000,
-            });
-          } catch (delErr: any) {
-            const status = delErr?.response?.status;
-            if (status === 404 || status === 405) {
-              res = await api.delete("/chapter/comment", {
-                params: payload,
-                data: payload,
-                headers,
-                timeout: 15000,
-              });
-            } else {
-              throw delErr;
-            }
-          }
+          const res = await deleteCommentOnServer(
+            commentIdToDelete,
+            chapterId,
+            headers
+          );
 
           if (res?.data?.success) {
             await removePendingDelete(commentIdToDelete);
@@ -1617,9 +1656,13 @@ const CommentsDrawer = ({
           }
         } catch (err: any) {
           const status = err?.response?.status;
-          const isPermanentReject = status === 403;
-          console.error("Delete comment error:", err);
-          if (isPermanentReject) {
+          if (status === 404) {
+            // Already deleted on server
+            await removePendingDelete(commentIdToDelete);
+            if (mountedRef.current) {
+              showToast({ title: "Comment deleted" });
+            }
+          } else if (status === 403 || status === 400) {
             await removePendingDelete(commentIdToDelete);
             setComments((prev) => {
               if (prev.some((c) => c._id === commentIdToDelete)) return prev;
@@ -1634,11 +1677,17 @@ const CommentsDrawer = ({
               showToast({
                 title:
                   err?.response?.data?.message ||
-                  "You can only delete your own comment.",
+                  (status === 403
+                    ? "You can only delete your own comment."
+                    : "Could not delete comment."),
               });
             }
           } else {
             // Transient/network error: keep in @pending_comment_deletes so it flushes on reconnect/reopen
+            console.warn(
+              "Delete comment transient warning:",
+              err?.response?.status || err?.code || err?.message
+            );
             if (mountedRef.current) {
               showToast({ title: "Comment deleted" });
             }

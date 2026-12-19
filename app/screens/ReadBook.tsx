@@ -662,27 +662,25 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
   }, [user?.likes, activeChapterId, book?.likes]);
 
   // PDF Source: supports both local verified file:// and native Android HTTP 206 streaming URLs
+  // Never attach Authorization headers on remote PDF streams: signed CDN URLs use ?exp=&sig=
+  // and /api/media/ allows mobile non-document requests. Any custom header disables native
+  // HTTP 206 streaming inside react-native-pdf and forces a slow full-file download.
   const pdfSource: Source | null = useMemo(() => {
     if (!pdfPath || book?.type === "audio" || isAccessBlocked) return null;
     const isRemote =
       pdfPath.startsWith("http://") || pdfPath.startsWith("https://");
     if (isRemote) {
-      const needsBearer = pdfPath.includes("/api/media/");
       return {
         uri: pdfPath,
         stream: true,
         cache: false,
-        headers:
-          needsBearer && accessToken
-            ? { Authorization: `Bearer ${accessToken}` }
-            : undefined,
       };
     }
     return {
       uri: pdfPath,
       cache: false,
     };
-  }, [pdfPath, book?.type, isAccessBlocked, accessToken]);
+  }, [pdfPath, book?.type, isAccessBlocked]);
 
   // PDF Viewer callbacks
   const onPdfPageSingleTap = useCallback(() => {
@@ -1711,7 +1709,6 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
                   ? ({
                       ...prev,
                       qnaCommentsCount: nextTotal,
-                      qnaComments: nextTotal,
                     } as any)
                   : prev
               );
@@ -1773,7 +1770,6 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
                   ? ({
                       ...prev,
                       commentsCount: nextTotal,
-                      comments: nextTotal,
                     } as any)
                   : prev
               );

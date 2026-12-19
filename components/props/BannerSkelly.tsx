@@ -19,11 +19,11 @@ export const BANNER_CARD_WIDTH = Math.min(Math.round(width * 0.74), 285);
 export const BANNER_CARD_HEIGHT = Math.round(BANNER_CARD_WIDTH * (4 / 3));
 
 // Google Material Design 3 (MD3) Dark Tonal Surface & Shimmer Palette
-const MD3_SURFACE_CONTAINER = "#161124";
-const MD3_SHIMMER_BASE = ["#1D162F", "#2E234A", "#1D162F"];
-const MD3_SHIMMER_ELEVATED = ["#261E3C", "#3D2F60", "#261E3C"];
-const MD3_SHIMMER_ACCENT = ["#1A2E35", "#244B54", "#1A2E35"];
-const MD3_SHIMMER_SIDE = ["#140E21", "#211836", "#140E21"];
+const MD3_SURFACE_CONTAINER = "#111625";
+const MD3_SHIMMER_BASE = ["#111625", "#1C2438", "#111625"];
+const MD3_SHIMMER_ELEVATED = ["#171E30", "#25304A", "#171E30"];
+const MD3_SHIMMER_ACCENT = ["#132630", "#1E3B4A", "#132630"];
+const MD3_SHIMMER_SIDE = ["#0D121E", "#161E30", "#0D121E"];
 
 // Peeking Side Card Geometry matching BannerSlider parallax modeConfig
 const SIDE_CARD_SCALE = 0.88;

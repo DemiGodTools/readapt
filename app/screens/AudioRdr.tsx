@@ -1737,7 +1737,7 @@ const {
           const targetId = String((book as any)?._id || chapterId || "").trim();
           updateChapterStats(targetId, { qnaCommentsCount: nextTotal });
           setBook((prev: any) =>
-            prev ? { ...prev, qnaCommentsCount: nextTotal, qnaComments: nextTotal } : prev
+            prev ? { ...prev, qnaCommentsCount: nextTotal } : prev
           );
         }}
       />
@@ -1799,7 +1799,7 @@ const {
           const targetId = String((book as any)?._id || chapterId || "").trim();
           updateChapterStats(targetId, { commentsCount: nextTotal });
           setBook((prev: any) =>
-            prev ? { ...prev, commentsCount: nextTotal, comments: nextTotal } : prev
+            prev ? { ...prev, commentsCount: nextTotal } : prev
           );
         }}
         isQuestion={false}

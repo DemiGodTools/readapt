@@ -28,7 +28,7 @@ index 03e6de2..a9aee8b 100644
  
      @Override
 diff --git a/node_modules/react-native-pdf/android/src/main/java/org/wonday/pdf/PdfView.java b/node_modules/react-native-pdf/android/src/main/java/org/wonday/pdf/PdfView.java
-index e9a1d16..92d2de0 100644
+index e9a1d16..27374e6 100644
 --- a/node_modules/react-native-pdf/android/src/main/java/org/wonday/pdf/PdfView.java
 +++ b/node_modules/react-native-pdf/android/src/main/java/org/wonday/pdf/PdfView.java
 @@ -10,13 +10,28 @@ package org.wonday.pdf;
@@ -275,7 +275,7 @@ index e9a1d16..92d2de0 100644
      private int getPdfPageCount(File pdfFile) throws IOException {
          ParcelFileDescriptor fileDescriptor =
                  ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY);
-@@ -303,17 +375,51 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
+@@ -303,17 +375,53 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
          showLog(format("drawPdf path:%s %s", this.path, this.page));
  
          if (this.path != null){
@@ -325,13 +325,15 @@ index e9a1d16..92d2de0 100644
 -            if (this.path.startsWith("content://")) {
 +            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
 +                && (this.path.startsWith("http://") || this.path.startsWith("https://"))) {
-+                this.activeStreamSource = new RangeHttpDocumentSource(getContext(), this.path);
++                this.activeStreamSource = new RangeHttpDocumentSource(getContext(), this.path, () -> {
++                    new Handler(Looper.getMainLooper()).post(() -> emitJsMessage("error|HTTP 403 expired"));
++                });
 +                configurator = this.fromSource(this.activeStreamSource);
 +            } else if (this.path.startsWith("content://")) {
                  ContentResolver contentResolver = getContext().getContentResolver();
                  InputStream inputStream = null;
                  Uri uri = Uri.parse(this.path);
-@@ -338,6 +444,7 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
+@@ -338,6 +446,7 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
                  .password(this.password)
                  .enableAntialiasing(this.enableAntialiasing)
                  .pageFitPolicy(this.fitPolicy)
@@ -339,7 +341,7 @@ index e9a1d16..92d2de0 100644
                  .pageSnap(this.pageSnap)
                  .autoSpacing(this.autoSpacing)
                  .pageFling(this.pageFling)
-@@ -545,4 +652,427 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
+@@ -545,4 +654,467 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
              }
          }
      }
@@ -363,17 +365,37 @@ index e9a1d16..92d2de0 100644
 +        private final Object ioLock = new Object();
 +        private final Set<Integer> inFlightChunks = new HashSet<>();
 +        private volatile int activeForegroundReaders = 0;
++        private volatile boolean authExpired = false;
++        private final Runnable onAuthExpired;
 +
-+        RangeHttpDocumentSource(Context context, String url) {
++        RangeHttpDocumentSource(Context context, String url, Runnable onAuthExpired) {
 +            this.appContext = context.getApplicationContext();
 +            this.originalUrl = url;
 +            this.resolvedUrl = url;
++            this.onAuthExpired = onAuthExpired;
 +        }
 +
-+        private static String stripQueryForCacheKey(String url) {
++        private static String extractStableCacheKey(String url) {
 +            if (url == null) return "";
 +            int q = url.indexOf('?');
-+            return q >= 0 ? url.substring(0, q) : url;
++            String noQuery = q >= 0 ? url.substring(0, q) : url;
++            String keyPart = noQuery;
++            int mediaIdx = noQuery.indexOf("/api/media/");
++            if (mediaIdx >= 0) {
++                keyPart = noQuery.substring(mediaIdx + "/api/media/".length());
++            } else {
++                try {
++                    String path = new URL(noQuery).getPath();
++                    if (path != null) {
++                        keyPart = path.replaceAll("^/+", "");
++                    }
++                } catch (Exception ignored) {}
++            }
++            try {
++                return java.net.URLDecoder.decode(keyPart, "UTF-8");
++            } catch (Exception ignored) {
++                return keyPart;
++            }
 +        }
 +
 +        private static String sha256Short(String input) {
@@ -515,6 +537,9 @@ index e9a1d16..92d2de0 100644
 +                        code = conn.getResponseCode();
 +                    }
 +                    if (code != 206 && code != 200) {
++                        if (code == 403 || code == 410) {
++                            this.authExpired = true;
++                        }
 +                        throw new IOException("HTTP " + code + " reading chunk " + chunkIdx);
 +                    }
 +                    InputStream is = conn.getInputStream();
@@ -569,7 +594,7 @@ index e9a1d16..92d2de0 100644
 +            File cacheDir = new File(appContext.getCacheDir(), "pdf_stream");
 +            if (!cacheDir.exists()) cacheDir.mkdirs();
 +
-+            String key = sha256Short(stripQueryForCacheKey(originalUrl));
++            String key = sha256Short(extractStableCacheKey(originalUrl));
 +            File dataFile = new File(cacheDir, key + ".bin");
 +            this.metaFile = new File(cacheDir, key + ".meta");
 +
@@ -634,7 +659,15 @@ index e9a1d16..92d2de0 100644
 +            if (!loadedFromCache) {
 +                this.sparseFile.setLength(totalSize);
 +
-+                // Persist initial Chunk 0 from probe if not already cached, then warm last chunk (%%EOF/xref)
++                // Persist initial Chunk 0 from probe if not already cached.
++                // If PDF is linearized (/Linearized in first 1 KB), skip blocking on the tail chunk
++                // so Page 1 renders in a single HTTP round-trip on brand-new PDFs.
++                boolean isLinearized = false;
++                if (initialFirstChunkBuf != null && initialFirstChunkLen > 0) {
++                    int inspectLen = Math.min(1024, initialFirstChunkLen);
++                    String headAscii = new String(initialFirstChunkBuf, 0, inspectLen, java.nio.charset.StandardCharsets.US_ASCII);
++                    isLinearized = headAscii.contains("/Linearized");
++                }
 +                if (numChunks > 0 && !chunkReady[0] && initialFirstChunkBuf != null && initialFirstChunkLen > 0) {
 +                    synchronized (ioLock) {
 +                        sparseFile.seek(0L);
@@ -648,7 +681,7 @@ index e9a1d16..92d2de0 100644
 +                }
 +                initialFirstChunkBuf = null;
 +                if (numChunks > 0 && !chunkReady[0]) ensureChunkLoaded(0);
-+                if (numChunks > 1 && !chunkReady[numChunks - 1]) ensureChunkLoaded(numChunks - 1);
++                if (!isLinearized && numChunks > 1 && !chunkReady[numChunks - 1]) ensureChunkLoaded(numChunks - 1);
 +            } else {
 +                initialFirstChunkBuf = null;
 +            }
@@ -699,6 +732,9 @@ index e9a1d16..92d2de0 100644
 +                                return totalRead;
 +                            }
 +                        } catch (IOException e) {
++                            if (authExpired && onAuthExpired != null) {
++                                onAuthExpired.run();
++                            }
 +                            throw new ErrnoException("onRead", OsConstants.EIO);
 +                        } finally {
 +                            activeForegroundReaders = Math.max(0, activeForegroundReaders - 1);
@@ -713,10 +749,16 @@ index e9a1d16..92d2de0 100644
 +                handler
 +            );
 +
-+            // Low-priority background prefetch for remaining chunks
++            // Low-priority background prefetch for remaining chunks.
++            // Delay start by 1.5s so Page 1 gets full bandwidth & Cloudflare edge warm isn't contended.
 +            this.prefetchThread = new Thread(new Runnable() {
 +                @Override
 +                public void run() {
++                    try {
++                        Thread.sleep(1500);
++                    } catch (InterruptedException ie) {
++                        return;
++                    }
 +                    for (int i = 1; i < chunkReady.length - 1; i++) {
 +                        if (closed || Thread.currentThread().isInterrupted()) break;
 +                        while (!closed && activeForegroundReaders > 0) {

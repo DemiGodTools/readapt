@@ -576,20 +576,67 @@ const HomeScreen = () => {
       );
 
       setContinueReading(validReads.length > 0 ? validReads : null);
-
-      if (seriesData?.chapters) {
-        const chapterIdsInSeries = seriesData.chapters.map(
-          (item: any) => item.content?._id || item.content
-        );
-        const readChaptersInSeries = recentReads.filter((readChapter: any) =>
-          chapterIdsInSeries.includes(readChapter?.content?._id)
-        );
-        setCompleteChapters(readChaptersInSeries.length);
-      }
     } catch {
       setContinueReading(null);
     }
-  }, [seriesData?.chapters, user?._id, user?.userId]);
+  }, [user?._id, user?.userId]);
+
+  const seriesChapterIds = useMemo(() => {
+    const ids = new Set<string>();
+    (seriesData?.chapters || []).forEach((item: any) => {
+      if (item?.contentModel === "Chapter" || item?.content) {
+        const id =
+          item?.content?._id || item?.content?.id || item?.content || item?._id;
+        if (id) ids.add(String(id));
+      }
+    });
+    return ids;
+  }, [seriesData?.chapters]);
+
+  const totalSeriesChapters = seriesChapterIds.size;
+  const seriesProgressPercent =
+    totalSeriesChapters > 0
+      ? Math.min(100, Math.round((completeChapters / totalSeriesChapters) * 100))
+      : 0;
+
+  const syncSeriesProgress = useCallback(async () => {
+    const userId = user?._id || user?.userId || "guest";
+    if (seriesChapterIds.size === 0) {
+      setCompleteChapters(0);
+      return;
+    }
+    try {
+      const storageKey = `@completed_qna_chapters_${userId}`;
+      const raw = await AsyncStorage.getItem(storageKey);
+      if (raw) {
+        const completedIds: string[] = JSON.parse(raw);
+        let count = 0;
+        if (Array.isArray(completedIds)) {
+          for (let i = 0; i < completedIds.length; i++) {
+            if (seriesChapterIds.has(String(completedIds[i]))) {
+              count++;
+            }
+          }
+        }
+        setCompleteChapters(count);
+      } else {
+        setCompleteChapters(0);
+      }
+    } catch {
+      setCompleteChapters(0);
+    }
+  }, [seriesChapterIds, user?._id, user?.userId]);
+
+  useEffect(() => {
+    syncSeriesProgress();
+  }, [syncSeriesProgress]);
+
+  useEffect(() => {
+    const sub = DeviceEventEmitter.addListener("CHAPTER_QNA_COMPLETED", () => {
+      syncSeriesProgress();
+    });
+    return () => sub.remove();
+  }, [syncSeriesProgress]);
 
   useEffect(() => {
     loadRecentReads();
@@ -634,6 +681,7 @@ const HomeScreen = () => {
     useCallback(() => {
       isHomeFocusedRef.current = true;
       loadRecentReads();
+      syncSeriesProgress();
       refreshStreak();
       if (!feedData || Date.now() - lastFeedFetchRef.current > 15000) {
         fetchFeed();
@@ -1111,17 +1159,84 @@ const HomeScreen = () => {
 
         <HomeCountdownPill />
 
-        {joinedSeriesId && seriesData && (
-          <View style={styles.section}>
-            <PopButton
-              onPress={() => {
-                safeNavigate(navigation, "SeriesOverview", {
-                  seriesId: joinedSeriesId,
-                });
-              }}
-            >
-              <View style={styles.progressCard}>
-                <View style={styles.progressContent}>
+        {joinedSeriesId && seriesData && (() => {
+          const isFramework = seriesData?.type === "framework";
+          const accent = isFramework ? "#38bdf8" : (pallete.accent || "#00D2B4");
+          const remaining = Math.max(0, totalSeriesChapters - completeChapters);
+          const isNotStarted = completeChapters === 0;
+          const isDone = totalSeriesChapters > 0 && remaining === 0;
+
+          const kickerLabel = isNotStarted
+            ? "READY TO BEGIN"
+            : isDone
+            ? "JOURNEY COMPLETE"
+            : "YOUR LEARNING JOURNEY";
+
+          const actionLabel = isNotStarted
+            ? "Start"
+            : isDone
+            ? "Review"
+            : "Resume";
+
+          const urgeCopy = isNotStarted
+            ? "Take the first step — just 1 chapter today"
+            : isDone
+            ? "All milestones cleared — review or pick a new series"
+            : remaining === 1
+            ? `Only 1 ${isFramework ? "level" : "chapter"} left to finish`
+            : seriesProgressPercent >= 50
+            ? `Over halfway there — ${remaining} left to finish`
+            : `${remaining} left — keep your momentum alive`;
+
+          return (
+            <View style={styles.section}>
+              <PopButton
+                onPress={() => {
+                  safeNavigate(navigation, "SeriesOverview", {
+                    seriesId: joinedSeriesId,
+                  });
+                }}
+              >
+                <View style={styles.progressCard}>
+                  <View style={styles.progressTopRow}>
+                    <Text style={[styles.progressKicker, { color: accent }]}>
+                      {kickerLabel}
+                    </Text>
+
+                    <View style={styles.progressActionWrap}>
+                      <View
+                        style={[
+                          styles.progressResumePill,
+                          isNotStarted && {
+                            backgroundColor: isFramework
+                              ? "rgba(56, 189, 248, 0.14)"
+                              : "rgba(0, 210, 180, 0.14)",
+                            borderColor: isFramework
+                              ? "rgba(56, 189, 248, 0.35)"
+                              : "rgba(0, 210, 180, 0.35)",
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.progressResumeText,
+                            isNotStarted && { color: accent },
+                          ]}
+                        >
+                          {actionLabel}
+                        </Text>
+                      </View>
+                      <Svg width={16} height={16} viewBox="0 0 16 16" fill="none">
+                        <Path
+                          fillRule="evenodd"
+                          clipRule="evenodd"
+                          d="M10.853 7.647a.5.5 0 0 1 0 .706l-5 5a.5.5 0 0 1-.706-.706L9.793 8 5.147 3.353a.5.5 0 0 1 .706-.706l5 5Z"
+                          fill="rgba(255,255,255,0.65)"
+                        />
+                      </Svg>
+                    </View>
+                  </View>
+
                   <Text
                     style={styles.progressTitle}
                     numberOfLines={1}
@@ -1131,27 +1246,9 @@ const HomeScreen = () => {
                   </Text>
 
                   <Text style={styles.progressMeta}>
-                    {seriesData?.type === "framework" ? "Level" : "Chapter"}{" "}
-                    {completeChapters} •{" "}
-                    <Text
-                      style={[
-                        styles.accentText,
-                        seriesData?.type === "framework" && {
-                          color: "#38bdf8",
-                        },
-                      ]}
-                    >
-                      {(
-                        (completeChapters /
-                          Math.max(
-                            1,
-                            seriesData?.chapters?.filter(
-                              (item) => item?.contentModel === "Chapter"
-                            ).length || 1
-                          )) *
-                        100
-                      ).toFixed(0)}
-                      % Complete
+                    {completeChapters} of {totalSeriesChapters} completed •{" "}
+                    <Text style={[styles.accentText, { color: accent }]}>
+                      {seriesProgressPercent}%
                     </Text>
                   </Text>
 
@@ -1160,44 +1257,21 @@ const HomeScreen = () => {
                       style={[
                         styles.progressFill,
                         {
-                          width: `${Math.min(
-                            100,
-                            (completeChapters /
-                              Math.max(
-                                1,
-                                seriesData?.chapters?.filter(
-                                  (item) => item?.contentModel === "Chapter"
-                                ).length || 1
-                              )) *
-                              100
-                          )}%`,
-                          backgroundColor:
-                            seriesData?.type === "framework"
-                              ? "#38bdf8"
-                              : pallete.accent,
+                          width: `${seriesProgressPercent}%`,
+                          backgroundColor: accent,
                         },
                       ]}
                     />
                   </View>
-                </View>
 
-                <View style={styles.progressActionWrap}>
-                  <View style={styles.progressResumePill}>
-                    <Text style={styles.progressResumeText}>Resume</Text>
-                  </View>
-                  <Svg width={18} height={18} viewBox="0 0 16 16" fill="none">
-                    <Path
-                      fillRule="evenodd"
-                      clipRule="evenodd"
-                      d="M10.853 7.647a.5.5 0 0 1 0 .706l-5 5a.5.5 0 0 1-.706-.706L9.793 8 5.147 3.353a.5.5 0 0 1 .706-.706l5 5Z"
-                      fill={pallete.textwhite}
-                    />
-                  </Svg>
+                  <Text style={styles.progressUrgeText} numberOfLines={1}>
+                    {urgeCopy}
+                  </Text>
                 </View>
-              </View>
-            </PopButton>
-          </View>
-        )}
+              </PopButton>
+            </View>
+          );
+        })()}
 
         {continueReading && continueReading.length > 0 && (
           <SectionHeader title="Continue Learning" icon={<ContinueIcon />} />
@@ -1304,7 +1378,7 @@ const HomeScreen = () => {
           <ContentSlider data={trendingStandaloneFive} />
         )}
 
-        <SectionHeader title="Your Feed" icon={<YourFeedIcon />} />
+        <SectionHeader title="For You" icon={<YourFeedIcon />} />
         <View style={styles.gridSectionWrap}>
           {loading ? (
             <View style={styles.gridContainer}>
@@ -1462,48 +1536,52 @@ const styles = StyleSheet.create({
     marginHorizontal: pallete.paddingside,
     marginVertical: 10,
     backgroundColor: pallete.bgcard,
-    borderColor: "rgba(255, 255, 255, 0.1)",
+    borderColor: "rgba(255, 255, 255, 0.08)",
     borderWidth: 1,
-    borderRadius: 12,
+    borderRadius: 16,
     padding: 16,
+    overflow: "hidden",
+  },
+  progressTopRow: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    overflow: "hidden",
+    marginBottom: 4,
   },
-  progressContent: {
-    flex: 1,
-    marginRight: 12,
-    minWidth: 0,
+  progressKicker: {
+    color: pallete.accent,
+    fontSize: 10,
+    fontWeight: "800",
+    letterSpacing: 1,
   },
   progressActionWrap: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 6,
+    gap: 5,
   },
   progressResumePill: {
     backgroundColor: "rgba(255, 255, 255, 0.08)",
     borderWidth: 1,
-    borderColor: "rgba(255, 255, 255, 0.12)",
-    paddingHorizontal: 9,
-    paddingVertical: 4,
+    borderColor: "rgba(255, 255, 255, 0.14)",
+    paddingHorizontal: 10,
+    paddingVertical: 3.5,
     borderRadius: 999,
   },
   progressResumeText: {
     fontSize: 11,
-    fontWeight: "600",
+    fontWeight: "700",
     color: "#F8FAFC",
   },
   progressTitle: {
-    fontSize: 20,
-    fontWeight: "600",
-    color: pallete.textwhite,
-    marginBottom: 4,
+    fontSize: 17,
+    fontWeight: "700",
+    color: "#F8FAFC",
+    marginBottom: 3,
   },
   progressMeta: {
-    fontSize: 12,
-    color: pallete.textgray,
-    marginBottom: 12,
+    fontSize: 12.5,
+    color: "#94A3B8",
+    marginBottom: 10,
   },
   accentText: {
     color: pallete.accent,
@@ -1511,15 +1589,21 @@ const styles = StyleSheet.create({
   },
   progressTrack: {
     width: "100%",
-    height: 8,
-    backgroundColor: "rgba(255, 255, 255, 0.1)",
-    borderRadius: 10,
+    height: 7,
+    backgroundColor: "rgba(255, 255, 255, 0.08)",
+    borderRadius: 999,
     overflow: "hidden",
   },
   progressFill: {
     height: "100%",
     backgroundColor: pallete.accent,
-    borderRadius: 10,
+    borderRadius: 999,
+  },
+  progressUrgeText: {
+    fontSize: 11.5,
+    fontWeight: "500",
+    color: "#94A3B8",
+    marginTop: 9,
   },
   continueSectionContainer: {
     alignItems: "center",

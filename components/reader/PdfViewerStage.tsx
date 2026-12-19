@@ -1,4 +1,4 @@
-import React, { memo, useRef, useCallback, useMemo, useState } from "react";
+import React, { memo, useRef, useCallback, useMemo, useState, useEffect } from "react";
 import {
   View,
   Text,
@@ -149,8 +149,6 @@ const MemoizedPdfCanvas = memo(
     prevProps.source.uri === nextProps.source.uri &&
     prevProps.initialPage === nextProps.initialPage &&
     prevProps.canvasBgColor === nextProps.canvasBgColor &&
-    prevProps.maxScaleTuned === nextProps.maxScaleTuned &&
-    prevProps.antialiasingTuned === nextProps.antialiasingTuned &&
     prevProps.windowWidth === nextProps.windowWidth
 );
 
@@ -245,6 +243,27 @@ export const PdfViewerStage = memo(
     const maxScaleTuned = lowMemoryMode ? 1.6 : isLowRam ? 2.2 : 3.0;
     const antialiasingTuned = !isLowRam && !lowMemoryMode;
     const [isZoomed, setIsZoomed] = useState(false);
+    const [isPageReady, setIsPageReady] = useState(false);
+
+    useEffect(() => {
+      setIsPageReady(false);
+    }, [pdfSource?.uri]);
+
+    const handleCanvasLoadComplete = useCallback(
+      (numPages: number) => {
+        setIsPageReady(true);
+        onLoadComplete(numPages);
+      },
+      [onLoadComplete]
+    );
+
+    const handleCanvasError = useCallback(
+      (err: any) => {
+        setIsPageReady(true);
+        onError(err);
+      },
+      [onError]
+    );
 
     const handleScaleUpdate = useCallback(
       (s: number) => {
@@ -321,14 +340,24 @@ export const PdfViewerStage = memo(
                 canvasBgColor={currentBgColor}
                 windowWidth={windowWidth}
                 onPageChanged={onPageChanged}
-                onLoadComplete={onLoadComplete}
+                onLoadComplete={handleCanvasLoadComplete}
                 onPageSingleTap={onPageSingleTap}
                 onScaleChanged={handleScaleUpdate}
-                onError={onError}
+                onError={handleCanvasError}
                 onDeviceRam={onDeviceRam}
                 onScreenCaptureChange={onScreenCaptureChange}
                 onLowMemory={onLowMemory}
               />
+
+              {/* Keep a lightweight spinner visible until Page 1 actually renders (prevents blank white flash) */}
+              {!isPageReady && !loadError && (
+                <View style={styles.streamLoadingOverlay} pointerEvents="none">
+                  <ActivityIndicator color={pallete.accent} size="large" />
+                  <Text style={styles.loadingProgressText}>
+                    Loading document...
+                  </Text>
+                </View>
+              )}
 
               {/* Dim / Dark Eye-Comfort Tint (120fps Reanimated opacity; keeps diagrams natural) */}
               {isDimOrDark && (
@@ -530,6 +559,13 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     paddingHorizontal: 28,
     gap: 12,
+  },
+  streamLoadingOverlay: {
+    ...StyleSheet.absoluteFillObject,
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 10,
+    zIndex: 5,
   },
   loadingProgressText: {
     color: "#9ca3af",

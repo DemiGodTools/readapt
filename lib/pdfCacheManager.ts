@@ -55,6 +55,25 @@ export const stripMediaUrlQuery = (url?: string | null): string => {
   return q >= 0 ? clean.slice(0, q) : clean;
 };
 
+export const extractStablePdfCacheKey = (url?: string | null): string => {
+  const noQuery = stripMediaUrlQuery(url);
+  if (!noQuery) return "";
+  let keyPart = noQuery;
+  if (noQuery.includes("/api/media/")) {
+    keyPart = noQuery.split("/api/media/")[1] || "";
+  } else {
+    try {
+      const parsed = new URL(noQuery);
+      keyPart = parsed.pathname.replace(/^\/+/, "");
+    } catch {}
+  }
+  try {
+    return decodeURIComponent(keyPart);
+  } catch {
+    return keyPart;
+  }
+};
+
 export const getFastUrlHash = (str: string): string => {
   let h = 0;
   const clean = normalizeMediaUrl(str);
@@ -327,7 +346,7 @@ export const PdfCacheManager = {
     const entry = cacheIndex.get(key);
     if (!entry) return null;
 
-    if (expectedUrl && stripMediaUrlQuery(entry.url) !== stripMediaUrlQuery(expectedUrl)) {
+    if (expectedUrl && extractStablePdfCacheKey(entry.url) !== extractStablePdfCacheKey(expectedUrl)) {
       return null;
     }
 
@@ -374,7 +393,7 @@ export const PdfCacheManager = {
 
     // 2. Remove stale older-URL files for the same user+chapter
     const staleEntry = cacheIndex.get(key);
-    if (staleEntry && stripMediaUrlQuery(staleEntry.url) !== stripMediaUrlQuery(cleanUrl)) {
+    if (staleEntry && extractStablePdfCacheKey(staleEntry.url) !== extractStablePdfCacheKey(cleanUrl)) {
       await FileSystem.deleteAsync(staleEntry.localUri, { idempotent: true }).catch(
         () => {}
       );
@@ -491,7 +510,7 @@ export const PdfCacheManager = {
     const entry = cacheIndex.get(key);
     const urlsToClear = new Set<string>();
     if (entry) {
-      if (entry.url) urlsToClear.add(stripMediaUrlQuery(entry.url));
+      if (entry.url) urlsToClear.add(extractStablePdfCacheKey(entry.url));
       await FileSystem.deleteAsync(entry.localUri, { idempotent: true }).catch(
         () => {}
       );
@@ -507,7 +526,7 @@ export const PdfCacheManager = {
       );
     }
     if (fileUriToDelete && /^https?:\/\//i.test(fileUriToDelete)) {
-      urlsToClear.add(stripMediaUrlQuery(fileUriToDelete));
+      urlsToClear.add(extractStablePdfCacheKey(fileUriToDelete));
     }
     for (const baseUrl of urlsToClear) {
       if (!baseUrl) continue;

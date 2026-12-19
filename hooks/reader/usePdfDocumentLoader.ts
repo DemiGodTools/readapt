@@ -23,7 +23,54 @@ import { IQuestion } from "../../types/Question";
 import { ISeries } from "../../types/Series";
 import { BookPopulated } from "../../types/Reader";
 
+const extractStablePdfKey = (url?: string | null): string => {
+  const noQuery = stripMediaUrlQuery(url);
+  if (!noQuery) return "";
+  if (noQuery.includes("/api/media/")) {
+    return decodeSafe(noQuery.split("/api/media/")[1] || "");
+  }
+  try {
+    const parsed = new URL(noQuery);
+    return decodeSafe(parsed.pathname.replace(/^\/+/, ""));
+  } catch {
+    return noQuery;
+  }
+};
+
+const decodeSafe = (val: string): string => {
+  try {
+    return decodeURIComponent(val);
+  } catch {
+    return val;
+  }
+};
+
 const ramBookMetaMap = new Map<string, any>();
+
+const isSignedUrlExpired = (url?: string | null): boolean => {
+  if (!url || typeof url !== "string") return false;
+  const match = url.match(/[?&]exp=(\d+)/);
+  if (!match) return false;
+  const expMs = Number(match[1]);
+  if (!Number.isFinite(expMs)) return false;
+  // Treat URL as expired 60 seconds early to avoid mid-request 403s
+  return Date.now() + 60_000 >= expMs;
+};
+
+const pickBestRemotePdfUrl = (
+  streamUrl?: string | null,
+  mediaUrl?: string | null
+): string => {
+  const cleanStream = normalizeMediaUrl(streamUrl);
+  if (cleanStream && !isSignedUrlExpired(cleanStream)) {
+    return cleanStream;
+  }
+  const cleanMedia = normalizeMediaUrl(mediaUrl);
+  if (cleanMedia && !isSignedUrlExpired(cleanMedia)) {
+    return cleanMedia;
+  }
+  return "";
+};
 
 export const getCachedBookMeta = (chapterId: string) =>
   ramBookMetaMap.get(chapterId);
@@ -216,6 +263,7 @@ export const usePdfDocumentLoader = ({
 
       let mountedLocalUri: string | null = null;
       let storedMediaUrl: string | null = null;
+      let cachedHitUrl: string | null = null;
       setLoadError(null);
 
       try {
@@ -250,7 +298,7 @@ export const usePdfDocumentLoader = ({
             if (cachedQuestions.length > 0) setQuestions(cachedQuestions);
           }
           if (parsedCh.streamUrl || parsedCh.media) {
-            storedMediaUrl = normalizeMediaUrl(parsedCh.streamUrl || parsedCh.media);
+            storedMediaUrl = pickBestRemotePdfUrl(parsedCh.streamUrl, parsedCh.media);
           }
         }
 
@@ -279,6 +327,7 @@ export const usePdfDocumentLoader = ({
         // 2. Bounded LRU PDF cache hit
         if (!mountedLocalUri && cachedHit?.uri && !cancelToken.current) {
           mountedLocalUri = cachedHit.uri;
+          cachedHitUrl = cachedHit.url || null;
           storedMediaUrl = storedMediaUrl || cachedHit.url;
           if (pdfPathRef.current !== cachedHit.uri) {
             setPdfPathSynced(cachedHit.uri);
@@ -286,11 +335,9 @@ export const usePdfDocumentLoader = ({
         }
 
         // 3. Stream/download into bounded cache if not yet mounted
-        const initialMedia = normalizeMediaUrl(
-          initialBookParam?.streamUrl ||
-            initialBookParam?.media ||
-            initialBookParam?.content?.streamUrl ||
-            initialBookParam?.content?.media
+        const initialMedia = pickBestRemotePdfUrl(
+          initialBookParam?.streamUrl || initialBookParam?.content?.streamUrl,
+          initialBookParam?.media || initialBookParam?.content?.media
         );
         const targetUrlToFetch = storedMediaUrl || initialMedia;
 
@@ -353,13 +400,18 @@ export const usePdfDocumentLoader = ({
 
           if (chapter?.data?.data) {
             const freshData: BookPopulated = chapter.data.data;
-            const freshMediaUrl = normalizeMediaUrl(
-              (freshData as any).streamUrl || freshData.media
+            const freshMediaUrl = pickBestRemotePdfUrl(
+              (freshData as any).streamUrl,
+              freshData.media
             );
             const urlChangedInDb = Boolean(
-              storedMediaUrl &&
-                freshMediaUrl &&
-                stripMediaUrlQuery(storedMediaUrl) !== stripMediaUrlQuery(freshMediaUrl)
+              freshMediaUrl &&
+                ((storedMediaUrl &&
+                  extractStablePdfKey(storedMediaUrl) !==
+                    extractStablePdfKey(freshMediaUrl)) ||
+                  (cachedHitUrl &&
+                    extractStablePdfKey(cachedHitUrl) !==
+                      extractStablePdfKey(freshMediaUrl)))
             );
 
             if (urlChangedInDb) {
@@ -434,10 +486,22 @@ export const usePdfDocumentLoader = ({
               setIsQnaLoading(false);
             }
 
-            // Use pdfPathRef.current (never stale closure!) to decide if download/stream is needed
+            // Use pdfPathRef.current (never stale closure!) to decide if download/stream is needed.
+            // Do NOT kill & remount an active stream/load if Phase 2 merely upgraded `/api/media/<key>`
+            // to the signed CDN URL for the exact same PDF key.
+            const currentKey = extractStablePdfKey(pdfPathRef.current);
+            const freshKey = extractStablePdfKey(freshMediaUrl);
+            const isSameActiveRemoteKey = Boolean(
+              pdfPathRef.current &&
+                (pdfPathRef.current.startsWith("http://") ||
+                  pdfPathRef.current.startsWith("https://")) &&
+                currentKey &&
+                freshKey &&
+                currentKey === freshKey
+            );
             if (
               freshMediaUrl &&
-              (!pdfPathRef.current || urlChangedInDb)
+              (!pdfPathRef.current || (urlChangedInDb && !isSameActiveRemoteKey))
             ) {
               if (canUseNativeHttpStreaming) {
                 setLoadError(null);
@@ -594,6 +658,14 @@ export const usePdfDocumentLoader = ({
     (err: any) => {
       console.warn("PDF render error:", err);
       const errStr = String(err || "").toLowerCase();
+      if (
+        errStr.includes("interrupted") ||
+        errStr.includes("canceled") ||
+        errStr.includes("cancelled")
+      ) {
+        // Intentional cancel during URL upgrade/unmount — never blank the screen
+        return;
+      }
       if (errStr.includes("password")) {
         setLoadError("This PDF is password-protected and cannot be opened.");
         return;
