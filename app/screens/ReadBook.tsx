@@ -1421,12 +1421,7 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
       : `Page ${currentPage}`;
 
   return (
-    <View
-      style={[
-        styles.container,
-        { backgroundColor: !isLocked ? currentBgColor : pallete.bgmain },
-      ]}
-    >
+    <View style={styles.container}>
       <SubscriptionExpiredModal
         visible={showBlockPopup}
         expiredPlanLabel={expiredPlanLabel}

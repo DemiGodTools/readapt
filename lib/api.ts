@@ -247,9 +247,13 @@ api.interceptors.response.use(
       (originalRequest?.headers as any)?.["x-skip-retry"] ||
         (originalRequest?.headers?.get && originalRequest.headers.get("x-skip-retry"))
     );
+    const reqUrlStr = String(originalRequest?.url || "");
     const isRetryableEndpoint =
       reqMethod === "get" ||
-      (reqMethod === "post" && String(originalRequest?.url || "").includes("/auth/login"));
+      reqMethod === "delete" ||
+      (reqMethod === "post" &&
+        (reqUrlStr.includes("/auth/login") ||
+          reqUrlStr.includes("/chapter/comment/remove")));
 
     const isTransientFailure =
       error.message === "Network Error" ||

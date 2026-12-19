@@ -165,58 +165,107 @@ export const removeDownloadedChapterFromStore = async (
   return updated;
 };
 
-// Download chapter media and save metadata scoped to active user
+const activeChapterDownloads = new Map<string, Promise<string>>();
+
+// Download chapter media atomically (.tmp -> verify -> move) scoped to active user
 export const downloadChapter = async (
   chapter: IChapter,
   onProgress?: (progress: number) => void
 ) => {
-  try {
-    const activeUid = await getActiveUserId();
+  const activeUid = await getActiveUserId();
+  const safeUid = activeUid.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const chId = String(chapter._id || (chapter as any).id || Date.now());
+  const dedupeKey = `${safeUid}::${chId}`;
 
-    // 1. Create a local file path
-    const chId = String(chapter._id || (chapter as any).id || Date.now());
-    let fileExtension = chapter.media ? chapter.media.split('?')[0].split('.').pop() || '' : '';
+  const existingJob = activeChapterDownloads.get(dedupeKey);
+  if (existingJob) {
+    return existingJob;
+  }
+
+  const jobPromise = (async () => {
+    const rawSourceUrl = String((chapter as any).streamUrl || chapter.media || '').trim();
+    if (!rawSourceUrl) throw new Error('Missing download URL');
+
+    let fileExtension = rawSourceUrl.split('?')[0].split('.').pop() || '';
     if (!fileExtension || fileExtension.length > 5 || fileExtension.includes('/')) {
       fileExtension = chapter.type === 'audio' ? 'mp3' : 'pdf';
     }
     const documentDir = FileSystem.documentDirectory || '';
-    const localUri = `${documentDir}${chId}.${fileExtension}`;
+    const localUri = `${documentDir}${safeUid}_${chId}.${fileExtension}`;
+    const tmpUri = `${localUri}.tmp`;
 
-    // 2. Setup download resumable to track progress
-    const downloadResumable = FileSystem.createDownloadResumable(
-      chapter.media,
-      localUri,
-      {},
-      (downloadProgress) => {
-        const progress =
-          downloadProgress.totalBytesWritten /
-          downloadProgress.totalBytesExpectedToWrite;
-        if (onProgress) onProgress(progress);
+    try {
+      await FileSystem.deleteAsync(tmpUri, { idempotent: true }).catch(() => {});
+
+      // 1. Download into temporary file with clamped progress (prevents NaN/Infinity/-1)
+      const downloadResumable = FileSystem.createDownloadResumable(
+        rawSourceUrl,
+        tmpUri,
+        {},
+        (downloadProgress) => {
+          if (!onProgress) return;
+          const expected = downloadProgress.totalBytesExpectedToWrite;
+          if (expected > 0) {
+            const clamped = Math.max(0, Math.min(1, downloadProgress.totalBytesWritten / expected));
+            onProgress(clamped);
+          } else {
+            onProgress(0);
+          }
+        }
+      );
+
+      const result = await downloadResumable.downloadAsync();
+      if (!result?.uri) throw new Error('Download failed');
+
+      const status = (result as any)?.status;
+      if (typeof status === 'number' && (status < 200 || status >= 300)) {
+        throw new Error(`Download failed (HTTP ${status})`);
       }
-    );
 
-    const result = await downloadResumable.downloadAsync();
-    if (!result?.uri) throw new Error('Download failed');
+      // 2. Verify PDF integrity before committing so error HTML / truncated files are never saved
+      const isPdf = fileExtension.toLowerCase() === 'pdf' || chapter.type === 'pdf';
+      let sizeBytes = 0;
+      if (isPdf) {
+        const { verifyPdfFileIntegrity } = await import('./pdfCacheManager');
+        const check = await verifyPdfFileIntegrity(result.uri, false);
+        if (!check.valid) {
+          throw new Error('Downloaded PDF file is incomplete or corrupted');
+        }
+        sizeBytes = check.size;
+      } else {
+        const info = await FileSystem.getInfoAsync(result.uri);
+        sizeBytes = info.exists && 'size' in info ? Number(info.size || 0) : 0;
+        if (sizeBytes <= 0) {
+          throw new Error('Downloaded media file is empty');
+        }
+      }
 
-    const info = await FileSystem.getInfoAsync(result.uri);
-    const sizeBytes = info.exists && 'size' in info ? Number(info.size || 0) : 0;
+      // 3. Atomic commit to final path
+      await FileSystem.deleteAsync(localUri, { idempotent: true }).catch(() => {});
+      await FileSystem.moveAsync({ from: result.uri, to: localUri });
 
-    // 3. Save metadata to user-scoped AsyncStorage + RAM cache
-    const newEntry: DownloadedChapter = {
-      ...chapter,
-      localUri: result.uri,
-      dateAdded: new Date().toISOString(),
-      fileSize: formatFileSize(sizeBytes),
-      userId: activeUid,
-    };
+      // 4. Save metadata to user-scoped AsyncStorage + RAM cache
+      const newEntry: DownloadedChapter = {
+        ...chapter,
+        localUri,
+        dateAdded: new Date().toISOString(),
+        fileSize: formatFileSize(sizeBytes),
+        userId: activeUid,
+      };
 
-    await upsertDownloadedChapterInStore(newEntry, activeUid);
+      await upsertDownloadedChapterInStore(newEntry, activeUid);
+      return localUri;
+    } catch (error) {
+      await FileSystem.deleteAsync(tmpUri, { idempotent: true }).catch(() => {});
+      console.error('Download error:', error);
+      throw error;
+    } finally {
+      activeChapterDownloads.delete(dedupeKey);
+    }
+  })();
 
-    return result.uri;
-  } catch (error) {
-    console.error('Download error:', error);
-    throw error;
-  }
+  activeChapterDownloads.set(dedupeKey, jobPromise);
+  return jobPromise;
 };
 
 // Delete a chapter file and remove from user-scoped storage

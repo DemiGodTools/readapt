@@ -171,20 +171,31 @@ const SeriesCard = ({
             <Text
               style={[
                 styles.metaText,
+                styles.authorMetaText,
                 isCompact && styles.compactMetaText,
                 isSubtleMini && styles.miniMetaText,
               ]}
-              numberOfLines={1}>
+              numberOfLines={1}
+            >
               {author}
             </Text>
-            <View style={[styles.dot, isSubtleMini && styles.miniDot]} />
+            <View
+              style={[
+                styles.dot,
+                isCompact && styles.compactDot,
+                isSubtleMini && styles.miniDot,
+              ]}
+            />
             <Text
               style={[
                 styles.metaText,
+                styles.typeMetaText,
+                isFramework && styles.frameworkMetaText,
                 isCompact && styles.compactMetaText,
                 isSubtleMini && styles.miniMetaText,
               ]}
-              numberOfLines={1}>
+              numberOfLines={1}
+            >
               {isFramework ? "Framework" : "Series"}
             </Text>
           </View>
@@ -328,8 +339,9 @@ const styles = StyleSheet.create({
     marginBottom: 6,
   },
   compactTitle: {
-    fontSize: 13,
-    lineHeight: 17,
+    fontSize: 13.5,
+    lineHeight: 18,
+    fontWeight: "600",
     marginBottom: 4,
   },
   miniTitle: {
@@ -341,13 +353,25 @@ const styles = StyleSheet.create({
   seriesMeta: {
     flexDirection: "row",
     alignItems: "center",
+    minWidth: 0,
   },
   metaText: {
     fontSize: 13,
     color: pallete.textgray,
   },
+  authorMetaText: {
+    flexShrink: 1,
+  },
+  typeMetaText: {
+    flexShrink: 0,
+    fontWeight: "600",
+    color: "#94A3B8",
+  },
+  frameworkMetaText: {
+    color: "#38BDF8",
+  },
   compactMetaText: {
-    fontSize: 11,
+    fontSize: 11.5,
   },
   miniMetaText: {
     fontSize: 9.5,
@@ -358,8 +382,14 @@ const styles = StyleSheet.create({
     height: 4,
     backgroundColor: pallete.textgray,
     borderRadius: 6,
-    marginHorizontal: 8,
-    opacity: 0.5,
+    marginHorizontal: 7,
+    opacity: 0.45,
+    flexShrink: 0,
+  },
+  compactDot: {
+    width: 3,
+    height: 3,
+    marginHorizontal: 5,
   },
   miniDot: {
     width: 3,

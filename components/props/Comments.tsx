@@ -65,7 +65,7 @@ const CONFIRM_SHEET_HEIGHT = 280;
 const MAX_CACHED_COMMENTS = 30;
 const MAX_CACHED_THREADS = 20;
 const SEND_COOLDOWN_MS = 600;
-const SHIMMER_HARD_CAP_MS = 9500; // Allow cold starts to settle without flashing false error early
+const SHIMMER_HARD_CAP_MS = 13000; // Exceeds 12s request timeout so cold starts don't falsely error early
 
 // Pure Dark Palette (Matches original dark Comments drawer)
 const SURFACE_DRAWER = "#0f0f0f";
@@ -1168,8 +1168,9 @@ const CommentsDrawer = ({
     const memHit = getMemoryCache(cacheKey);
     const fallbackInit = initialCommentsRef.current;
     const pendingNow = getPendingPosts(cacheKey);
+    const expectedNonEmpty = resetCount > 0;
 
-    if (memHit !== undefined) {
+    if (memHit !== undefined && (!expectedNonEmpty || memHit.length > 0)) {
       const clean = stripTempComments(memHit);
       setComments(mergeWithPending(cacheKey, clean));
       setLoading(false);
@@ -1177,10 +1178,7 @@ const CommentsDrawer = ({
       return;
     }
 
-    if (
-      Array.isArray(fallbackInit) &&
-      (fallbackInit.length > 0 || initialTotalRef.current === 0)
-    ) {
+    if (Array.isArray(fallbackInit) && fallbackInit.length > 0) {
       const valid = stripTempComments(fallbackInit);
       setMemoryCache(cacheKey, valid);
       setComments(mergeWithPending(cacheKey, valid));
@@ -1196,7 +1194,7 @@ const CommentsDrawer = ({
       return;
     }
 
-    // Check AsyncStorage (accepts even empty [] as valid cached state) before showing shimmer
+    // Check AsyncStorage before showing shimmer; ignore stale empty [] if count > 0
     let cancelled = false;
     setLoading(true);
     AsyncStorage.getItem(`${COMMENTS_STORAGE_PREFIX}${cacheKey}`)
@@ -1206,7 +1204,7 @@ const CommentsDrawer = ({
         if (raw) {
           try {
             const parsed = JSON.parse(raw);
-            if (Array.isArray(parsed)) {
+            if (Array.isArray(parsed) && (!expectedNonEmpty || parsed.length > 0)) {
               const valid = stripTempComments(parsed);
               setMemoryCache(cacheKey, valid);
               setComments(mergeWithPending(cacheKey, valid));

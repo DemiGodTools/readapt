@@ -41,9 +41,9 @@ import { RootStackParamList } from "../../components/nav/MainNavigation";
 import { ISeries } from "../../types/Series";
 
 const { width, height: SCREEN_HEIGHT } = Dimensions.get("window");
-const HORIZONTAL_PADDING = 14;
-const ITEM_GAP = 10;
-const CARD_WIDTH = Math.floor((width - HORIZONTAL_PADDING * 2 - ITEM_GAP * 2) / 3);
+const HORIZONTAL_PADDING = 16;
+const ITEM_GAP = 12;
+const CARD_WIDTH = Math.floor((width - HORIZONTAL_PADDING * 2 - ITEM_GAP) / 2);
 
 // --- Icons ---
 const BackIcon = memo(() => (
@@ -256,6 +256,7 @@ export default function AllSeries() {
   const panGesture = useMemo(
     () =>
       Gesture.Pan()
+        .activeOffsetY(10)
         .onStart(() => {
           startY.value = translateY.value;
         })
@@ -327,7 +328,7 @@ export default function AllSeries() {
   const hasActiveFilter = sortBy !== "relevance" || typeFilter !== "all";
 
   const renderCard = useCallback(
-    ({ item }: { item: ISeries }) => {
+    ({ item, index }: { item: ISeries; index: number }) => {
       const firstChapter = item.chapters?.find(
         (ch: any) => ch?.contentModel === "Chapter"
       );
@@ -338,7 +339,12 @@ export default function AllSeries() {
       const unitCount = getSeriesUnitCount(item);
 
       return (
-        <View style={{ width: CARD_WIDTH }}>
+        <View
+          style={{
+            width: CARD_WIDTH,
+            marginLeft: index % 2 === 1 ? ITEM_GAP : 0,
+          }}
+        >
           <SeriesCard
             id={item._id}
             title={item.title}
@@ -431,7 +437,8 @@ export default function AllSeries() {
           data={filteredAndSortedSeries}
           keyExtractor={(item: any, index: number) => String(item?._id ?? index)}
           renderItem={renderCard}
-          numColumns={3}
+          numColumns={2}
+          ItemSeparatorComponent={() => <View style={{ height: 18 }} />}
           contentContainerStyle={[
             styles.listContent,
             { paddingBottom: Math.max(insets.bottom + 32, 40) },
@@ -465,14 +472,14 @@ export default function AllSeries() {
           </Animated.View>
 
           {/* Draggable Panel */}
-          <Animated.View
-            style={[
-              styles.sheetPanel,
-              panelAnimatedStyle,
-              { paddingBottom: Math.max(insets.bottom + 16, 24) },
-            ]}
-          >
-            <GestureDetector gesture={panGesture}>
+          <GestureDetector gesture={panGesture}>
+            <Animated.View
+              style={[
+                styles.sheetPanel,
+                panelAnimatedStyle,
+                { paddingBottom: Math.max(insets.bottom + 16, 24) },
+              ]}
+            >
               <View style={styles.sheetHandleArea}>
                 <View style={styles.sheetHandle} />
                 <View style={styles.sheetHeader}>
@@ -484,7 +491,6 @@ export default function AllSeries() {
                   )}
                 </View>
               </View>
-            </GestureDetector>
 
             <View style={styles.sheetContent}>
               {/* SECTION 1: SORT BY */}
@@ -543,7 +549,8 @@ export default function AllSeries() {
                 </Text>
               </Pressable>
             </View>
-          </Animated.View>
+            </Animated.View>
+          </GestureDetector>
         </GestureHandlerRootView>
       </Modal>
     </View>
@@ -577,7 +584,7 @@ const Chip = memo(({ label, active, onPress }: ChipProps) => (
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: "#05020B",
+    backgroundColor: pallete.bgmain,
   },
 
   // Header matching Trending Now
@@ -587,9 +594,9 @@ const styles = StyleSheet.create({
     justifyContent: "space-between",
     paddingHorizontal: 20,
     paddingBottom: 16,
-    backgroundColor: "#05020B",
+    backgroundColor: pallete.bgmain,
     borderBottomWidth: 1,
-    borderBottomColor: "rgba(255, 255, 255, 0.05)",
+    borderBottomColor: "rgba(255, 255, 255, 0.06)",
   },
   backButton: {
     width: 40,
@@ -719,11 +726,11 @@ const styles = StyleSheet.create({
     bottom: 0,
     left: 0,
     right: 0,
-    backgroundColor: "#0D071A",
+    backgroundColor: "#111625",
     borderTopLeftRadius: 24,
     borderTopRightRadius: 24,
     borderTopWidth: 1,
-    borderTopColor: "rgba(255, 255, 255, 0.12)",
+    borderTopColor: "rgba(255, 255, 255, 0.1)",
     paddingBottom: Platform.OS === "ios" ? 36 : 24,
   },
   sheetHandleArea: {

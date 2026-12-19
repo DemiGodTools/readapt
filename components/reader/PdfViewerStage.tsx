@@ -240,7 +240,8 @@ export const PdfViewerStage = memo(
     const { width: windowWidth } = useWindowDimensions();
     const isLowRam =
       lowMemoryMode || (deviceRamMb !== null ? deviceRamMb < 3600 : IS_LOW_END_DEVICE);
-    const maxScaleTuned = lowMemoryMode ? 1.6 : isLowRam ? 2.2 : 3.0;
+    const isHighRam = !lowMemoryMode && deviceRamMb !== null && deviceRamMb >= 5500;
+    const maxScaleTuned = lowMemoryMode ? 2.2 : isLowRam ? 3.0 : isHighRam ? 6.0 : 4.5;
     const antialiasingTuned = !isLowRam && !lowMemoryMode;
     const [isZoomed, setIsZoomed] = useState(false);
     const [isPageReady, setIsPageReady] = useState(false);
@@ -295,6 +296,7 @@ export const PdfViewerStage = memo(
 
     return (
       <Animated.View
+        renderToHardwareTextureAndroid={true}
         pointerEvents={
           disableOuterTouches ? "none" : isLocked ? "box-none" : "auto"
         }
@@ -317,6 +319,7 @@ export const PdfViewerStage = memo(
             {
               width: windowWidth,
               borderRadius: isLocked ? CARD_RADIUS : 0,
+              borderWidth: isLocked ? 1 : 0,
               height: fullHeight,
               backgroundColor: currentBgColor,
               borderColor: currentBorderColor,

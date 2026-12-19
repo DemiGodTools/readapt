@@ -7,6 +7,7 @@ import { logAnalyticsBreadcrumb, trackEvent } from "../../lib/analytics";
 import { getSingleDownloaded, getSingleDownloadedSync } from "../../lib/downloadManager";
 import { LikeManager } from "../../lib/likeManager";
 import {
+  getChapterStats,
   resolveCommentsCount,
   resolveQnaCommentsCount,
   updateChapterStats,
@@ -135,8 +136,22 @@ export const usePdfDocumentLoader = ({
     }
     if (base && activeChapterId) {
       const entry = LikeManager.get(activeChapterId);
-      if (entry) {
-        return { ...base, likes: entry.count, isLiked: entry.liked };
+      const stats = getChapterStats(activeChapterId);
+      if (entry || stats) {
+        return {
+          ...base,
+          ...(stats?.commentsCount !== undefined
+            ? { commentsCount: stats.commentsCount }
+            : {}),
+          ...(stats?.qnaCommentsCount !== undefined
+            ? { qnaCommentsCount: stats.qnaCommentsCount }
+            : {}),
+          ...(entry
+            ? { likes: entry.count, isLiked: entry.liked }
+            : stats?.likes !== undefined
+            ? { likes: stats.likes, isLiked: Boolean(stats.liked) }
+            : {}),
+        };
       }
     }
     return base;
@@ -173,6 +188,8 @@ export const usePdfDocumentLoader = ({
   const loadStartAtRef = useRef<number>(Date.now());
   const ttfpLoggedRef = useRef<boolean>(false);
 
+  // Re-enabled with 512 KB chunks, domain-agnostic cache keys, linearized tail-skip,
+  // foreground priority, connection cleanup, and cache-first on Chunk 0.
   const canUseNativeHttpStreaming =
     Platform.OS === "android" && Number(Platform.Version) >= 26;
 
@@ -388,8 +405,9 @@ export const usePdfDocumentLoader = ({
 
       if (!isConnected) return;
 
-      // Phase 2: Refresh metadata after navigation transitions settle
-      InteractionManager.runAfterInteractions(async () => {
+      // Phase 2: Refresh metadata. If we have NO local PDF mounted yet (e.g., opened from Liked Content
+      // or a card missing streamUrl/media), run immediately instead of waiting for InteractionManager.
+      const runPhase2 = async () => {
         if (cancelToken.current || signal?.aborted) return;
         try {
           setIsQnaLoading(true);
@@ -594,7 +612,15 @@ export const usePdfDocumentLoader = ({
         } finally {
           if (!cancelToken.current) setIsQnaLoading(false);
         }
-      });
+      };
+
+      if (!mountedLocalUri && !pdfPathRef.current) {
+        void runPhase2();
+      } else {
+        InteractionManager.runAfterInteractions(() => {
+          void runPhase2();
+        });
+      }
     },
     [
       isConnected,

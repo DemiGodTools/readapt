@@ -49,7 +49,7 @@ export async function setupNotifeeChannels() {
       name: "General Notifications",
       importance: AndroidImportance.HIGH,
       vibration: true,
-      vibrationPattern: [0, 250, 250, 250],
+      vibrationPattern: [250, 250, 250, 250],
       lights: true,
       lightColor: "#00D2B4",
       sound: "default",
@@ -60,7 +60,7 @@ export async function setupNotifeeChannels() {
       name: "Urgent & Ongoing Alerts",
       importance: AndroidImportance.HIGH,
       vibration: true,
-      vibrationPattern: [0, 250, 250, 250],
+      vibrationPattern: [250, 250, 250, 250],
       lights: true,
       lightColor: "#FF5252",
       sound: "default",
@@ -72,7 +72,7 @@ export async function setupNotifeeChannels() {
       name: "Countdowns & Launches",
       importance: AndroidImportance.HIGH,
       vibration: true,
-      vibrationPattern: [0, 250, 250, 250],
+      vibrationPattern: [250, 250, 250, 250],
       lights: true,
       lightColor: "#6366F1",
       sound: "default",
@@ -207,7 +207,7 @@ export async function registerForPushNotificationsAsync(): Promise<string | null
       await Notifications.setNotificationChannelAsync("default", {
         name: "General Notifications",
         importance: Notifications.AndroidImportance.MAX,
-        vibrationPattern: [0, 250, 250, 250],
+        vibrationPattern: [250, 250, 250, 250],
         lightColor: "#00D2B4",
         sound: "default",
       });
@@ -215,7 +215,7 @@ export async function registerForPushNotificationsAsync(): Promise<string | null
       await Notifications.setNotificationChannelAsync("sticky_alerts", {
         name: "Urgent & Ongoing Alerts",
         importance: Notifications.AndroidImportance.MAX,
-        vibrationPattern: [0, 250, 250, 250],
+        vibrationPattern: [250, 250, 250, 250],
         lightColor: "#FF5252",
         sound: "default",
         lockscreenVisibility: Notifications.AndroidNotificationVisibility.PUBLIC,
@@ -224,7 +224,7 @@ export async function registerForPushNotificationsAsync(): Promise<string | null
       await Notifications.setNotificationChannelAsync("countdown_channel", {
         name: "Countdowns & Launches",
         importance: Notifications.AndroidImportance.MAX,
-        vibrationPattern: [0, 250, 250, 250],
+        vibrationPattern: [250, 250, 250, 250],
         lightColor: "#6366F1",
         sound: "default",
         lockscreenVisibility: Notifications.AndroidNotificationVisibility.PUBLIC,
