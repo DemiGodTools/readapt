@@ -556,7 +556,7 @@ const BottomScrubberBar = memo(
 
 interface ReaderControlOverlaysProps {
   showFullscreenControls: boolean;
-  overlayControlsOpacity: Animated.AnimatedInterpolation<string | number>;
+  overlayControlsOpacity: number | Animated.Value | Animated.AnimatedInterpolation<string | number>;
   canvasTheme: CanvasTheme;
   dimOpacityShared: SharedValue<number>;
   onCommitDimOpacity: (val: number) => void;

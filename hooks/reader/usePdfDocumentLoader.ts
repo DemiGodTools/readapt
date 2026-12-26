@@ -2,7 +2,7 @@ import { useState, useRef, useCallback, useEffect } from "react";
 import { InteractionManager, Platform } from "react-native";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as FileSystem from "expo-file-system/legacy";
-import { api } from "../../lib/api";
+import { api, ROOT_API_BASE } from "../../lib/api";
 import { logAnalyticsBreadcrumb, trackEvent } from "../../lib/analytics";
 import { getSingleDownloaded, getSingleDownloadedSync } from "../../lib/downloadManager";
 import { LikeManager } from "../../lib/likeManager";
@@ -14,6 +14,7 @@ import {
 } from "../../lib/chapterStats";
 import { getRecentReads, saveRecentReads } from "../../lib/userStorage";
 import {
+  DownloadProgressInfo,
   normalizeMediaUrl,
   PdfCacheManager,
   purgeLegacyDocumentPdfCaches,
@@ -56,6 +57,15 @@ const isSignedUrlExpired = (url?: string | null): boolean => {
   if (!Number.isFinite(expMs)) return false;
   // Treat URL as expired 60 seconds early to avoid mid-request 403s
   return Date.now() + 60_000 >= expMs;
+};
+
+const isSameApiOrigin = (url?: string | null): boolean => {
+  if (!url) return false;
+  try {
+    return new URL(url).origin === new URL(ROOT_API_BASE).origin;
+  } catch {
+    return false;
+  }
 };
 
 const pickBestRemotePdfUrl = (
@@ -183,6 +193,7 @@ export const usePdfDocumentLoader = ({
   const [isQnaLoading, setIsQnaLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [downloadPercent, setDownloadPercent] = useState<number>(0);
+  const [downloadStatusText, setDownloadStatusText] = useState<string | null>(null);
   const [deviceRamMb, setDeviceRamMb] = useState<number | null>(null);
   const [lowMemoryMode, setLowMemoryMode] = useState<boolean>(false);
   const loadStartAtRef = useRef<number>(Date.now());
@@ -237,16 +248,31 @@ export const usePdfDocumentLoader = ({
       signal?: AbortSignal
     ): Promise<string | null> => {
       const headers: Record<string, string> = {};
-      if (accessToken) {
+      // Only attach auth header to our own API origin; third-party signed CDN URLs reject/bypass cache with Authorization
+      if (accessToken && isSameApiOrigin(remoteUrl)) {
         headers.Authorization = `Bearer ${accessToken}`;
       }
 
       const uri = await PdfCacheManager.cacheRemotePdf(targetId, remoteUrl, {
         signal,
         headers: Object.keys(headers).length > 0 ? headers : undefined,
-        onProgress: (ratio) => {
+        onProgress: (ratio, info?: DownloadProgressInfo) => {
           if (!isCancelledRef.current && !signal?.aborted) {
-            setDownloadPercent(Math.round(ratio * 100));
+            const pct = ratio < 0 ? -1 : Math.round(ratio * 100);
+            setDownloadPercent(pct);
+            if (info && info.bytesWritten > 0) {
+              const mbDone = (info.bytesWritten / (1024 * 1024)).toFixed(1);
+              if (info.totalBytes > 0 && pct >= 0 && pct < 100) {
+                const mbTotal = (info.totalBytes / (1024 * 1024)).toFixed(1);
+                setDownloadStatusText(`Preparing document... ${pct}% (${mbDone}/${mbTotal} MB)`);
+              } else if (pct < 0) {
+                setDownloadStatusText(`Downloading... ${mbDone} MB`);
+              } else {
+                setDownloadStatusText(null);
+              }
+            } else {
+              setDownloadStatusText(null);
+            }
           }
         },
       });
@@ -350,7 +376,7 @@ export const usePdfDocumentLoader = ({
           }
         }
 
-        // 3. Stream/download into bounded cache if not yet mounted
+        // 3. Stream/download into persistent bounded cache if not yet mounted
         const initialMedia = pickBestRemotePdfUrl(
           initialBookParam?.streamUrl || initialBookParam?.content?.streamUrl,
           initialBookParam?.media || initialBookParam?.content?.media
@@ -384,6 +410,26 @@ export const usePdfDocumentLoader = ({
           } else {
             setLoadError("You are offline and this chapter is not downloaded.");
           }
+        } else if (!mountedLocalUri && !targetUrlToFetch && isConnected) {
+          // Fast-path signed URL refresh: don't wait for heavy populated /chapter/:id to start downloading bytes
+          void api
+            .get(`/chapter/${targetId}/stream`, { signal })
+            .then((streamRes) => {
+              if (cancelToken.current || signal?.aborted || pdfPathRef.current) return;
+              const freshStreamUrl = pickBestRemotePdfUrl(
+                streamRes?.data?.streamUrl,
+                streamRes?.data?.media
+              );
+              if (freshStreamUrl && !freshStreamUrl.startsWith("file://")) {
+                void downloadAndMountPdf(
+                  targetId,
+                  freshStreamUrl,
+                  cancelToken,
+                  signal
+                );
+              }
+            })
+            .catch(() => {});
         }
 
         if (!isConnected) {
@@ -656,6 +702,7 @@ export const usePdfDocumentLoader = ({
     setLowMemoryMode(false);
     setPdfPathSynced(initialUri);
     setDownloadPercent(0);
+    setDownloadStatusText(null);
     setLoadError(null);
     setSeriesData(null);
     const initialValidQs = extractValidQuestions(initialBookParam?.questions);
@@ -796,6 +843,7 @@ export const usePdfDocumentLoader = ({
     isQnaLoading,
     loadError,
     downloadPercent,
+    downloadStatusText,
     deviceRamMb,
     setDeviceRamMb,
     lowMemoryMode,

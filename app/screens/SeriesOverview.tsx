@@ -12,8 +12,7 @@ import {
   StyleSheet,
   TouchableOpacity,
   Pressable,
-  ScrollView,
-  FlatList,
+  Image,
   Dimensions,
   Platform,
   Vibration,
@@ -59,31 +58,37 @@ import { useUser } from "../../hooks/useUser";
 import { useToast } from "../../hooks/useToast";
 import { useNetworkStatus } from "../../hooks/useNetwork";
 import { canUserAccessChapter } from "../../lib/entitlements";
+import {
+  isMostJoinedSeries,
+  updateMostJoinedWithSingle,
+} from "../../lib/mostJoinedSeries";
 import { RootStackParamList } from "../../components/nav/MainNavigation";
 import { ISeries } from "../../types/Series";
 import ContentCard from "../../components/props/ContentCard";
+import MostJoinedBadge from "../../components/props/MostJoinedBadge";
 import Offline from "../../components/state/Offline";
 
-const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get("window");
+const { height: SCREEN_HEIGHT } = Dimensions.get("window");
 const MEMBERS_SHEET_HEIGHT = Math.round(SCREEN_HEIGHT * 0.72);
 const COMPLETED_QNA_KEY_PREFIX = "@completed_qna_chapters_";
-const GUTTER = 18;
+const GUTTER = 16;
 
-// Unified Matte Dark Surface Tokens
+// Clean Matte Dark Surface Tokens
 const SURFACE_BG = pallete.bgmain;
-const SURFACE_CARD = "#131722";
+const SURFACE_CARD = "#121620";
 const SURFACE_SHEET = "#0D1316";
+const SURFACE_ICON_BTN = "rgba(18, 22, 32, 0.82)";
 const SURFACE_SUBTLE = "rgba(255, 255, 255, 0.05)";
 const BORDER_SUBTLE = "rgba(255, 255, 255, 0.08)";
 const BORDER_HAIRLINE = "rgba(255, 255, 255, 0.06)";
 
 // --- Memoized SVG Icons ---
 const BackIcon = memo(() => (
-  <Svg width={21} height={21} viewBox="0 0 24 24" fill="none">
+  <Svg width={20} height={20} viewBox="0 0 24 24" fill="none">
     <Path
       d="M19 12H5M5 12L12 19M5 12L12 5"
       stroke="#ffffff"
-      strokeWidth={2}
+      strokeWidth={2.1}
       strokeLinecap="round"
       strokeLinejoin="round"
     />
@@ -91,7 +96,7 @@ const BackIcon = memo(() => (
 ));
 
 const ShareIcon = memo(() => (
-  <Svg width={19} height={19} viewBox="0 0 24 24" fill="none">
+  <Svg width={18} height={18} viewBox="0 0 24 24" fill="none">
     <Path
       d="M4 12V20C4 20.5304 4.21071 21.0391 4.58579 21.4142C4.96086 21.7893 5.46957 22 6 22H18C18.5304 22 19.0391 21.7893 19.4142 21.4142C19.7893 21.0391 20 20.5304 20 20V12"
       stroke="#ffffff"
@@ -120,7 +125,7 @@ const ShareIcon = memo(() => (
 ));
 
 const ExitDoorIcon = memo(() => (
-  <Svg width={19} height={19} viewBox="0 0 24 24" fill="none">
+  <Svg width={18} height={18} viewBox="0 0 24 24" fill="none">
     <Path
       d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"
       stroke="#f87171"
@@ -149,7 +154,7 @@ const ExitDoorIcon = memo(() => (
 ));
 
 const BookIcon = memo(({ color = "#94a3b8" }: { color?: string }) => (
-  <Svg width={14} height={14} viewBox="0 0 24 24" fill="none">
+  <Svg width={13.5} height={13.5} viewBox="0 0 24 24" fill="none">
     <Path
       d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"
       stroke={color}
@@ -168,7 +173,7 @@ const BookIcon = memo(({ color = "#94a3b8" }: { color?: string }) => (
 ));
 
 const UsersIcon = memo(({ color = "#94a3b8" }: { color?: string }) => (
-  <Svg width={14} height={14} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth={2}>
+  <Svg width={13.5} height={13.5} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth={2}>
     <Path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
     <Circle cx="9" cy="7" r="4" />
     <Path d="M23 21v-2a4 4 0 0 0-3-3.87" />
@@ -176,10 +181,10 @@ const UsersIcon = memo(({ color = "#94a3b8" }: { color?: string }) => (
   </Svg>
 ));
 
-const LockSmallIcon = memo(() => (
+const LockSmallIcon = memo(({ color = "#cbd5e1" }: { color?: string }) => (
   <Svg width={15} height={15} viewBox="0 0 24 24" fill="none">
-    <Rect x="3" y="11" width="18" height="11" rx="2" ry="2" stroke="#94a3b8" strokeWidth={2} />
-    <Path d="M7 11V7a5 5 0 0 1 10 0v4" stroke="#94a3b8" strokeWidth={2} strokeLinecap="round" />
+    <Rect x="3" y="11" width="18" height="11" rx="2" ry="2" stroke={color} strokeWidth={2} />
+    <Path d="M7 11V7a5 5 0 0 1 10 0v4" stroke={color} strokeWidth={2} strokeLinecap="round" />
   </Svg>
 ));
 
@@ -252,9 +257,9 @@ const getInitials = (name?: string): string => {
   return parts[0].charAt(0).toUpperCase();
 };
 
-const getOptimizedThumb = (url?: string, width = 800, height = 500): string => {
+const getOptimizedThumb = (url?: string, width = 960, height = 540): string => {
   if (!url) {
-    return "https://images.unsplash.com/photo-1544716278-ca5e3f4abd8c?q=80&w=800&auto=format&fit=crop";
+    return "https://images.unsplash.com/photo-1544716278-ca5e3f4abd8c?q=80&w=960&auto=format&fit=crop";
   }
   if (url.includes("cloudinary.com") && url.includes("/upload/")) {
     return url.replace("/upload/", `/upload/c_fill,w_${width},h_${height},q_auto,f_auto/`);
@@ -403,6 +408,28 @@ export default function SeriesOverview() {
   const [completedChapterIds, setCompletedChapterIds] = useState<string[]>([]);
   const [recommendedBook, setRecommendedBook] = useState<any>(null);
   const [loadingRecommendedBook, setLoadingRecommendedBook] = useState<boolean>(false);
+
+  // Scroll-linked subtle header backdrop tint
+  const mainScrollY = useSharedValue(0);
+  const mainScrollHandler = useAnimatedScrollHandler({
+    onScroll: (event) => {
+      "worklet";
+      mainScrollY.value = event.contentOffset.y;
+    },
+  });
+
+  const headerBackdropStyle = useAnimatedStyle(() => ({
+    opacity: interpolate(mainScrollY.value, [0, 90], [0, 1], Extrapolation.CLAMP),
+  }));
+
+  const headerCompactTitleStyle = useAnimatedStyle(() => ({
+    opacity: interpolate(mainScrollY.value, [110, 190], [0, 1], Extrapolation.CLAMP),
+    transform: [
+      {
+        translateY: interpolate(mainScrollY.value, [110, 190], [6, 0], Extrapolation.CLAMP),
+      },
+    ],
+  }));
 
   // Tabs: 'chapters' | 'about'
   const [activeTab, setActiveTab] = useState<"chapters" | "about">(() => {
@@ -982,7 +1009,7 @@ export default function SeriesOverview() {
   ]);
 
   // =========================================================================
-  // BOTTOM SHEETS (Smooth Non-Bouncy Timing + Linked Backdrop Fade + Guards)
+  // BOTTOM SHEETS
   // =========================================================================
   const openSwitchSheet = useCallback(() => {
     setIsSwitchSheetVisible(true);
@@ -1131,7 +1158,6 @@ export default function SeriesOverview() {
           setMembersTotalCount(srvTotal);
         }
         membersFetchedAtRef.current = { seriesId: targetId, ts: Date.now() };
-        // Warm first 5 avatars immediately, then next 5 in background
         const firstFive = rows.slice(0, 5).map((r: any) => r?.imageSm || r?.image);
         const nextFive = rows.slice(5, 10).map((r: any) => r?.imageSm || r?.image);
         prefetchImages(firstFive).catch(() => {});
@@ -1155,6 +1181,13 @@ export default function SeriesOverview() {
       }
     );
   }, [membersSheetY]);
+
+  // Ensure members sheet is always closed if user is not joined
+  useEffect(() => {
+    if (!isJoined && isMembersSheetVisible) {
+      setIsMembersSheetVisible(false);
+    }
+  }, [isJoined, isMembersSheetVisible]);
 
   const membersScrollHandler = useAnimatedScrollHandler({
     onScroll: (event) => {
@@ -1526,6 +1559,8 @@ export default function SeriesOverview() {
     getCleanAuthToken,
     showToast,
     reload,
+    currentTrack,
+    removeAllTracks,
   ]);
 
   // Start Chapter Handler (with rapid-tap cooldown guard)
@@ -1591,7 +1626,7 @@ export default function SeriesOverview() {
     [user, showToast, seriesData?._id, seriesData?.type, currentSeriesId, navigation]
   );
 
-  // Share Handler (with in-flight lock to prevent duplicate Android share dialogs)
+  // Share Handler
   const handleShare = useCallback(async () => {
     if (isSharingRef.current) return;
     isSharingRef.current = true;
@@ -1608,7 +1643,7 @@ export default function SeriesOverview() {
     }
   }, [seriesData?.title]);
 
-  // Top 10 Joined Members list (prefers /members API response, falls back to seriesData.joinedBy)
+  // Top 10 Joined Members list
   const flatMembersData = useMemo<MemberListItem[]>(() => {
     const rawJoined = membersSheetData ?? seriesData?.joinedBy ?? [];
     const others: MemberListItem[] = [];
@@ -1655,7 +1690,6 @@ export default function SeriesOverview() {
 
   const memberKeyExtractor = useCallback((item: MemberListItem) => item.id, []);
 
-  // Total count of joined learners
   const totalJoinedCount = useMemo(() => {
     const serverCount = Number((seriesData as any)?.joinedCount) || 0;
     const rawJoined = seriesData?.joinedBy;
@@ -1674,6 +1708,23 @@ export default function SeriesOverview() {
     return Math.max(serverCount, isJoined ? 1 : 0);
   }, [(seriesData as any)?.joinedCount, seriesData?.joinedBy, isJoined, user?._id]);
 
+  // Keep global most-joined cache in sync when this series' count changes (zero extra DB calls)
+  useEffect(() => {
+    const sid = seriesData?._id || currentSeriesId;
+    if (sid && totalJoinedCount > 0) {
+      updateMostJoinedWithSingle(String(sid), totalJoinedCount);
+    }
+  }, [seriesData?._id, currentSeriesId, totalJoinedCount]);
+
+  const isMostJoined = useMemo(
+    () =>
+      isMostJoinedSeries(
+        String(seriesData?._id || currentSeriesId || ""),
+        (seriesData as any)?.isMostJoined
+      ),
+    [seriesData?._id, currentSeriesId, (seriesData as any)?.isMostJoined, totalJoinedCount]
+  );
+
   const visibleMembersData = useMemo(
     () => (membersExpanded ? flatMembersData : flatMembersData.slice(0, 5)),
     [flatMembersData, membersExpanded]
@@ -1691,6 +1742,10 @@ export default function SeriesOverview() {
     [membersSheetTotalCount, visibleMembersData.length]
   );
 
+  const rawCover = seriesData?.cover || route.params?.cover;
+  const coverUri = isRenderableUrl(rawCover) ? rawCover : null;
+  const ambientBackdropUri = coverUri;
+
   if (!seriesData && !isConnected) {
     return (
       <View style={[styles.body, { paddingTop: insets.top + 60, alignItems: "center" }]}>
@@ -1702,6 +1757,28 @@ export default function SeriesOverview() {
   if (loading && !seriesData) {
     return (
       <View style={[styles.body, styles.centerState]}>
+        {ambientBackdropUri && (
+          <View pointerEvents="none" style={styles.ambientBackdropWrap}>
+            <CachedImage
+              uri={ambientBackdropUri}
+              style={styles.ambientBackdropImage}
+              blurRadius={Platform.OS === "ios" ? 36 : 22}
+              priority="high"
+              transition={0}
+              showInitial={false}
+              placeholder={<View />}
+            />
+            <LinearGradient
+              colors={[
+                "rgba(9, 11, 16, 0.36)",
+                "rgba(9, 11, 16, 0.78)",
+                SURFACE_BG,
+              ]}
+              locations={[0, 0.58, 1]}
+              style={StyleSheet.absoluteFillObject}
+            />
+          </View>
+        )}
         <ActivityIndicator size="large" color={accentColor} />
       </View>
     );
@@ -1746,29 +1823,70 @@ export default function SeriesOverview() {
     (completeChapters / Math.max(1, totalChapters)) * 100
   );
 
+  const topHeaderHeight = Math.max(insets.top + 8, 22) + 46;
+
   return (
     <GestureHandlerRootView style={styles.body}>
       {/* ============================================================ */}
-      {/* TOP HEADER NAVIGATION                                         */}
+      {/* AMBIENT BLURRED BACKDROP (Instant from expo-image cache)     */}
       {/* ============================================================ */}
-      <View style={[styles.topHeader, { paddingTop: Math.max(insets.top + 6, 20) }]}>
+      {ambientBackdropUri && (
+        <View pointerEvents="none" style={styles.ambientBackdropWrap}>
+          <CachedImage
+            uri={ambientBackdropUri}
+            style={styles.ambientBackdropImage}
+            blurRadius={Platform.OS === "ios" ? 36 : 22}
+            priority="high"
+            transition={100}
+            showInitial={false}
+            placeholder={null}
+          />
+          <LinearGradient
+            colors={[
+              "rgba(9, 11, 16, 0.36)",
+              "rgba(9, 11, 16, 0.78)",
+              SURFACE_BG,
+            ]}
+            locations={[0, 0.58, 1]}
+            style={StyleSheet.absoluteFillObject}
+          />
+        </View>
+      )}
+
+      {/* ============================================================ */}
+      {/* FLOATING TRANSLUCENT TOP HEADER                              */}
+      {/* ============================================================ */}
+      <View
+        style={[
+          styles.topHeader,
+          { paddingTop: Math.max(insets.top + 8, 22) },
+        ]}
+      >
+        <Animated.View
+          pointerEvents="none"
+          style={[styles.topHeaderScrollBg, headerBackdropStyle]}
+        />
+
         <TouchableOpacity
           style={styles.headerIconBtn}
-          activeOpacity={0.65}
+          activeOpacity={0.7}
           onPress={() => navigation.goBack()}
           hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
         >
           <BackIcon />
         </TouchableOpacity>
 
-        <Text style={styles.headerTitleText}>
-          {isFramework ? "Framework Series" : "Series"}
-        </Text>
+        <Animated.Text
+          style={[styles.headerCompactTitle, headerCompactTitleStyle]}
+          numberOfLines={1}
+        >
+          {seriesData?.title || (isFramework ? "Framework Series" : "Series")}
+        </Animated.Text>
 
         <View style={styles.headerRightActions}>
           <TouchableOpacity
             style={styles.headerIconBtn}
-            activeOpacity={0.65}
+            activeOpacity={0.7}
             onPress={handleShare}
             hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
           >
@@ -1777,8 +1895,8 @@ export default function SeriesOverview() {
 
           {isJoined && (
             <TouchableOpacity
-              style={styles.headerIconBtn}
-              activeOpacity={0.65}
+              style={[styles.headerIconBtn, styles.headerIconBtnDanger]}
+              activeOpacity={0.7}
               onPress={openExitSheet}
               hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
             >
@@ -1791,87 +1909,116 @@ export default function SeriesOverview() {
       {/* ============================================================ */}
       {/* SCROLLABLE MAIN CONTENT BODY                                 */}
       {/* ============================================================ */}
-      <ScrollView
+      <Animated.ScrollView
         showsVerticalScrollIndicator={false}
         overScrollMode="never"
+        scrollEventThrottle={16}
+        onScroll={mainScrollHandler}
         contentContainerStyle={[
           styles.scrollContent,
-          { paddingBottom: isJoined ? insets.bottom + 60 : insets.bottom + 104 },
+          {
+            paddingTop: topHeaderHeight + 6,
+            paddingBottom: isJoined ? insets.bottom + 64 : insets.bottom + 116,
+          },
         ]}
       >
-        {/* 1. HERO COVER: Edge-to-edge, smooth fade into unified matte bg */}
-        <View style={styles.heroCoverWrapper}>
-          <CachedImage
-            uri={
-              isRenderableUrl(seriesData?.cover)
-                ? getOptimizedThumb(seriesData?.cover, 800, 500)
-                : null
-            }
-            label={seriesData?.title}
-            style={styles.heroCoverImage}
-            letterSize={110}
-            priority="high"
-          />
-          <LinearGradient
-            colors={["rgba(0, 0, 0, 0.08)", "rgba(9, 11, 16, 0.45)", SURFACE_BG]}
-            locations={[0, 0.52, 1]}
-            style={styles.heroGradientOverlay}
-          />
-
-          <View style={styles.heroFloatingDetails}>
-            <Text style={styles.heroSeriesTitle} numberOfLines={2}>
-              {seriesData?.title}
-            </Text>
-            <Text style={styles.heroAuthorText} numberOfLines={1}>
-              {seriesData?.author || "READAPT"}
-            </Text>
+        {/* 1. UNCROPPED 16:9 HERO COVER CARD */}
+        <View style={styles.heroCardOuter}>
+          <View style={styles.heroCardFrame}>
+            <CachedImage
+              uri={coverUri}
+              label={seriesData?.title}
+              contentFit="cover"
+              style={styles.heroCoverImage}
+              letterSize={64}
+              priority="high"
+            />
           </View>
         </View>
 
-        {/* 2. STATS & BADGE ROW */}
-        <View style={styles.statsRowContainer}>
-          <View style={styles.statsInfoLeft}>
-            <View style={styles.statPill}>
-              <BookIcon color="#94a3b8" />
-              <Text style={styles.statPillText}>
-                {totalChapters} {isFramework ? "Levels" : "Chapters"}
-              </Text>
-            </View>
-
-            <TouchableOpacity
+        {/* 2. TITLE, AUTHOR & CLEAN STATS LAYER */}
+        <View style={styles.detailsHeaderBlock}>
+          <View style={styles.badgeRow}>
+            <View
               style={[
-                styles.statPill,
-                isJoined && {
-                  backgroundColor: `${accentColor}14`,
-                  borderColor: `${accentColor}30`,
-                },
-                !isJoined && styles.joinedBadgeDisabled,
+                styles.typeBadge,
+                isFramework
+                  ? styles.frameworkBlueBadge
+                  : styles.seriesGreenBadge,
               ]}
-              activeOpacity={isJoined ? 0.7 : 1}
-              onPress={isJoined ? openMembersSheet : undefined}
-              disabled={!isJoined}
             >
-              <UsersIcon color={isJoined ? accentColor : "#94a3b8"} />
-              <Text style={[styles.statPillText, isJoined && { color: accentColor }]}>
-                {formatCompactNumber(totalJoinedCount)} joined
+              <Text
+                style={
+                  isFramework
+                    ? styles.frameworkBadgeText
+                    : styles.seriesBadgeText
+                }
+              >
+                {isFramework ? "FRAMEWORK" : "SERIES"}
               </Text>
-            </TouchableOpacity>
+            </View>
+            {isMostJoined && <MostJoinedBadge variant="inline" />}
           </View>
 
-          {isFramework ? (
-            <View style={styles.frameworkBlueBadge}>
-              <Text style={styles.frameworkBadgeText}>Framework</Text>
+          <Text style={styles.seriesTitleText}>{seriesData?.title}</Text>
+          <Text style={styles.seriesAuthorText} numberOfLines={1}>
+            By {seriesData?.author || "READAPT"}
+          </Text>
+
+          {/* Layered Stats Strip */}
+          <View style={styles.statsStrip}>
+            <View style={styles.statItem}>
+              <BookIcon color="#94a3b8" />
+              <Text style={styles.statValueText}>{totalChapters}</Text>
+              <Text style={styles.statLabelText}>
+                {isFramework ? "Levels" : "Chapters"}
+              </Text>
             </View>
-          ) : (
-            <View style={styles.seriesGreenBadge}>
-              <Text style={styles.seriesBadgeText}>Series</Text>
-            </View>
-          )}
+
+            <View style={styles.statDivider} />
+
+            {isJoined ? (
+              <TouchableOpacity
+                style={styles.statItem}
+                activeOpacity={0.7}
+                onPress={openMembersSheet}
+              >
+                <UsersIcon color={accentColor} />
+                <Text style={[styles.statValueText, { color: accentColor }]}>
+                  {formatCompactNumber(totalJoinedCount)}
+                </Text>
+                <Text style={[styles.statLabelText, { color: accentColor }]}>
+                  Joined
+                </Text>
+                <ChevronRightIcon color={accentColor} size={13} />
+              </TouchableOpacity>
+            ) : (
+              <View style={styles.statItem}>
+                <UsersIcon color="#94a3b8" />
+                <Text style={styles.statValueText}>
+                  {formatCompactNumber(totalJoinedCount)}
+                </Text>
+                <Text style={styles.statLabelText}>Joined</Text>
+              </View>
+            )}
+
+            {isJoined && completeChapters > 0 && (
+              <>
+                <View style={styles.statDivider} />
+                <View style={styles.statItem}>
+                  <Text style={[styles.statValueText, { color: accentColor }]}>
+                    {progressPercent}%
+                  </Text>
+                  <Text style={styles.statLabelText}>Done</Text>
+                </View>
+              </>
+            )}
+          </View>
         </View>
 
-        {/* 3. IF NOT JOINED: ABOUT CARD WITH LOCKED NOTICE */}
+        {/* 3. IF NOT JOINED: CLEAN MATTE ABOUT & LOCKED NOTICE */}
         {!isJoined && (
-          <View style={styles.aboutCardContainer}>
+          <View style={styles.aboutCard}>
             <Text style={styles.aboutCardTitle}>
               About This {isFramework ? "Framework" : "Series"}
             </Text>
@@ -1881,10 +2028,12 @@ export default function SeriesOverview() {
 
             <View style={styles.cardDivider} />
 
-            <View style={styles.lockedNoticeBox}>
-              <LockSmallIcon />
+            <View style={styles.lockedRow}>
+              <View style={styles.lockedIconCircle}>
+                <LockSmallIcon color={accentColor} />
+              </View>
               <Text style={styles.lockedNoticeText}>
-                {totalChapters} Locked {isFramework ? "Levels" : "Chapters"}. Join the series to unlock and start learning.
+                {totalChapters} {isFramework ? "levels" : "chapters"} locked — join to unlock and track your progress.
               </Text>
             </View>
           </View>
@@ -2141,23 +2290,23 @@ export default function SeriesOverview() {
             )}
           </>
         )}
-      </ScrollView>
+      </Animated.ScrollView>
 
       {/* ============================================================ */}
-      {/* 5. FIXED BOTTOM JOIN BUTTON (When NOT joined)                */}
+      {/* 5. BOTTOM JOIN BAR (When NOT joined)                         */}
       {/* ============================================================ */}
       {!isJoined && (
         <View
           style={[
-            styles.bottomBarFixed,
-            { paddingBottom: Math.max(insets.bottom + 10, 18) },
+            styles.bottomJoinBar,
+            { paddingBottom: Math.max(insets.bottom + 10, 16) },
           ]}
         >
           <TouchableOpacity
             style={[
               styles.bottomJoinBtn,
               { backgroundColor: isFramework ? "#38bdf8" : "#00d2a0" },
-              isJoiningLoading && { opacity: 0.75 },
+              isJoiningLoading && { opacity: 0.78 },
             ]}
             activeOpacity={0.85}
             disabled={isJoiningLoading}
@@ -2298,9 +2447,9 @@ export default function SeriesOverview() {
       )}
 
       {/* ============================================================ */}
-      {/* 8. JOINED MEMBERS BOTTOM SHEET (Virtualized FlatList)        */}
+      {/* 8. JOINED MEMBERS BOTTOM SHEET (Joined users only)           */}
       {/* ============================================================ */}
-      {isMembersSheetVisible && (
+      {isJoined && isMembersSheetVisible && (
         <View style={StyleSheet.absoluteFillObject} pointerEvents="box-none">
           <Animated.View style={[styles.sheetBackdrop, membersBackdropAnimatedStyle]}>
             <Pressable style={StyleSheet.absoluteFillObject} onPress={closeMembersSheet} />
@@ -2484,29 +2633,64 @@ const styles = StyleSheet.create({
     fontSize: 14,
   },
 
-  // Top Header
+  // Ambient blurred backdrop (top half only)
+  ambientBackdropWrap: {
+    position: "absolute",
+    top: 0,
+    left: 0,
+    right: 0,
+    height: Math.round(SCREEN_HEIGHT * 0.56),
+    overflow: "hidden",
+    zIndex: 0,
+  },
+  ambientBackdropImage: {
+    width: "100%",
+    height: "100%",
+    opacity: 0.42,
+    transform: [{ scale: 1.12 }],
+  },
+
+  // Floating Translucent Top Header
   topHeader: {
+    position: "absolute",
+    top: 0,
+    left: 0,
+    right: 0,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    paddingHorizontal: GUTTER - 2,
+    paddingHorizontal: GUTTER,
     paddingBottom: 10,
+    zIndex: 30,
+  },
+  topHeaderScrollBg: {
+    ...StyleSheet.absoluteFillObject,
     backgroundColor: SURFACE_BG,
-    zIndex: 20,
+    borderBottomWidth: 1,
+    borderBottomColor: BORDER_HAIRLINE,
   },
   headerIconBtn: {
-    width: 38,
-    height: 38,
-    borderRadius: 19,
+    width: 36,
+    height: 36,
+    borderRadius: 18,
     alignItems: "center",
     justifyContent: "center",
-    backgroundColor: "rgba(255, 255, 255, 0.04)",
+    backgroundColor: SURFACE_ICON_BTN,
+    borderWidth: 1,
+    borderColor: BORDER_SUBTLE,
   },
-  headerTitleText: {
-    fontSize: 16.5,
+  headerIconBtnDanger: {
+    borderColor: "rgba(248, 113, 113, 0.28)",
+    backgroundColor: "rgba(32, 16, 20, 0.82)",
+  },
+  headerCompactTitle: {
+    flex: 1,
+    marginHorizontal: 12,
+    fontSize: 15.5,
     fontWeight: "700",
     color: "#ffffff",
-    letterSpacing: 0.15,
+    textAlign: "center",
+    letterSpacing: -0.15,
   },
   headerRightActions: {
     flexDirection: "row",
@@ -2514,174 +2698,193 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   scrollContent: {
-    paddingBottom: 60,
+    paddingBottom: 64,
   },
 
-  // 1. Hero Cover
-  heroCoverWrapper: {
-    width: SCREEN_WIDTH,
-    height: 240,
-    position: "relative",
+  // 1. Uncropped 16:9 Hero Cover Card
+  heroCardOuter: {
+    paddingHorizontal: GUTTER,
+    marginTop: 4,
+  },
+  heroCardFrame: {
+    width: "100%",
+    aspectRatio: 16 / 9,
+    borderRadius: 12,
+    overflow: "hidden",
     backgroundColor: SURFACE_CARD,
+    borderWidth: 1,
+    borderColor: BORDER_SUBTLE,
+    shadowColor: "#000000",
+    shadowOffset: { width: 0, height: 8 },
+    shadowOpacity: 0.35,
+    shadowRadius: 14,
+    elevation: 8,
   },
   heroCoverImage: {
     width: "100%",
     height: "100%",
   },
-  heroGradientOverlay: {
-    ...StyleSheet.absoluteFillObject,
+
+  // 2. Title, Author & Layered Stats Strip
+  detailsHeaderBlock: {
+    paddingHorizontal: GUTTER,
+    marginTop: 14,
   },
-  heroFloatingDetails: {
-    position: "absolute",
-    bottom: 14,
-    left: GUTTER,
-    right: GUTTER,
+  badgeRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 8,
+    marginBottom: 8,
   },
-  heroSeriesTitle: {
-    fontSize: 24,
+  typeBadge: {
+    alignSelf: "flex-start",
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 6,
+    borderWidth: 1,
+  },
+  frameworkBlueBadge: {
+    backgroundColor: "rgba(56, 189, 248, 0.12)",
+    borderColor: "rgba(56, 189, 248, 0.28)",
+  },
+  frameworkBadgeText: {
+    color: "#38bdf8",
+    fontSize: 10,
     fontWeight: "800",
-    color: "#ffffff",
-    lineHeight: 30,
-    letterSpacing: -0.2,
+    letterSpacing: 0.6,
   },
-  heroAuthorText: {
+  seriesGreenBadge: {
+    backgroundColor: "rgba(45, 212, 191, 0.12)",
+    borderColor: "rgba(45, 212, 191, 0.28)",
+  },
+  seriesBadgeText: {
+    color: "#2dd4bf",
+    fontSize: 10,
+    fontWeight: "800",
+    letterSpacing: 0.6,
+  },
+  seriesTitleText: {
+    fontSize: 22,
+    fontWeight: "800",
+    color: "#f8fafc",
+    lineHeight: 28,
+    letterSpacing: -0.3,
+  },
+  seriesAuthorText: {
     fontSize: 13,
     color: "#94a3b8",
     marginTop: 4,
     fontWeight: "500",
-    letterSpacing: 0.2,
+    letterSpacing: 0.1,
   },
-
-  // 2. Stats & Badge Row
-  statsRowContainer: {
+  statsStrip: {
     flexDirection: "row",
     alignItems: "center",
-    justifyContent: "space-between",
-    marginTop: 14,
-    paddingHorizontal: GUTTER,
-  },
-  statsInfoLeft: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-  },
-  statPill: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-    backgroundColor: SURFACE_SUBTLE,
-    borderWidth: 1,
-    borderColor: BORDER_HAIRLINE,
-    paddingHorizontal: 10,
-    paddingVertical: 5.5,
-    borderRadius: 14,
-  },
-  statPillText: {
-    fontSize: 12.5,
-    fontWeight: "600",
-    color: "#94a3b8",
-  },
-  joinedBadgeDisabled: {
-    opacity: 0.85,
-  },
-  frameworkBlueBadge: {
-    backgroundColor: "rgba(56, 189, 248, 0.15)",
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: 8,
-    borderWidth: 1,
-    borderColor: "rgba(56, 189, 248, 0.35)",
-  },
-  frameworkBadgeText: {
-    color: "#38bdf8",
-    fontSize: 11,
-    fontWeight: "700",
-    letterSpacing: 0.3,
-  },
-  seriesGreenBadge: {
-    backgroundColor: "rgba(45, 212, 191, 0.14)",
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: 8,
-    borderWidth: 1,
-    borderColor: "rgba(45, 212, 191, 0.32)",
-  },
-  seriesBadgeText: {
-    color: "#2dd4bf",
-    fontSize: 11,
-    fontWeight: "700",
-    letterSpacing: 0.3,
-  },
-
-  // 3. About Card (When NOT joined)
-  aboutCardContainer: {
     backgroundColor: SURFACE_CARD,
-    borderRadius: 16,
     borderWidth: 1,
     borderColor: BORDER_SUBTLE,
-    padding: 18,
+    borderRadius: 12,
+    paddingVertical: 11,
+    paddingHorizontal: 14,
+    marginTop: 14,
+  },
+  statItem: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 5,
+  },
+  statValueText: {
+    fontSize: 13.5,
+    fontWeight: "700",
+    color: "#f8fafc",
+  },
+  statLabelText: {
+    fontSize: 12,
+    fontWeight: "500",
+    color: "#94a3b8",
+  },
+  statDivider: {
+    width: 1,
+    height: 16,
+    backgroundColor: BORDER_SUBTLE,
+    marginHorizontal: 8,
+  },
+
+  // 3. Clean Matte About & Locked Card (When NOT joined)
+  aboutCard: {
+    backgroundColor: SURFACE_CARD,
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: BORDER_SUBTLE,
+    padding: 16,
     marginHorizontal: GUTTER,
-    marginTop: 16,
+    marginTop: 14,
   },
   aboutCardTitle: {
-    fontSize: 16,
+    fontSize: 15,
     fontWeight: "700",
-    color: "#ffffff",
-    marginBottom: 8,
+    color: "#f8fafc",
+    marginBottom: 6,
   },
   aboutCardDescription: {
-    fontSize: 14,
+    fontSize: 13.5,
     color: "#cbd5e1",
-    lineHeight: 22,
+    lineHeight: 21,
   },
   cardDivider: {
     height: 1,
     backgroundColor: BORDER_HAIRLINE,
-    marginVertical: 16,
+    marginVertical: 13,
   },
-  lockedNoticeBox: {
+  lockedRow: {
     flexDirection: "row",
     alignItems: "center",
+    backgroundColor: SURFACE_SUBTLE,
+    borderRadius: 10,
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+    gap: 10,
+  },
+  lockedIconCircle: {
+    width: 28,
+    height: 28,
+    borderRadius: 14,
+    backgroundColor: "rgba(255, 255, 255, 0.06)",
+    alignItems: "center",
     justifyContent: "center",
-    backgroundColor: "rgba(255, 255, 255, 0.025)",
-    borderWidth: 1,
-    borderStyle: "dashed",
-    borderColor: "rgba(255, 255, 255, 0.14)",
-    borderRadius: 12,
-    paddingVertical: 13,
-    paddingHorizontal: 14,
-    gap: 8,
   },
   lockedNoticeText: {
     flex: 1,
     fontSize: 12.5,
-    color: "#94a3b8",
+    color: "#cbd5e1",
     lineHeight: 18,
-    textAlign: "center",
   },
 
-  // Fixed Bottom Bar & Join Button
-  bottomBarFixed: {
+  // 5. Clean Bottom Join Bar
+  bottomJoinBar: {
     position: "absolute",
     bottom: 0,
     left: 0,
     right: 0,
-    backgroundColor: SURFACE_BG,
     paddingHorizontal: GUTTER,
     paddingTop: 12,
+    backgroundColor: SURFACE_BG,
     borderTopWidth: 1,
     borderTopColor: BORDER_HAIRLINE,
-    zIndex: 30,
+    zIndex: 35,
   },
   bottomJoinBtn: {
-    height: 50,
-    borderRadius: 14,
+    height: 48,
+    borderRadius: 12,
     alignItems: "center",
     justifyContent: "center",
   },
   bottomJoinBtnText: {
     color: "#090c14",
-    fontSize: 15,
+    fontSize: 14.5,
     fontWeight: "700",
     letterSpacing: 0.1,
   },
@@ -2693,10 +2896,10 @@ const styles = StyleSheet.create({
     justifyContent: "space-between",
     backgroundColor: SURFACE_CARD,
     borderRadius: 14,
-    paddingHorizontal: 16,
-    paddingVertical: 14,
+    paddingHorizontal: 15,
+    paddingVertical: 13,
     marginHorizontal: GUTTER,
-    marginTop: 18,
+    marginTop: 14,
     borderWidth: 1,
   },
   freshStartLeft: {
@@ -2720,9 +2923,9 @@ const styles = StyleSheet.create({
   progressCardContainer: {
     backgroundColor: SURFACE_CARD,
     borderRadius: 14,
-    padding: 16,
+    padding: 15,
     marginHorizontal: GUTTER,
-    marginTop: 18,
+    marginTop: 14,
     borderWidth: 1,
   },
   progressTextRow: {
@@ -2857,7 +3060,7 @@ const styles = StyleSheet.create({
     letterSpacing: 0.1,
   },
 
-  // Bottom Sheets (Unified Matte Dark Surface)
+  // Bottom Sheets
   sheetBackdrop: {
     ...StyleSheet.absoluteFillObject,
     backgroundColor: "rgba(0, 0, 0, 0.72)",

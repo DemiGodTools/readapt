@@ -35,6 +35,7 @@ import Animated, {
 import pallete from "../../lib/Colors";
 import { api, ROOT_API_BASE } from "../../lib/api";
 import { fetchFeedShared, invalidateFeedCache } from "../../lib/feedClient";
+import { syncMostJoinedFromList } from "../../lib/mostJoinedSeries";
 import useAuth from "../../hooks/useAuth";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { RootStackParamList } from "../../components/nav/MainNavigation";
@@ -290,6 +291,11 @@ export default function AllSeries() {
     ),
   }));
 
+  const mostJoinedSeriesId = useMemo(
+    () => syncMostJoinedFromList(seriesList, { authoritative: true }),
+    [seriesList]
+  );
+
   // Filtering & Sorting Process
   const filteredAndSortedSeries = useMemo(() => {
     let result = [...seriesList];
@@ -353,11 +359,14 @@ export default function AllSeries() {
             type={item.type}
             chapterCount={unitCount}
             cardWidth={CARD_WIDTH}
+            isMostJoined={Boolean(
+              mostJoinedSeriesId && String(item._id) === mostJoinedSeriesId
+            )}
           />
         </View>
       );
     },
-    []
+    [mostJoinedSeriesId]
   );
 
   const resetFilters = () => {

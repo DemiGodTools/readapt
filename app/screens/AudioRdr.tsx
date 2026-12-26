@@ -102,6 +102,12 @@ import SmoothAudioSlider, {
   triggerTactileHaptic,
 } from "../../components/props/SmoothAudioSlider";
 import PlaybackButtons from "../../components/audio/PlaybackButtons";
+import {
+  DEFAULT_AUDIO_THEME,
+  extractAudioControlTheme,
+  resolveAudioControlTheme,
+  type AudioControlTheme,
+} from "../../lib/coverPalette";
 import ChapterDetailsPanel from "../../components/audio/ChapterDetailsPanel";
 import FullscreenAudioOverlay from "../../components/audio/FullscreenAudioOverlay";
 import ChapterActionBar from "../../components/reader-shared/ChapterActionBar";
@@ -378,6 +384,26 @@ const {
   const activeBookId = getTrackId(book);
   const isCurrentBookTrack = Boolean(activeBookId && currentTrackId === activeBookId);
   const isPlaying = useAudioIsPlaying(activeBookId);
+  const [audioControlTheme, setAudioControlTheme] = useState<AudioControlTheme>(
+    () => resolveAudioControlTheme(book)
+  );
+
+  // Extract cover-based contrasting control theme asynchronously off the audio startup path
+  useEffect(() => {
+    const syncTheme = resolveAudioControlTheme(book);
+    setAudioControlTheme(syncTheme);
+    if (!book?.cover || syncTheme.isDynamic) return;
+
+    let cancelled = false;
+    extractAudioControlTheme(book).then((theme) => {
+      if (!cancelled) {
+        setAudioControlTheme(theme ?? DEFAULT_AUDIO_THEME);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [book?._id, book?.cover, (book as any)?.accentColor, (book as any)?.dominantColor]);
   const liveTrackDuration = useAudioDuration(activeBookId);
   const audioError = useAudioError(activeBookId);
 
@@ -1470,9 +1496,9 @@ const {
                   duration={durationSec}
                   onSeek={seekToSec}
                   disabled={!canSeek}
-                  minimumTrackTintColor="#FFFFFF"
-                  maximumTrackTintColor="rgba(255, 255, 255, 0.24)"
-                  thumbTintColor="#FFFFFF"
+                  minimumTrackTintColor={audioControlTheme.primary}
+                  maximumTrackTintColor={audioControlTheme.trackBg}
+                  thumbTintColor={audioControlTheme.thumb}
                   active={!showFullscreen}
                   toc={book?.toc}
                   seeking={isAudioSeeking}
@@ -1486,6 +1512,7 @@ const {
                 source={book}
                 canSeek={canSeek}
                 initialPositionSec={lastSavedPlayRef.current ?? 0}
+                theme={audioControlTheme}
               />
               {Boolean(audioError) && (
                 <Text

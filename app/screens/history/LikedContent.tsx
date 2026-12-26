@@ -1,5 +1,15 @@
-import React, { useMemo, useState, useEffect, useCallback } from "react";
-import { View, Dimensions, FlatList, StyleSheet, Text, RefreshControl, DeviceEventEmitter } from "react-native";
+import React, { useMemo, useState, useEffect, useCallback, useRef } from "react";
+import {
+  View,
+  Dimensions,
+  FlatList,
+  StyleSheet,
+  Text,
+  RefreshControl,
+  DeviceEventEmitter,
+  ActivityIndicator,
+  Platform,
+} from "react-native";
 import ContentCard from "../../../components/props/ContentCard";
 import { useUser } from "../../../hooks/useUser";
 import pallete from "../../../lib/Colors";
@@ -25,6 +35,38 @@ const CARD_WIDTH = Math.floor(
   (SCREEN_WIDTH - HORIZONTAL_PADDING * 2 - GRID_GAP * (NUM_COLUMNS - 1)) / NUM_COLUMNS
 );
 
+const BATCH_SIZE = 25;
+const FALLBACK_CONCURRENCY = 3;
+const FOCUS_RELOAD_COOLDOWN_MS = 30_000;
+
+/**
+ * Keeps only lightweight card fields in AsyncStorage so 80-90+ liked items
+ * stay small and fast on low-end devices.
+ */
+const slimChapterForCardCache = (ch: any, id: string, likesCount: number) => ({
+  _id: id,
+  title: ch?.title ?? "",
+  author: ch?.author ?? "",
+  cover: ch?.cover ?? ch?.image ?? "",
+  type: ch?.type ?? "pdf",
+  for: ch?.for ?? 0,
+  likes: likesCount,
+  likedAt: ch?.likedAt ?? undefined,
+  createdAt: ch?.createdAt ?? undefined,
+  updatedAt: ch?.updatedAt ?? undefined,
+  series: ch?.series ?? undefined,
+  seriesType: ch?.seriesType ?? undefined,
+  isFramework: Boolean(ch?.isFramework),
+});
+
+const getNumericLikeCount = (rawLikes: any): number | null => {
+  if (Array.isArray(rawLikes)) return rawLikes.length;
+  if (typeof rawLikes === "number" && Number.isFinite(rawLikes)) {
+    return Math.max(0, rawLikes);
+  }
+  return null;
+};
+
 /**
  * Extracts all rich chapter objects from cached feed data (zero network, instant in-memory lookup)
  */
@@ -43,30 +85,53 @@ const extractFeedChapterMap = (rawFeed: string | null): Map<string, any> => {
       }
     };
 
-    // 1. Categories chapters
     if (Array.isArray(parsed.categories)) {
       parsed.categories.forEach((cat: any) => {
         if (Array.isArray(cat?.chapters)) cat.chapters.forEach(registerChapter);
       });
     }
-
-    // 2. Series chapters
     if (Array.isArray(parsed.series)) {
       parsed.series.forEach((s: any) => {
         if (Array.isArray(s?.chapters)) s.chapters.forEach(registerChapter);
       });
     }
-
-    // 3. Standalone books
+    if (Array.isArray(parsed.available)) parsed.available.forEach(registerChapter);
     if (Array.isArray(parsed.standalones)) parsed.standalones.forEach(registerChapter);
-
-    // 4. Continue reading
+    if (Array.isArray(parsed.personalized)) parsed.personalized.forEach(registerChapter);
     if (Array.isArray(parsed.continueReading)) parsed.continueReading.forEach(registerChapter);
-
-    // 5. Trending books
     if (Array.isArray(parsed.trending)) parsed.trending.forEach(registerChapter);
   } catch (_) {}
   return map;
+};
+
+/**
+ * Runs async work over items with a strict concurrency cap to prevent request storms.
+ */
+const mapWithConcurrency = async <T, R>(
+  items: T[],
+  limit: number,
+  worker: (item: T) => Promise<R>
+): Promise<R[]> => {
+  const results: R[] = new Array(items.length);
+  let cursor = 0;
+
+  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (cursor < items.length) {
+      const idx = cursor++;
+      results[idx] = await worker(items[idx]);
+    }
+  });
+
+  await Promise.all(runners);
+  return results;
+};
+
+const chunkArray = <T,>(items: T[], size: number): T[][] => {
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
 };
 
 const LikedContent = ({ route, navigation }: Props) => {
@@ -74,287 +139,342 @@ const LikedContent = ({ route, navigation }: Props) => {
   const insets = useSafeAreaInsets();
   const { isConnected } = useNetworkStatus();
   const [refreshing, setRefreshing] = useState(false);
+  const [isResolving, setIsResolving] = useState(true);
   const [resolvedLikes, setResolvedLikes] = useState<any[]>([]);
+  const lastFocusReloadRef = useRef(0);
+  const hasResolvedOnceRef = useRef(false);
 
   const navHeaderPadding = Math.max(insets.top + 55, 75);
 
-  // 1. Refresh user on screen focus only when no like sync is pending (prevents stale overwrite)
+  // 1. Throttled refresh on focus (avoids hammering /get-self on every quick back-and-forth)
   useFocusEffect(
     useCallback(() => {
-      if (!LikeManager.hasAnyPendingMutation()) {
+      const now = Date.now();
+      if (
+        !LikeManager.hasAnyPendingMutation() &&
+        now - lastFocusReloadRef.current > FOCUS_RELOAD_COOLDOWN_MS
+      ) {
+        lastFocusReloadRef.current = now;
         reload().catch(() => {});
       }
     }, [reload])
   );
 
-  // 2. Real-time local update when like event fires anywhere across the app (no /get-self reload storm)
+  // 2. Real-time local update when like event fires anywhere across the app
   useEffect(() => {
     const sub = DeviceEventEmitter.addListener("like-updated", (event: any) => {
       const evId = String(event?.chapterId || "");
       if (!evId) return;
       if (event?.liked === false) {
         setResolvedLikes((prev) => prev.filter((it) => String(it?._id || it?.id) !== evId));
-      } else if (event?.liked === true) {
-        setResolvedLikes((prev) => {
-          const exists = prev.some((it) => String(it?._id || it?.id) === evId);
-          if (!exists) {
-            // Avoid /get-self reload storm; let user.likes or cached chapter resolve it
-            return prev;
-          }
-          if (typeof event?.count === "number") {
-            return prev.map((it) =>
-              String(it?._id || it?.id) === evId
-                ? { ...it, likes: event.count, isLiked: true }
-                : it
-            );
-          }
-          return prev;
-        });
+      } else if (event?.liked === true && typeof event?.count === "number") {
+        setResolvedLikes((prev) =>
+          prev.map((it) =>
+            String(it?._id || it?.id) === evId
+              ? { ...it, likes: event.count, isLiked: true }
+              : it
+          )
+        );
       }
     });
     return () => sub.remove();
   }, []);
 
-  // 3. Fast, zero-DB-load resolution of liked content with real like counts
+  // 3. Fast, chunked, storm-proof resolution of liked content
   useEffect(() => {
     let isMounted = true;
 
     const resolveLikes = async () => {
-      await LikeManager.init();
-
-      if (!user?.likes || !Array.isArray(user.likes)) {
-        if (isMounted) setResolvedLikes([]);
-        return;
+      if (!hasResolvedOnceRef.current && isMounted) {
+        setIsResolving(true);
       }
 
-      // Fast in-memory map from cached feed (instant, zero DB calls)
-      let feedMap = new Map<string, any>();
       try {
-        const rawFeed = await AsyncStorage.getItem("cached_feed_data");
-        feedMap = extractFeedChapterMap(rawFeed);
-      } catch (_) {}
+        await LikeManager.init();
 
-      const resolvedList: any[] = [];
-      const missingIds: string[] = [];
-
-      for (const rawItem of user.likes) {
-        if (!rawItem) continue;
-        const item = rawItem as any;
-        const id = typeof item === "string" ? String(item).trim() : String(item?._id || item?.id || "").trim();
-        if (!id) continue;
-
-        // Try local feed cache first, then item object if populated
-        let bookData = feedMap.get(id);
-        if (!bookData && typeof item === "object" && (item.title || item.cover)) {
-          bookData = item;
+        if (!user?.likes || !Array.isArray(user.likes)) {
+          if (isMounted) setResolvedLikes([]);
+          return;
         }
 
-        if (bookData) {
-          // Compute real like count
-          const lmEntry = LikeManager.get(id);
-          const rawLikes = bookData.likes;
-          const dataCount = Array.isArray(rawLikes)
-            ? rawLikes.length
-            : typeof rawLikes === "number"
-            ? rawLikes
-            : 0;
+        // Preserve original order index so newest likes stay at top when timestamps are missing
+        const orderIndexMap = new Map<string, number>();
 
-          // Confirmed count: highest known count, at least 1 since user liked it!
-          const realCount = Math.max(1, lmEntry?.count || 0, dataCount);
-
-          // Keep LikeManager cache synchronized
-          LikeManager.set(id, true, realCount, false);
-
-          resolvedList.push({
-            ...bookData,
-            _id: id,
-            likes: realCount,
-            isLiked: true,
-          });
-        } else {
-          missingIds.push(id);
-        }
-      }
-
-      // If any string IDs were not in feed cache, check local per-chapter storage via batched multiGet
-      if (missingIds.length > 0) {
-        const remainingToFetch: string[] = [];
-
+        let feedMap = new Map<string, any>();
         try {
-          const pairs = await AsyncStorage.multiGet(
-            missingIds.map((id) => `cached_ch_${id}`)
-          );
-          pairs.forEach(([, chRaw], idx) => {
-            const id = missingIds[idx];
-            if (chRaw) {
-              try {
-                const parsed = JSON.parse(chRaw);
-                const lmEntry = LikeManager.get(id);
-                const dataCount = Array.isArray(parsed.likes)
-                  ? parsed.likes.length
-                  : typeof parsed.likes === "number"
-                  ? parsed.likes
-                  : 0;
-                const realCount = Math.max(1, lmEntry?.count || 0, dataCount);
-                LikeManager.set(id, true, realCount, false);
+          const rawFeed = await AsyncStorage.getItem("cached_feed_data");
+          feedMap = extractFeedChapterMap(rawFeed);
+        } catch (_) {}
 
-                resolvedList.push({
-                  ...parsed,
-                  _id: id,
-                  likes: realCount,
-                  isLiked: true,
-                });
-                return;
-              } catch (_) {}
-            }
-            remainingToFetch.push(id);
-          });
-        } catch {
-          remainingToFetch.push(...missingIds);
-        }
+        const resolvedList: any[] = [];
+        const missingIds: string[] = [];
+        const seenIds = new Set<string>();
 
-        // Batch fetch unknown chapters in a single request instead of N+1 individual GETs
-        if (remainingToFetch.length > 0 && isConnected) {
-          let batchResolved = false;
+        const computeDisplayCount = (id: string, bookData: any): number => {
+          const lmEntry = LikeManager.get(id);
+          const serverCount = getNumericLikeCount(bookData?.likes);
+          if (LikeManager.hasPendingMutation(id) && lmEntry) {
+            return Math.max(0, lmEntry.count);
+          }
+          // Trust server/data count so decreases are reflected accurately
+          if (serverCount !== null) {
+            return Math.max(1, serverCount);
+          }
+          return Math.max(1, lmEntry?.count || 0);
+        };
+
+        user.likes.forEach((rawItem: any, idx: number) => {
+          if (!rawItem) return;
+          const id =
+            typeof rawItem === "string"
+              ? rawItem.trim()
+              : String(rawItem?._id || rawItem?.id || "").trim();
+          if (!id || seenIds.has(id)) return;
+          seenIds.add(id);
+          orderIndexMap.set(id, idx);
+
+          // Skip if user just unliked optimistically
+          if (LikeManager.hasPendingMutation(id) && !LikeManager.isLiked(id, true)) {
+            return;
+          }
+
+          let bookData = feedMap.get(id);
+          if (!bookData && typeof rawItem === "object" && (rawItem.title || rawItem.cover)) {
+            bookData = rawItem;
+          }
+
+          if (bookData) {
+            const realCount = computeDisplayCount(id, bookData);
+            LikeManager.seedFromServer(id, true, realCount, false);
+            resolvedList.push({
+              ...bookData,
+              _id: id,
+              likes: realCount,
+              likedAt: rawItem?.likedAt ?? bookData?.likedAt,
+              _likeOrder: idx,
+              isLiked: true,
+            });
+          } else {
+            missingIds.push(id);
+          }
+        });
+
+        // Check local per-chapter cache in a single batched multiGet
+        if (missingIds.length > 0) {
+          const remainingToFetch: string[] = [];
+
           try {
-            const batchRes = await api.post(
-              "/chapter/by-IDs",
-              { ids: remainingToFetch, mode: "card" },
-              { timeout: 10000 }
+            const pairs = await AsyncStorage.multiGet(
+              missingIds.map((id) => `cached_ch_${id}`)
             );
-            const batchChapters = batchRes?.data?.chapters || batchRes?.data?.data;
-            if (Array.isArray(batchChapters)) {
-              batchResolved = true;
-              const cachePairs: [string, string][] = [];
-              batchChapters.forEach((ch: any) => {
-                const id = String(ch?._id || ch?.id || "");
-                if (!id) return;
-                const lmEntry = LikeManager.get(id);
-                const dataCount = Array.isArray(ch.likes)
-                  ? ch.likes.length
-                  : typeof ch.likes === "number"
-                  ? ch.likes
-                  : 0;
-                const realCount = Math.max(1, lmEntry?.count || 0, dataCount);
-                LikeManager.set(id, true, realCount, false);
-                cachePairs.push([`cached_ch_${id}`, JSON.stringify(ch)]);
-                resolvedList.push({
-                  ...ch,
-                  _id: id,
-                  likes: realCount,
-                  isLiked: true,
-                });
-              });
-              if (cachePairs.length > 0) {
-                await AsyncStorage.multiSet(cachePairs).catch(() => {});
-              }
-            }
-          } catch (_) {}
-
-          if (!batchResolved) {
-            const fetchPromises = remainingToFetch.map(async (id) => {
-              try {
-                const res = await api.get(`/chapter/${id}`, { timeout: 6000 });
-                const ch = res?.data?.data || res?.data?.chapter || res?.data;
-                if (ch && (ch.title || ch._id)) {
-                  const lmEntry = LikeManager.get(id);
-                  const dataCount = Array.isArray(ch.likes)
-                    ? ch.likes.length
-                    : typeof ch.likes === "number"
-                    ? ch.likes
-                    : 0;
-                  const realCount = Math.max(1, lmEntry?.count || 0, dataCount);
-                  LikeManager.set(id, true, realCount, false);
-
-                  await AsyncStorage.setItem(`cached_ch_${id}`, JSON.stringify(ch)).catch(() => {});
-
-                  return {
-                    ...ch,
+            pairs.forEach(([, chRaw], idx) => {
+              const id = missingIds[idx];
+              if (chRaw) {
+                try {
+                  const parsed = JSON.parse(chRaw);
+                  const realCount = computeDisplayCount(id, parsed);
+                  LikeManager.seedFromServer(id, true, realCount, false);
+                  resolvedList.push({
+                    ...parsed,
                     _id: id,
                     likes: realCount,
+                    _likeOrder: orderIndexMap.get(id) ?? 0,
                     isLiked: true,
-                  };
-                }
-              } catch (_) {}
-              return null;
+                  });
+                  return;
+                } catch (_) {}
+              }
+              remainingToFetch.push(id);
             });
+          } catch {
+            remainingToFetch.push(...missingIds);
+          }
 
-            const fetchedResults = await Promise.all(fetchPromises);
-            fetchedResults.forEach((ch) => {
-              if (ch) resolvedList.push(ch);
-            });
+          // Fetch missing chapters in chunked batches of 25 (prevents huge payloads & N+1 storms)
+          if (remainingToFetch.length > 0 && isConnected) {
+            const chunks = chunkArray(remainingToFetch, BATCH_SIZE);
+            const failedIds: string[] = [];
+            const cachePairs: [string, string][] = [];
+
+            for (const chunk of chunks) {
+              if (!isMounted) return;
+              try {
+                const batchRes = await api.post(
+                  "/chapter/by-IDs",
+                  { ids: chunk, mode: "card" },
+                  { timeout: 10000 }
+                );
+                const batchChapters = batchRes?.data?.chapters || batchRes?.data?.data;
+                if (Array.isArray(batchChapters)) {
+                  batchChapters.forEach((ch: any) => {
+                    const id = String(ch?._id || ch?.id || "");
+                    if (!id) return;
+                    const realCount = computeDisplayCount(id, ch);
+                    LikeManager.seedFromServer(id, true, realCount, false);
+                    const slim = slimChapterForCardCache(ch, id, realCount);
+                    cachePairs.push([`cached_ch_${id}`, JSON.stringify(slim)]);
+                    resolvedList.push({
+                      ...slim,
+                      _likeOrder: orderIndexMap.get(id) ?? 0,
+                      isLiked: true,
+                    });
+                  });
+                } else {
+                  failedIds.push(...chunk);
+                }
+              } catch {
+                failedIds.push(...chunk);
+              }
+            }
+
+            // Concurrency-capped fallback (max 3 simultaneous requests instead of 80-90)
+            if (failedIds.length > 0 && isMounted) {
+              const fetchedResults = await mapWithConcurrency(
+                failedIds,
+                FALLBACK_CONCURRENCY,
+                async (id) => {
+                  try {
+                    const res = await api.get(`/chapter/${id}`, { timeout: 6000 });
+                    const ch = res?.data?.data || res?.data?.chapter || res?.data;
+                    if (ch && (ch.title || ch._id)) {
+                      const realCount = computeDisplayCount(id, ch);
+                      LikeManager.seedFromServer(id, true, realCount, false);
+                      const slim = slimChapterForCardCache(ch, id, realCount);
+                      cachePairs.push([`cached_ch_${id}`, JSON.stringify(slim)]);
+                      return {
+                        ...slim,
+                        _likeOrder: orderIndexMap.get(id) ?? 0,
+                        isLiked: true,
+                      };
+                    }
+                  } catch (_) {}
+                  return null;
+                }
+              );
+              fetchedResults.forEach((ch) => {
+                if (ch) resolvedList.push(ch);
+              });
+            }
+
+            if (cachePairs.length > 0) {
+              AsyncStorage.multiSet(cachePairs).catch(() => {});
+            }
           }
         }
-      }
 
-      // Deduplicate by chapter _id
-      const uniqueMap = new Map<string, any>();
-      resolvedList.forEach((it) => {
-        const itId = String(it._id || it.id);
-        if (itId && !uniqueMap.has(itId)) {
-          uniqueMap.set(itId, it);
+        const uniqueMap = new Map<string, any>();
+        resolvedList.forEach((it) => {
+          const itId = String(it._id || it.id);
+          if (itId && !uniqueMap.has(itId)) {
+            uniqueMap.set(itId, it);
+          }
+        });
+
+        if (isMounted) {
+          setResolvedLikes(Array.from(uniqueMap.values()));
         }
-      });
-
-      if (isMounted) {
-        setResolvedLikes(Array.from(uniqueMap.values()));
+      } finally {
+        hasResolvedOnceRef.current = true;
+        if (isMounted) setIsResolving(false);
       }
     };
 
-    resolveLikes();
+    void resolveLikes();
     return () => {
       isMounted = false;
     };
   }, [user?.likes, isConnected]);
 
+  // Sort by likedAt first (if available), then preserve newest user.likes order, then createdAt
   const sortedLikes = useMemo(() => {
     return [...resolvedLikes].sort((a: any, b: any) => {
-      const timeB = new Date(b?.updatedAt || b?.likedAt || b?.createdAt || 0).getTime();
-      const timeA = new Date(a?.updatedAt || a?.likedAt || a?.createdAt || 0).getTime();
-      if (timeB !== timeA) return timeB - timeA;
-      return 0;
+      const likedB = a?.likedAt || b?.likedAt
+        ? new Date(b?.likedAt || 0).getTime()
+        : 0;
+      const likedA = a?.likedAt || b?.likedAt
+        ? new Date(a?.likedAt || 0).getTime()
+        : 0;
+      if (likedB !== likedA) return likedB - likedA;
+
+      const orderB = typeof b?._likeOrder === "number" ? b._likeOrder : -1;
+      const orderA = typeof a?._likeOrder === "number" ? a._likeOrder : -1;
+      if (orderB !== orderA) return orderB - orderA;
+
+      const timeB = new Date(b?.createdAt || b?.updatedAt || 0).getTime();
+      const timeA = new Date(a?.createdAt || a?.updatedAt || 0).getTime();
+      return timeB - timeA;
     });
   }, [resolvedLikes]);
 
   const onRefresh = useCallback(async () => {
     setRefreshing(true);
+    lastFocusReloadRef.current = Date.now();
     try {
       await reload();
     } catch {}
     setRefreshing(false);
   }, [reload]);
 
-  const renderContentCard = ({ item, index }: { item: any; index: number }) => {
-    return (
+  const keyExtractor = useCallback(
+    (item: any, index: number) => String(item?._id || item?.id || index),
+    []
+  );
+
+  const renderContentCard = useCallback(
+    ({ item, index }: { item: any; index: number }) => (
       <ContentCard
-        key={String(item?._id || item?.id || index)}
         book={item}
         index={index}
         isLiked={true}
         compact={true}
         cardWidth={CARD_WIDTH}
       />
-    );
-  };
+    ),
+    []
+  );
 
   if (!user && !isConnected) {
     return (
-      <View style={[styles.container, { paddingTop: navHeaderPadding, paddingBottom: insets.bottom }]}>
+      <View
+        style={[
+          styles.container,
+          { paddingTop: navHeaderPadding, paddingBottom: insets.bottom },
+        ]}
+      >
         <Offline />
       </View>
     );
   }
 
+  const showLoader = (loadingUser && !user) || (isResolving && sortedLikes.length === 0);
+
   return (
-    <View style={[styles.container, { paddingTop: navHeaderPadding, paddingBottom: insets.bottom }]}>
-      {sortedLikes && !loadingUser && (
+    <View
+      style={[
+        styles.container,
+        { paddingTop: navHeaderPadding, paddingBottom: insets.bottom },
+      ]}
+    >
+      {showLoader ? (
+        <View style={styles.loaderWrap}>
+          <Text style={styles.title}>Liked Content</Text>
+          <View style={styles.loaderCenter}>
+            <ActivityIndicator size="large" color={pallete.accent || "#01796F"} />
+          </View>
+        </View>
+      ) : (
         <FlatList
           key="liked-grid-3-col"
           data={sortedLikes}
-          keyExtractor={(item: any, index) => String(item?._id || (item as any)?.id || index)}
+          keyExtractor={keyExtractor}
           renderItem={renderContentCard}
           numColumns={NUM_COLUMNS}
           scrollEnabled={true}
+          initialNumToRender={12}
+          maxToRenderPerBatch={9}
+          windowSize={5}
+          updateCellsBatchingPeriod={50}
+          removeClippedSubviews={Platform.OS === "android"}
           refreshControl={
             <RefreshControl
               refreshing={refreshing}
@@ -381,7 +501,8 @@ const LikedContent = ({ route, navigation }: Props) => {
                   width={24}
                   height={24}
                   viewBox="0 0 24 24"
-                  fill={pallete.accent || "#01796F"}>
+                  fill={pallete.accent || "#01796F"}
+                >
                   <Path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z" />
                 </Svg>
               </View>
@@ -402,6 +523,16 @@ const styles = StyleSheet.create({
   container: {
     flex: 1,
     backgroundColor: pallete.bgmain || "#090314",
+  },
+  loaderWrap: {
+    flex: 1,
+    paddingHorizontal: HORIZONTAL_PADDING,
+  },
+  loaderCenter: {
+    flex: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingBottom: 60,
   },
   title: {
     fontSize: 20,

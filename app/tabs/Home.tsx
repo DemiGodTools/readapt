@@ -50,6 +50,7 @@ import {
 import ChapterCardSkelly from "../../components/props/ChapterCardSkelly";
 import SeriesCardSkelly from "../../components/props/SeriesCardSkelly";
 import { safeNavigate } from "../../lib/safeNav";
+import { syncMostJoinedFromList } from "../../lib/mostJoinedSeries";
 import { ISeries } from "../../types/Series";
 import { IS_EARLY_ACCESS_FREE } from "../../lib/entitlements";
 import { getRecentReads } from "../../lib/userStorage";
@@ -1004,6 +1005,12 @@ const HomeScreen = () => {
       }));
   }, [feedData?.trending, isStrictlyStandalone, likedIdsSet]);
 
+  const mostJoinedSeriesId = useMemo(() => {
+    const rawSeries: ISeries[] = feedData?.series || [];
+    if (!rawSeries.length) return null;
+    return syncMostJoinedFromList(rawSeries);
+  }, [feedData?.series]);
+
   const prioritizedSeriesFive = useMemo(() => {
     const rawSeries: ISeries[] = feedData?.series || [];
     if (!rawSeries.length) return [];
@@ -1094,6 +1101,9 @@ const HomeScreen = () => {
         author={seriesAuthor}
         cover={item.cover}
         type={item.type}
+        isMostJoined={Boolean(
+          mostJoinedSeriesId && String(item._id) === mostJoinedSeriesId
+        )}
         chapterCount={
           item.chapters?.filter((ch) => ch?.contentModel === "Chapter").length ||
           0

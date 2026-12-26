@@ -19,7 +19,6 @@ import {
   TouchableOpacity,
   ActivityIndicator,
   Keyboard,
-  Vibration,
   LayoutChangeEvent,
   BackHandler,
 } from "react-native";
@@ -41,7 +40,6 @@ import Animated, {
 } from "react-native-reanimated";
 import Svg, { Line, Polyline, Path } from "react-native-svg";
 import Shimmer from "./Shimmer";
-import { LinearGradient } from "expo-linear-gradient";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as SecureStore from "expo-secure-store";
 import * as Haptics from "expo-haptics";
@@ -64,41 +62,458 @@ const HOLD_DURATION_MS = 550;
 const CONFIRM_SHEET_HEIGHT = 280;
 const MAX_CACHED_COMMENTS = 30;
 const MAX_CACHED_THREADS = 20;
-const SEND_COOLDOWN_MS = 600;
-const SHIMMER_HARD_CAP_MS = 26000; // Exceeds 12s timeout + 1 retry so "Could not load" never flashes while still fetching
+const MAX_OUTBOX_ITEMS = 50;
+const MAX_CANCELLED_TEMP_IDS = 120;
+const SEND_COOLDOWN_MS = 450;
+const HAPTIC_COOLDOWN_MS = 100;
+const SHIMMER_HARD_CAP_MS = 26000;
+const RETRY_DELAYS_MS = [3000, 10000, 30000, 60000];
 
-// Pure Dark Palette (Matches original dark Comments drawer)
-const SURFACE_DRAWER = "#0f0f0f";
-const SURFACE_INPUT_BAR = "#141414";
-const SURFACE_CARD = "#1a1a1a";
-const SURFACE_CONFIRM = "#141416";
+// Pure Dark Palette
+const SURFACE_DRAWER = "#0c0c0e";
+const SURFACE_INPUT_BAR = "#131317";
+const SURFACE_CARD = "#1a1a1f";
+const SURFACE_CONFIRM = "#141418";
 const SURFACE_SUBTLE = "rgba(255, 255, 255, 0.06)";
-const BORDER_SUBTLE = "rgba(255, 255, 255, 0.08)";
+const BORDER_SUBTLE = "rgba(255, 255, 255, 0.09)";
 const BORDER_HAIRLINE = "rgba(255, 255, 255, 0.06)";
 const ACCENT = "#00D2B4";
 const DANGER = "#ef4444";
 
-const SKELETON_COLORS: string[] = ["#1a1a1a", "#262626", "#1a1a1a"];
+const SKELETON_COLORS: string[] = ["#18181d", "#26262d", "#18181d"];
 const COMMENTS_STORAGE_PREFIX = "@comments_";
+const COMMENT_OUTBOX_STORAGE_KEY = "@comment_outbox";
 const PENDING_DELETES_STORAGE_KEY = "@pending_comment_deletes";
 
-// Bounded LRU RAM cache (caps memory to 20 threads across long reading sessions)
-const commentsMemoryCache = new Map<string, Comment[]>();
-const prefetchInFlight = new Map<string, Promise<Comment[] | null>>();
+/* -------------------------------------------------------------------------
+ * Module-level Cache, Outbox & Delete Queue (survives drawer close/reopen)
+ * ---------------------------------------------------------------------- */
 
-// Module-level pending posts survive drawer close/reopen while Vercel cold-starts
-const pendingPostsMap = new Map<string, Comment[]>();
-const cancelledTempIds = new Set<string>();
-const mutationQueueMap = new Map<string, Promise<void>>();
-const pendingDeleteIds = new Set<string>();
-let pendingDeletesLoaded = false;
-let pendingDeletesFlushPromise: Promise<void> | null = null;
+export type Comment = {
+  _id: string;
+  clientRequestId?: string;
+  isPosting?: boolean;
+  by: {
+    _id?: string;
+    name?: string;
+    username?: string;
+    userId?: string;
+    image?: string;
+    imageMd?: string;
+    imageSm?: string;
+    profileLevel?: number;
+  };
+  userEmail?: string;
+  userName?: string;
+  userHandle?: string;
+  userImage?: string;
+  text: string;
+  createdAt: string;
+};
+
+type OutboxEntry = {
+  tempId: string;
+  cacheKey: string;
+  chapterId: string;
+  isQuestion: boolean;
+  clientRequestId: string;
+  text: string;
+  comment: Comment;
+  attempts: number;
+  nextRetryAt: number;
+  queuedAt: number;
+};
 
 type PendingDeleteEntry = {
   commentId: string;
   chapterId: string;
   queuedAt: number;
 };
+
+type OutboxListener = {
+  onConfirmed: (cacheKey: string, tempId: string, realComment: Comment) => void;
+  onRejected: (cacheKey: string, tempId: string, text: string, reason: string) => void;
+};
+
+const commentsMemoryCache = new Map<string, Comment[]>();
+const prefetchInFlight = new Map<string, Promise<Comment[] | null>>();
+const cancelledTempIds = new Set<string>();
+const pendingDeleteIds = new Set<string>();
+
+let outboxItems: OutboxEntry[] = [];
+let outboxLoaded = false;
+let outboxFlushPromise: Promise<void> | null = null;
+let outboxRetryTimer: ReturnType<typeof setTimeout> | null = null;
+let activeOutboxListener: OutboxListener | null = null;
+
+let pendingDeletesLoaded = false;
+let pendingDeletesFlushPromise: Promise<void> | null = null;
+let lastHapticAt = 0;
+
+const addCancelledTempId = (tempId: string) => {
+  if (cancelledTempIds.has(tempId)) return;
+  if (cancelledTempIds.size >= MAX_CANCELLED_TEMP_IDS) {
+    const oldest = cancelledTempIds.values().next().value;
+    if (oldest !== undefined) cancelledTempIds.delete(oldest);
+  }
+  cancelledTempIds.add(tempId);
+};
+
+const triggerHaptic = (kind: "select" | "light" = "light") => {
+  const now = Date.now();
+  if (now - lastHapticAt < HAPTIC_COOLDOWN_MS) return;
+  lastHapticAt = now;
+  if (kind === "select") {
+    Haptics.selectionAsync().catch(() => {});
+  } else {
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+  }
+};
+
+const getBackoffMs = (attempts: number) => {
+  const idx = Math.min(Math.max(0, attempts - 1), RETRY_DELAYS_MS.length - 1);
+  return RETRY_DELAYS_MS[idx] + Math.floor(Math.random() * 800);
+};
+
+const isTransientError = (err: any) => {
+  const status = err?.response?.status;
+  return (
+    !err?.isOfflineBlocked &&
+    (!status || status >= 500 || err?.code === "ECONNABORTED")
+  );
+};
+
+const commentsCacheKey = (chapterId: string, isQuestion: boolean) =>
+  `${isQuestion ? "qna" : "chapter"}:${chapterId}`;
+
+const stripTempComments = (list: Comment[]): Comment[] =>
+  list.filter(
+    (c) =>
+      c &&
+      c._id &&
+      typeof c.text === "string" &&
+      !c.isPosting &&
+      !String(c._id).startsWith("posting_")
+  );
+
+const setMemoryCache = (key: string, list: Comment[]) => {
+  if (commentsMemoryCache.has(key)) {
+    commentsMemoryCache.delete(key);
+  } else if (commentsMemoryCache.size >= MAX_CACHED_THREADS) {
+    const oldest = commentsMemoryCache.keys().next().value;
+    if (oldest !== undefined) commentsMemoryCache.delete(oldest);
+  }
+  commentsMemoryCache.set(key, list);
+};
+
+const getMemoryCache = (key: string): Comment[] | undefined => {
+  if (!commentsMemoryCache.has(key)) return undefined;
+  const val = commentsMemoryCache.get(key)!;
+  commentsMemoryCache.delete(key);
+  commentsMemoryCache.set(key, val);
+  return val;
+};
+
+const areCommentListsEqual = (a: Comment[], b: Comment[]): boolean => {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const ca = a[i];
+    const cb = b[i];
+    if (
+      String(ca?._id) !== String(cb?._id) ||
+      ca?.text !== cb?.text ||
+      ca?.by?.name !== cb?.by?.name ||
+      ca?.by?.imageSm !== cb?.by?.imageSm ||
+      ca?.by?.image !== cb?.by?.image
+    ) {
+      return false;
+    }
+  }
+  return true;
+};
+
+const buildAuthHeaders = async (
+  token?: string | null,
+  userEmail?: string | null
+): Promise<Record<string, string>> => {
+  const headers: Record<string, string> = {};
+  let authToken = token || getApiAccessToken();
+  if (!authToken) {
+    try {
+      const stored =
+        (await SecureStore.getItemAsync("accessToken")) ||
+        (await AsyncStorage.getItem("accessToken"));
+      if (stored) {
+        try {
+          const parsed = JSON.parse(stored);
+          authToken = parsed?.token || (typeof parsed === "string" ? parsed : "");
+        } catch {
+          authToken = stored;
+        }
+      }
+    } catch {}
+  }
+  if (authToken && typeof authToken === "string" && authToken.trim()) {
+    headers["Authorization"] = `Bearer ${authToken.trim()}`;
+  }
+  if (userEmail) headers["x-user-email"] = userEmail;
+  return headers;
+};
+
+const persistCommentsCache = (
+  cacheKey: string,
+  list: Comment[],
+  onCommentsUpdated?: (comments: Comment[]) => void
+) => {
+  const clean = stripTempComments(list);
+  const capped = clean.slice(0, MAX_CACHED_COMMENTS);
+  setMemoryCache(cacheKey, capped);
+  AsyncStorage.setItem(
+    `${COMMENTS_STORAGE_PREFIX}${cacheKey}`,
+    JSON.stringify(capped)
+  ).catch(() => {});
+  onCommentsUpdated?.(capped);
+};
+
+/* ---------- Persistent Outbox Helpers ---------- */
+
+const writeOutboxToDisk = async () => {
+  try {
+    if (outboxItems.length === 0) {
+      await AsyncStorage.removeItem(COMMENT_OUTBOX_STORAGE_KEY);
+    } else {
+      await AsyncStorage.setItem(
+        COMMENT_OUTBOX_STORAGE_KEY,
+        JSON.stringify(outboxItems.slice(-MAX_OUTBOX_ITEMS))
+      );
+    }
+  } catch {}
+};
+
+const ensureOutboxLoaded = async () => {
+  if (outboxLoaded) return;
+  try {
+    const raw = await AsyncStorage.getItem(COMMENT_OUTBOX_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        outboxItems = parsed.filter(
+          (e) => e && e.tempId && e.chapterId && e.clientRequestId && e.comment
+        );
+      }
+    }
+  } catch {}
+  outboxLoaded = true;
+};
+
+const getOutboxForThread = (cacheKey: string): Comment[] =>
+  outboxItems
+    .filter((e) => e.cacheKey === cacheKey && !cancelledTempIds.has(e.tempId))
+    .map((e) => e.comment)
+    .reverse();
+
+const enqueueOutboxEntry = async (entry: OutboxEntry) => {
+  await ensureOutboxLoaded();
+  outboxItems = [
+    ...outboxItems.filter((e) => e.tempId !== entry.tempId),
+    entry,
+  ].slice(-MAX_OUTBOX_ITEMS);
+  await writeOutboxToDisk();
+};
+
+const removeOutboxEntry = async (tempId: string) => {
+  const prevLen = outboxItems.length;
+  outboxItems = outboxItems.filter((e) => e.tempId !== tempId);
+  if (outboxItems.length !== prevLen) {
+    await writeOutboxToDisk();
+  }
+};
+
+const mergeWithOutbox = (cacheKey: string, confirmed: Comment[]): Comment[] => {
+  const pending = getOutboxForThread(cacheKey);
+  if (pending.length === 0) return confirmed;
+  const confirmedIds = new Set(confirmed.map((c) => String(c._id)));
+  const confirmedReqIds = new Set(
+    confirmed.map((c) => c.clientRequestId).filter(Boolean)
+  );
+  const activePending = pending.filter(
+    (p) =>
+      !cancelledTempIds.has(p._id) &&
+      !confirmedIds.has(String(p._id)) &&
+      (!p.clientRequestId || !confirmedReqIds.has(p.clientRequestId))
+  );
+  return [...activePending, ...confirmed];
+};
+
+const scheduleOutboxRetry = (
+  accessToken?: string | null,
+  userEmail?: string | null
+) => {
+  if (outboxRetryTimer) {
+    clearTimeout(outboxRetryTimer);
+    outboxRetryTimer = null;
+  }
+  if (outboxItems.length === 0) return;
+  const now = Date.now();
+  const nextAt = Math.min(...outboxItems.map((e) => e.nextRetryAt));
+  const delay = Math.max(500, nextAt - now);
+  outboxRetryTimer = setTimeout(() => {
+    outboxRetryTimer = null;
+    void flushCommentOutbox(accessToken, userEmail, false);
+  }, delay);
+};
+
+const flushCommentOutbox = async (
+  accessToken?: string | null,
+  userEmail?: string | null,
+  forceDue = false
+) => {
+  if (outboxFlushPromise) return outboxFlushPromise;
+  outboxFlushPromise = (async () => {
+    try {
+      await ensureOutboxLoaded();
+      if (outboxItems.length === 0) return;
+
+      const headers = await buildAuthHeaders(accessToken, userEmail);
+      const snapshot = [...outboxItems];
+      let mutated = false;
+
+      for (const entry of snapshot) {
+        if (cancelledTempIds.has(entry.tempId)) {
+          cancelledTempIds.delete(entry.tempId);
+          outboxItems = outboxItems.filter((e) => e.tempId !== entry.tempId);
+          mutated = true;
+          continue;
+        }
+
+        if (!forceDue && Date.now() < entry.nextRetryAt) {
+          continue;
+        }
+
+        try {
+          const res = await api.post(
+            "/chapter/comment/add",
+            {
+              chapterId: entry.chapterId,
+              text: entry.text,
+              isQna: entry.isQuestion,
+              qna: entry.isQuestion ? 1 : 0,
+              clientRequestId: entry.clientRequestId,
+            },
+            { headers, timeout: 20000 }
+          );
+
+          const isSuccess =
+            res?.data?.success === true ||
+            res?.status === 200 ||
+            res?.status === 201;
+
+          if (!isSuccess) {
+            throw new Error(res?.data?.message || "Failed to post comment");
+          }
+
+          const realComment = res.data?.comment || res.data?.data;
+          if (!realComment?._id) {
+            throw new Error("Invalid server response");
+          }
+          const realId = String(realComment._id);
+
+          outboxItems = outboxItems.filter((e) => e.tempId !== entry.tempId);
+          mutated = true;
+
+          // If user deleted while POST was in-flight, remove from server quietly
+          if (cancelledTempIds.has(entry.tempId)) {
+            cancelledTempIds.delete(entry.tempId);
+            await api
+              .post(
+                "/chapter/comment/remove",
+                { commentId: realId, chapterId: entry.chapterId },
+                { headers, timeout: 12000 }
+              )
+              .catch(() => {});
+            continue;
+          }
+
+          const finalized: Comment = {
+            ...entry.comment,
+            ...(typeof realComment === "object" ? realComment : {}),
+            _id: realId,
+            clientRequestId: entry.clientRequestId,
+            isPosting: false,
+            by: {
+              ...entry.comment.by,
+              ...(typeof realComment?.by === "object" ? realComment.by : {}),
+            },
+            text: entry.text,
+          };
+
+          const cached = stripTempComments(getMemoryCache(entry.cacheKey) || []);
+          const nextCached = [
+            finalized,
+            ...cached.filter(
+              (c) =>
+                String(c._id) !== realId &&
+                (!entry.clientRequestId ||
+                  c.clientRequestId !== entry.clientRequestId)
+            ),
+          ];
+          persistCommentsCache(entry.cacheKey, nextCached);
+
+          void trackEvent("comment_post", {
+            chapter_id: entry.chapterId,
+            is_qna: entry.isQuestion,
+          });
+
+          activeOutboxListener?.onConfirmed(
+            entry.cacheKey,
+            entry.tempId,
+            finalized
+          );
+        } catch (err: any) {
+          const status = err?.response?.status;
+          // Only permanent client rejections drop the comment & alert the user
+          if (status === 400 || status === 401 || status === 403 || status === 422) {
+            outboxItems = outboxItems.filter((e) => e.tempId !== entry.tempId);
+            mutated = true;
+            const reason =
+              err?.response?.data?.message ||
+              (status === 401
+                ? "Please sign in again to comment."
+                : "Could not post comment.");
+            activeOutboxListener?.onRejected(
+              entry.cacheKey,
+              entry.tempId,
+              entry.text,
+              reason
+            );
+          } else {
+            // Silent exponential backoff + jitter for cold starts / slow mobile nets
+            const nextAttempts = entry.attempts + 1;
+            const target = outboxItems.find((e) => e.tempId === entry.tempId);
+            if (target) {
+              target.attempts = nextAttempts;
+              target.nextRetryAt = Date.now() + getBackoffMs(nextAttempts);
+              mutated = true;
+            }
+            recordCrashlyticsError(err, `comment_outbox:${entry.chapterId}`);
+          }
+        }
+      }
+
+      if (mutated) {
+        await writeOutboxToDisk();
+      }
+      if (outboxItems.length > 0) {
+        scheduleOutboxRetry(accessToken, userEmail);
+      }
+    } finally {
+      outboxFlushPromise = null;
+    }
+  })();
+  return outboxFlushPromise;
+};
+
+/* ---------- Pending Deletes Helpers ---------- */
 
 const readPendingDeletesFromDisk = async (): Promise<PendingDeleteEntry[]> => {
   try {
@@ -155,48 +570,11 @@ const deleteCommentOnServer = async (
   chapterId: string,
   headers: Record<string, string>
 ) => {
-  const payload = { commentId, chapterId };
-
-  const attemptPostRemove = () =>
-    api.post("/chapter/comment/remove", payload, { headers, timeout: 15000 });
-
-  const attemptDeleteFallback = () =>
-    api.delete("/chapter/comment", {
-      params: payload,
-      data: payload,
-      headers,
-      timeout: 15000,
-    });
-
-  const isTransient = (err: any) => {
-    const status = err?.response?.status;
-    return (
-      !err?.isOfflineBlocked &&
-      (!status || status >= 500 || err?.code === "ECONNABORTED")
-    );
-  };
-
-  try {
-    return await attemptPostRemove();
-  } catch (firstErr: any) {
-    const status = firstErr?.response?.status;
-    if (status === 404 || status === 405) {
-      return await attemptDeleteFallback();
-    }
-    if (isTransient(firstErr)) {
-      await new Promise((r) => setTimeout(r, 450));
-      try {
-        return await attemptPostRemove();
-      } catch (retryErr: any) {
-        const retryStatus = retryErr?.response?.status;
-        if (retryStatus === 404 || retryStatus === 405) {
-          return await attemptDeleteFallback();
-        }
-        throw retryErr;
-      }
-    }
-    throw firstErr;
-  }
+  return api.post(
+    "/chapter/comment/remove",
+    { commentId, chapterId },
+    { headers, timeout: 18000 }
+  );
 };
 
 const flushPendingCommentDeletes = async (
@@ -240,148 +618,9 @@ const flushPendingCommentDeletes = async (
   return pendingDeletesFlushPromise;
 };
 
-const enqueueThreadMutation = (
-  queueKey: string,
-  task: () => Promise<void>
-) => {
-  const prev = mutationQueueMap.get(queueKey) || Promise.resolve();
-  const next = prev.catch(() => {}).then(task);
-  mutationQueueMap.set(queueKey, next);
-  next.finally(() => {
-    if (mutationQueueMap.get(queueKey) === next) {
-      mutationQueueMap.delete(queueKey);
-    }
-  });
-  return next;
-};
-
-const addPendingPost = (cacheKey: string, comment: Comment) => {
-  const list = pendingPostsMap.get(cacheKey) || [];
-  pendingPostsMap.set(cacheKey, [comment, ...list.filter((c) => c._id !== comment._id)]);
-};
-
-const removePendingPost = (cacheKey: string, tempId: string) => {
-  const list = pendingPostsMap.get(cacheKey);
-  if (!list) return;
-  const next = list.filter((c) => c._id !== tempId);
-  if (next.length === 0) pendingPostsMap.delete(cacheKey);
-  else pendingPostsMap.set(cacheKey, next);
-};
-
-const getPendingPosts = (cacheKey: string): Comment[] =>
-  pendingPostsMap.get(cacheKey) || [];
-
-const setMemoryCache = (key: string, list: Comment[]) => {
-  if (commentsMemoryCache.has(key)) {
-    commentsMemoryCache.delete(key);
-  } else if (commentsMemoryCache.size >= MAX_CACHED_THREADS) {
-    const oldest = commentsMemoryCache.keys().next().value;
-    if (oldest !== undefined) commentsMemoryCache.delete(oldest);
-  }
-  commentsMemoryCache.set(key, list);
-};
-
-const getMemoryCache = (key: string): Comment[] | undefined => {
-  if (!commentsMemoryCache.has(key)) return undefined;
-  const val = commentsMemoryCache.get(key)!;
-  commentsMemoryCache.delete(key);
-  commentsMemoryCache.set(key, val);
-  return val;
-};
-
-const commentsCacheKey = (chapterId: string, isQuestion: boolean) =>
-  `${isQuestion ? "qna" : "chapter"}:${chapterId}`;
-
-const stripTempComments = (list: Comment[]): Comment[] =>
-  list.filter(
-    (c) =>
-      c &&
-      c._id &&
-      typeof c.text === "string" &&
-      !c.isPosting &&
-      !String(c._id).startsWith("posting_")
-  );
-
-const mergeWithPending = (cacheKey: string, confirmed: Comment[]): Comment[] => {
-  const pending = getPendingPosts(cacheKey);
-  if (pending.length === 0) return confirmed;
-  const confirmedIds = new Set(confirmed.map((c) => String(c._id)));
-  const confirmedReqIds = new Set(
-    confirmed.map((c) => c.clientRequestId).filter(Boolean)
-  );
-  const activePending = pending.filter(
-    (p) =>
-      !cancelledTempIds.has(p._id) &&
-      !confirmedIds.has(String(p._id)) &&
-      (!p.clientRequestId || !confirmedReqIds.has(p.clientRequestId))
-  );
-  return [...activePending, ...confirmed];
-};
-
-const areCommentListsEqual = (a: Comment[], b: Comment[]): boolean => {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    const ca = a[i];
-    const cb = b[i];
-    if (
-      String(ca?._id) !== String(cb?._id) ||
-      Boolean(ca?.isPosting) !== Boolean(cb?.isPosting) ||
-      ca?.text !== cb?.text ||
-      ca?.by?.name !== cb?.by?.name ||
-      ca?.by?.imageSm !== cb?.by?.imageSm ||
-      ca?.by?.image !== cb?.by?.image
-    ) {
-      return false;
-    }
-  }
-  return true;
-};
-
-const buildAuthHeaders = async (
-  token?: string | null,
-  userEmail?: string | null
-): Promise<Record<string, string>> => {
-  const headers: Record<string, string> = {};
-  let authToken = token || getApiAccessToken();
-  if (!authToken) {
-    try {
-      const stored =
-        (await SecureStore.getItemAsync("accessToken")) ||
-        (await AsyncStorage.getItem("accessToken"));
-      if (stored) {
-        try {
-          const parsed = JSON.parse(stored);
-          authToken = parsed?.token || (typeof parsed === "string" ? parsed : "");
-        } catch {
-          authToken = stored;
-        }
-      }
-    } catch {}
-  }
-  if (authToken && typeof authToken === "string" && authToken.trim()) {
-    headers["Authorization"] = `Bearer ${authToken.trim()}`;
-  }
-  if (userEmail) headers["x-user-email"] = userEmail;
-  return headers;
-};
-
-const persistCommentsCache = (
-  cacheKey: string,
-  list: Comment[],
-  onCommentsUpdated?: (comments: Comment[]) => void
-) => {
-  const clean = stripTempComments(list);
-  const capped = clean.slice(0, MAX_CACHED_COMMENTS);
-  setMemoryCache(cacheKey, capped);
-  AsyncStorage.setItem(
-    `${COMMENTS_STORAGE_PREFIX}${cacheKey}`,
-    JSON.stringify(capped)
-  ).catch(() => {});
-  onCommentsUpdated?.(capped);
-};
-
 /**
  * Prefetches comments silently in background when a chapter/audio screen opens.
+ * Filters pendingDeleteIds so deleted comments are never re-seeded into cache.
  */
 export async function prefetchComments(
   chapterId: string,
@@ -400,15 +639,18 @@ export async function prefetchComments(
 
   const reqPromise = (async () => {
     try {
+      await ensurePendingDeletesLoaded();
       const headers = await buildAuthHeaders(token, userEmail);
       const res = await api.get("/chapter/comment", {
         params: { chapterId: cleanId, qna: isQuestion ? 1 : 0, limit: 25 },
         headers,
-        timeout: 12000,
+        timeout: 15000,
       });
       const fresh = res?.data?.data ?? res?.data?.comments;
       if (Array.isArray(fresh)) {
-        const clean = stripTempComments(fresh).slice(0, MAX_CACHED_COMMENTS);
+        const clean = stripTempComments(fresh)
+          .filter((c) => !pendingDeleteIds.has(String(c._id)))
+          .slice(0, MAX_CACHED_COMMENTS);
         setMemoryCache(cacheKey, clean);
         AsyncStorage.setItem(
           `${COMMENTS_STORAGE_PREFIX}${cacheKey}`,
@@ -428,21 +670,20 @@ export async function prefetchComments(
   return reqPromise;
 }
 
-const triggerHaptic = (_duration = 12) => {};
+/* -------------------------------------------------------------------------
+ * Smart Date & Count Formatting (< 7d: m/h/d, >= 7d: 1w, 2w, ...)
+ * ---------------------------------------------------------------------- */
 
 const formatDate = (iso: string): string => {
   try {
-    const d = new Date(iso);
-    const ts = d.getTime();
+    const ts = new Date(iso).getTime();
     if (isNaN(ts)) return "";
     const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
     if (diffSec < 45) return "Just now";
     if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m`;
     if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h`;
     if (diffSec < 604800) return `${Math.floor(diffSec / 86400)}d`;
-    return `${String(d.getDate()).padStart(2, "0")}-${String(
-      d.getMonth() + 1
-    ).padStart(2, "0")}-${String(d.getFullYear()).slice(-2)}`;
+    return `${Math.floor(diffSec / 604800)}w`;
   } catch {
     return "";
   }
@@ -532,28 +773,6 @@ const CommentSkeleton = memo(() => (
   </View>
 ));
 
-export type Comment = {
-  _id: string;
-  clientRequestId?: string;
-  isPosting?: boolean;
-  by: {
-    _id?: string;
-    name?: string;
-    username?: string;
-    userId?: string;
-    image?: string;
-    imageMd?: string;
-    imageSm?: string;
-    profileLevel?: number;
-  };
-  userEmail?: string;
-  userName?: string;
-  userHandle?: string;
-  userImage?: string;
-  text: string;
-  createdAt: string;
-};
-
 type Props = {
   visible: boolean;
   reload?: () => void;
@@ -602,8 +821,6 @@ const CommentRow = memo(
       [item, onLongPressMine]
     );
 
-    const isPending = Boolean(item.isPosting);
-
     return (
       <Pressable
         onPressIn={isMine ? onPressInMine : undefined}
@@ -611,9 +828,8 @@ const CommentRow = memo(
         onLongPress={isMine ? handleLongPressRow : undefined}
         style={({ pressed }) => [
           styles.commentItemWrapper,
-          isPending && styles.commentItemPosting,
           isSelected && styles.commentItemSelected,
-          pressed && isMine && styles.commentItemPressed,
+          pressed && isMine && !isSelected && styles.commentItemPressed,
         ]}
       >
         <View style={styles.commentItem}>
@@ -633,23 +849,18 @@ const CommentRow = memo(
                 onPress={handleProfileTap}
                 style={styles.authorTouchRow}
               >
-                <Text
-                  style={[styles.userName, isPending && styles.textSubtleGray]}
-                  numberOfLines={1}
-                >
+                <Text style={styles.userName} numberOfLines={1}>
                   {authorName}
                 </Text>
                 <Text style={styles.userHandle} numberOfLines={1}>
                   @{authorHandle}
                 </Text>
               </TouchableOpacity>
-              <Text style={styles.commentDate}>
-                {isPending ? "Posting..." : formatDate(item.createdAt)}
+              <Text style={styles.commentDate} numberOfLines={1}>
+                {formatDate(item.createdAt)}
               </Text>
             </View>
-            <Text style={[styles.commentText, isPending && styles.textSubtleGray]}>
-              {item.text}
-            </Text>
+            <Text style={styles.commentText}>{item.text}</Text>
           </View>
         </View>
       </Pressable>
@@ -771,6 +982,9 @@ const CommentsDrawer = ({
   const { isConnected } = useNetworkStatus();
 
   const [comments, setComments] = useState<Comment[]>([]);
+  const commentsLenRef = useRef(0);
+  commentsLenRef.current = comments.length;
+
   const [totalCount, setTotalCount] = useState<number>(() =>
     typeof initialTotalCount === "number"
       ? initialTotalCount
@@ -789,8 +1003,6 @@ const CommentsDrawer = ({
   const [loadingMore, setLoadingMore] = useState(false);
 
   const mountedRef = useRef(true);
-  const visibleRef = useRef(visible);
-  visibleRef.current = visible;
   const nextCursorRef = useRef<string | null>(null);
   const totalCountRef = useRef(totalCount);
   totalCountRef.current = totalCount;
@@ -807,6 +1019,13 @@ const CommentsDrawer = ({
   initialTotalRef.current = initialTotalCount;
   const onCommentCountChangeRef = useRef(onCommentCountChange);
   onCommentCountChangeRef.current = onCommentCountChange;
+  const onCommentsUpdatedRef = useRef(onCommentsUpdated);
+  onCommentsUpdatedRef.current = onCommentsUpdated;
+  const activeCacheKey = chapterId
+    ? commentsCacheKey(chapterId, isQuestion)
+    : "";
+  const activeCacheKeyRef = useRef(activeCacheKey);
+  activeCacheKeyRef.current = activeCacheKey;
 
   const updateTotalCount = useCallback((next: number) => {
     const safe = Math.max(0, next);
@@ -815,11 +1034,53 @@ const CommentsDrawer = ({
     onCommentCountChangeRef.current?.(safe);
   }, []);
 
+  // Register live UI listener for silent background outbox updates
+  useEffect(() => {
+    const listener: OutboxListener = {
+      onConfirmed: (cacheKey, tempId, realComment) => {
+        if (!mountedRef.current || cacheKey !== activeCacheKeyRef.current) {
+          return;
+        }
+        setComments((prev) => {
+          const withoutDup = prev.filter(
+            (c) =>
+              c._id !== realComment._id &&
+              (!c.clientRequestId ||
+                c.clientRequestId !== realComment.clientRequestId ||
+                c._id === tempId)
+          );
+          const replaced = withoutDup.some((c) => c._id === tempId);
+          const next = replaced
+            ? withoutDup.map((c) => (c._id === tempId ? realComment : c))
+            : [realComment, ...withoutDup];
+          persistCommentsCache(cacheKey, next, onCommentsUpdatedRef.current);
+          return next;
+        });
+      },
+      onRejected: (cacheKey, tempId, text, reason) => {
+        if (!mountedRef.current) return;
+        if (cacheKey === activeCacheKeyRef.current) {
+          setComments((prev) => prev.filter((c) => c._id !== tempId));
+          updateTotalCount(totalCountRef.current - 1);
+          setRestoreDraftSignal({ id: Date.now(), text });
+        }
+        showToast({ title: reason });
+      },
+    };
+    activeOutboxListener = listener;
+    return () => {
+      if (activeOutboxListener === listener) {
+        activeOutboxListener = null;
+      }
+    };
+  }, [showToast, updateTotalCount]);
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       fetchAbortRef.current?.abort();
+      appendAbortRef.current?.abort();
       if (shimmerTimerRef.current) clearTimeout(shimmerTimerRef.current);
     };
   }, []);
@@ -892,7 +1153,6 @@ const CommentsDrawer = ({
     );
   }, [onClose, drawerHeightSV, translateY, hasActiveMenuSV]);
 
-  // Android Hardware Back stack: ProfileSheet -> ConfirmSheet -> DeleteMenu -> Drawer
   useEffect(() => {
     if (!visible) return;
     const sub = BackHandler.addEventListener("hardwareBackPress", () => {
@@ -975,10 +1235,12 @@ const CommentsDrawer = ({
       }
 
       const cacheKey = commentsCacheKey(chapterId, isQuestion);
+      await Promise.all([ensureOutboxLoaded(), ensurePendingDeletesLoaded()]);
+
       const hasKnownData =
         hasHydratedCache ||
         commentsMemoryCache.has(cacheKey) ||
-        getPendingPosts(cacheKey).length > 0;
+        getOutboxForThread(cacheKey).length > 0;
 
       if (!isConnected) {
         setLoading(false);
@@ -1011,7 +1273,6 @@ const CommentsDrawer = ({
         setLoadingMore(true);
       } else if (!hasKnownData) {
         setLoading(true);
-        // Hard shimmer cap: never stay stuck in skeleton on Vercel cold starts
         shimmerTimerRef.current = setTimeout(() => {
           if (mountedRef.current && fetchAbortRef.current === controller) {
             setLoading(false);
@@ -1021,9 +1282,6 @@ const CommentsDrawer = ({
       }
 
       try {
-        await ensurePendingDeletesLoaded();
-
-        // Coalesce with any in-flight prefetchComments call to avoid duplicate cold-start queries
         if (!append && !cursorId) {
           const inflightPrefetch = prefetchInFlight.get(cacheKey);
           if (inflightPrefetch) {
@@ -1034,14 +1292,12 @@ const CommentsDrawer = ({
               const valid = prefetched.filter(
                 (c) => !pendingDeleteIds.has(String(c._id))
               );
-              const merged = mergeWithPending(cacheKey, valid);
+              const merged = mergeWithOutbox(cacheKey, valid);
               setComments((prev) =>
                 areCommentListsEqual(prev, merged) ? prev : merged
               );
-              const pendingCount = getPendingPosts(cacheKey).length;
-              updateTotalCount(
-                Math.max(valid.length + pendingCount, totalCountRef.current)
-              );
+              const pendingCount = getOutboxForThread(cacheKey).length;
+              updateTotalCount(valid.length + pendingCount);
               return;
             }
           }
@@ -1058,7 +1314,7 @@ const CommentsDrawer = ({
             ...(cursorId ? { cursor: cursorId } : {}),
           },
           headers,
-          timeout: 12000,
+          timeout: 15000,
           signal: controller.signal,
         });
 
@@ -1085,9 +1341,8 @@ const CommentsDrawer = ({
               ];
             });
           } else {
-            // Persist even empty [] so reopening a 0-comment chapter paints immediately
-            persistCommentsCache(cacheKey, valid, onCommentsUpdated);
-            const merged = mergeWithPending(cacheKey, valid);
+            persistCommentsCache(cacheKey, valid, onCommentsUpdatedRef.current);
+            const merged = mergeWithOutbox(cacheKey, valid);
             setComments((prev) =>
               areCommentListsEqual(prev, merged) ? prev : merged
             );
@@ -1101,17 +1356,20 @@ const CommentsDrawer = ({
           setHasMore(
             serverHasMore && Boolean(nextCursorRef.current || valid.length > 0)
           );
-          const pendingCount = getPendingPosts(cacheKey).length;
-          const hiddenPendingDeleteCount = Array.isArray(freshComments)
-            ? freshComments.filter((c) => pendingDeleteIds.has(String(c?._id))).length
-            : 0;
+
+          const pendingCount = getOutboxForThread(cacheKey).length;
+          const hiddenPendingDeleteCount = freshComments.filter((c) =>
+            pendingDeleteIds.has(String(c?._id))
+          ).length;
+
           if (serverTotal !== null) {
-            const adjustedServerTotal = Math.max(0, serverTotal - hiddenPendingDeleteCount);
-            updateTotalCount(
-              Math.max(adjustedServerTotal + pendingCount, valid.length + pendingCount)
+            const adjustedServerTotal = Math.max(
+              0,
+              serverTotal - hiddenPendingDeleteCount
             );
+            updateTotalCount(adjustedServerTotal + pendingCount);
           } else if (!append) {
-            updateTotalCount(Math.max(valid.length + pendingCount, totalCountRef.current));
+            updateTotalCount(valid.length + pendingCount);
           }
         } else if (!append && !hasKnownData) {
           setFetchError("error");
@@ -1132,7 +1390,10 @@ const CommentsDrawer = ({
         if (mountedRef.current) {
           if (append && appendAbortRef.current === controller) {
             setLoadingMore(false);
-          } else if (!append && (!fetchAbortRef.current || fetchAbortRef.current === controller)) {
+          } else if (
+            !append &&
+            (!fetchAbortRef.current || fetchAbortRef.current === controller)
+          ) {
             setLoading(false);
             setLoadingMore(false);
           }
@@ -1145,17 +1406,17 @@ const CommentsDrawer = ({
       isConnected,
       accessToken,
       user?.email,
-      onCommentsUpdated,
       updateTotalCount,
     ]
   );
 
-  // Unified open/hydrate/fetch lifecycle (eliminates 0-comment shimmer race condition)
+  // Unified open / hydrate / fetch lifecycle
   useEffect(() => {
     if (!visible) {
       setLoading(false);
       setLoadingMore(false);
       fetchAbortRef.current?.abort();
+      appendAbortRef.current?.abort();
       if (shimmerTimerRef.current) {
         clearTimeout(shimmerTimerRef.current);
         shimmerTimerRef.current = null;
@@ -1194,78 +1455,99 @@ const CommentsDrawer = ({
     totalCountRef.current = resetCount;
     setTotalCount(resetCount);
 
-    const memHit = getMemoryCache(cacheKey);
-    const fallbackInit = initialCommentsRef.current;
-    const pendingNow = getPendingPosts(cacheKey);
-    const expectedNonEmpty = resetCount > 0;
-
-    if (memHit !== undefined && (!expectedNonEmpty || memHit.length > 0)) {
-      const clean = stripTempComments(memHit);
-      setComments(mergeWithPending(cacheKey, clean));
-      setLoading(false);
-      void fetchComments(null, false, true);
-      return;
-    }
-
-    if (Array.isArray(fallbackInit) && fallbackInit.length > 0) {
-      const valid = stripTempComments(fallbackInit);
-      setMemoryCache(cacheKey, valid);
-      setComments(mergeWithPending(cacheKey, valid));
-      setLoading(false);
-      void fetchComments(null, false, true);
-      return;
-    }
-
-    if (pendingNow.length > 0) {
-      setComments(pendingNow);
-      setLoading(false);
-      void fetchComments(null, false, true);
-      return;
-    }
-
-    // Check AsyncStorage before showing shimmer; ignore stale empty [] if count > 0
     let cancelled = false;
-    setLoading(true);
-    AsyncStorage.getItem(`${COMMENTS_STORAGE_PREFIX}${cacheKey}`)
-      .then((raw) => {
+    void (async () => {
+      await Promise.all([ensureOutboxLoaded(), ensurePendingDeletesLoaded()]);
+      if (cancelled || !mountedRef.current) return;
+
+      const memHit = getMemoryCache(cacheKey);
+      const fallbackInit = initialCommentsRef.current;
+      const pendingNow = getOutboxForThread(cacheKey);
+      const expectedNonEmpty = resetCount > 0;
+
+      if (memHit !== undefined && (!expectedNonEmpty || memHit.length > 0)) {
+        const clean = stripTempComments(memHit).filter(
+          (c) => !pendingDeleteIds.has(String(c._id))
+        );
+        setComments(mergeWithOutbox(cacheKey, clean));
+        setLoading(false);
+        void fetchComments(null, false, true);
+        return;
+      }
+
+      if (Array.isArray(fallbackInit) && fallbackInit.length > 0) {
+        const valid = stripTempComments(fallbackInit).filter(
+          (c) => !pendingDeleteIds.has(String(c._id))
+        );
+        setMemoryCache(cacheKey, valid);
+        setComments(mergeWithOutbox(cacheKey, valid));
+        setLoading(false);
+        void fetchComments(null, false, true);
+        return;
+      }
+
+      if (pendingNow.length > 0) {
+        setComments(pendingNow);
+        setLoading(false);
+        void fetchComments(null, false, true);
+        return;
+      }
+
+      setLoading(true);
+      try {
+        const raw = await AsyncStorage.getItem(
+          `${COMMENTS_STORAGE_PREFIX}${cacheKey}`
+        );
         if (cancelled || !mountedRef.current) return;
         let hydratedFromDisk = false;
         if (raw) {
-          try {
-            const parsed = JSON.parse(raw);
-            if (Array.isArray(parsed) && (!expectedNonEmpty || parsed.length > 0)) {
-              const valid = stripTempComments(parsed);
-              setMemoryCache(cacheKey, valid);
-              setComments(mergeWithPending(cacheKey, valid));
-              setLoading(false);
-              hydratedFromDisk = true;
-            }
-          } catch {}
+          const parsed = JSON.parse(raw);
+          if (
+            Array.isArray(parsed) &&
+            (!expectedNonEmpty || parsed.length > 0)
+          ) {
+            const valid = stripTempComments(parsed).filter(
+              (c) => !pendingDeleteIds.has(String(c._id))
+            );
+            setMemoryCache(cacheKey, valid);
+            setComments(mergeWithOutbox(cacheKey, valid));
+            setLoading(false);
+            hydratedFromDisk = true;
+          }
         }
         void fetchComments(null, false, hydratedFromDisk);
-      })
-      .catch(() => {
+      } catch {
         if (!cancelled && mountedRef.current) {
           void fetchComments(null, false, false);
         }
-      });
+      }
+    })();
 
     return () => {
       cancelled = true;
     };
   }, [visible, chapterId, isQuestion]);
 
-  // Auto-recover if drawer opened while offline or before auth settled, and flush pending deletes
+  // On reconnect or reopen, silently flush outbox + pending deletes
   useEffect(() => {
     if (visible && chapterId && isConnected) {
+      void flushCommentOutbox(accessToken, user?.email, true);
       void flushPendingCommentDeletes(accessToken, user?.email).then(() => {
         if (fetchError === "offline" && mountedRef.current) {
           setFetchError(null);
-          void fetchComments(null, false, comments.length > 0);
+          void fetchComments(null, false, commentsLenRef.current > 0);
         }
       });
     }
-  }, [visible, chapterId, isConnected, fetchError, fetchComments, comments.length, accessToken, user?.email]);
+  }, [
+    visible,
+    chapterId,
+    isConnected,
+    fetchError,
+    fetchComments,
+    accessToken,
+    user?.email,
+  ]);
 
   // Android keyboard sync without double-jump layout fights
   const syncAndroidKeyboardOffset = useCallback(
@@ -1481,7 +1763,9 @@ const CommentsDrawer = ({
       if (myEmail && commentEmail && myEmail === commentEmail) return true;
 
       const myHandle = (user.userId || "").replace(/^@/, "").trim().toLowerCase();
-      const authorHandle = String(item?.by?.userId || (item as any).userHandle || "")
+      const authorHandle = String(
+        item?.by?.userId || (item as any).userHandle || ""
+      )
         .replace(/^@/, "")
         .trim()
         .toLowerCase();
@@ -1570,7 +1854,7 @@ const CommentsDrawer = ({
   const handleLongPress = useCallback(
     (item: Comment, e: any) => {
       if (!isMyComment(item)) return;
-      triggerHaptic(12);
+      triggerHaptic("light");
 
       const touchX =
         e.nativeEvent?.pageX ??
@@ -1618,23 +1902,22 @@ const CommentsDrawer = ({
       if (deletingIdsRef.current.has(commentIdToDelete)) return;
 
       const cacheKey = commentsCacheKey(chapterId, isQuestion);
-      const isPendingOptimistic =
-        Boolean(targetComment.isPosting) ||
+      const isQueuedLocal =
         String(commentIdToDelete).startsWith("posting_") ||
-        getPendingPosts(cacheKey).some((c) => c._id === commentIdToDelete);
+        outboxItems.some((e) => e.tempId === commentIdToDelete);
 
-      if (isPendingOptimistic) {
-        cancelledTempIds.add(commentIdToDelete);
-        removePendingPost(cacheKey, commentIdToDelete);
+      if (isQueuedLocal) {
+        addCancelledTempId(commentIdToDelete);
+        await removeOutboxEntry(commentIdToDelete);
         closeConfirmSheet();
-        triggerHaptic(12);
+        triggerHaptic("light");
         setComments((prev) => {
           const updated = prev.filter((c) => c._id !== commentIdToDelete);
-          persistCommentsCache(cacheKey, updated, onCommentsUpdated);
+          persistCommentsCache(cacheKey, updated, onCommentsUpdatedRef.current);
           return updated;
         });
         updateTotalCount(totalCountRef.current - 1);
-        showToast({ title: "Comment deleted" });
+        showToast({ title: "Comment removed" });
         return;
       }
 
@@ -1646,7 +1929,7 @@ const CommentsDrawer = ({
 
       deletingIdsRef.current.add(commentIdToDelete);
       closeConfirmSheet();
-      triggerHaptic(12);
+      triggerHaptic("light");
 
       let removedIndex = 0;
 
@@ -1654,75 +1937,72 @@ const CommentsDrawer = ({
         const idx = prev.findIndex((c) => c._id === commentIdToDelete);
         removedIndex = idx >= 0 ? idx : 0;
         const updated = prev.filter((c) => c._id !== commentIdToDelete);
-        persistCommentsCache(cacheKey, updated, onCommentsUpdated);
+        persistCommentsCache(cacheKey, updated, onCommentsUpdatedRef.current);
         return updated;
       });
       updateTotalCount(totalCountRef.current - 1);
       await addPendingDelete(commentIdToDelete, chapterId);
 
-      await enqueueThreadMutation(cacheKey, async () => {
-        try {
-          const headers = await buildAuthHeaders(accessToken, user?.email);
-          const res = await deleteCommentOnServer(
-            commentIdToDelete,
-            chapterId,
-            headers
-          );
+      try {
+        const headers = await buildAuthHeaders(accessToken, user?.email);
+        const res = await deleteCommentOnServer(
+          commentIdToDelete,
+          chapterId,
+          headers
+        );
 
-          if (res?.data?.success) {
-            await removePendingDelete(commentIdToDelete);
-            void trackEvent("comment_delete", {
-              chapter_id: String(chapterId || ""),
-              is_qna: Boolean(isQuestion),
-            });
-            if (mountedRef.current) {
-              showToast({ title: "Comment deleted" });
-            }
-          } else {
-            throw new Error(res?.data?.message || "Failed to delete comment");
+        if (res?.data?.success) {
+          await removePendingDelete(commentIdToDelete);
+          void trackEvent("comment_delete", {
+            chapter_id: String(chapterId || ""),
+            is_qna: Boolean(isQuestion),
+          });
+          if (mountedRef.current) {
+            showToast({ title: "Comment deleted" });
           }
-        } catch (err: any) {
-          const status = err?.response?.status;
-          if (status === 404) {
-            // Already deleted on server
-            await removePendingDelete(commentIdToDelete);
-            if (mountedRef.current) {
-              showToast({ title: "Comment deleted" });
-            }
-          } else if (status === 403 || status === 400) {
-            await removePendingDelete(commentIdToDelete);
-            setComments((prev) => {
-              if (prev.some((c) => c._id === commentIdToDelete)) return prev;
-              const next = [...prev];
-              const insertAt = Math.min(removedIndex, next.length);
-              next.splice(insertAt, 0, targetComment);
-              persistCommentsCache(cacheKey, next, onCommentsUpdated);
-              return next;
-            });
-            updateTotalCount(totalCountRef.current + 1);
-            if (mountedRef.current) {
-              showToast({
-                title:
-                  err?.response?.data?.message ||
-                  (status === 403
-                    ? "You can only delete your own comment."
-                    : "Could not delete comment."),
-              });
-            }
-          } else {
-            // Transient/network error: keep in @pending_comment_deletes so it flushes on reconnect/reopen
-            console.warn(
-              "Delete comment transient warning:",
-              err?.response?.status || err?.code || err?.message
-            );
-            if (mountedRef.current) {
-              showToast({ title: "Comment deleted" });
-            }
-          }
-        } finally {
-          deletingIdsRef.current.delete(commentIdToDelete);
+        } else {
+          throw new Error(res?.data?.message || "Failed to delete comment");
         }
-      });
+      } catch (err: any) {
+        const status = err?.response?.status;
+        if (status === 404) {
+          await removePendingDelete(commentIdToDelete);
+          if (mountedRef.current) {
+            showToast({ title: "Comment deleted" });
+          }
+        } else if (status === 403 || status === 400) {
+          await removePendingDelete(commentIdToDelete);
+          setComments((prev) => {
+            if (prev.some((c) => c._id === commentIdToDelete)) return prev;
+            const next = [...prev];
+            const insertAt = Math.min(removedIndex, next.length);
+            next.splice(insertAt, 0, targetComment);
+            persistCommentsCache(cacheKey, next, onCommentsUpdatedRef.current);
+            return next;
+          });
+          updateTotalCount(totalCountRef.current + 1);
+          if (mountedRef.current) {
+            showToast({
+              title:
+                err?.response?.data?.message ||
+                (status === 403
+                  ? "You can only delete your own comment."
+                  : "Could not delete comment."),
+            });
+          }
+        } else {
+          // Silent queue: retries automatically on reconnect or reopen
+          console.warn(
+            "Delete queued for sync:",
+            err?.response?.status || err?.code || err?.message
+          );
+          if (mountedRef.current) {
+            showToast({ title: "Queued to delete — will sync shortly" });
+          }
+        }
+      } finally {
+        deletingIdsRef.current.delete(commentIdToDelete);
+      }
     },
     [
       chapterId,
@@ -1731,24 +2011,17 @@ const CommentsDrawer = ({
       accessToken,
       user?.email,
       closeConfirmSheet,
-      onCommentsUpdated,
       showToast,
       updateTotalCount,
     ]
   );
 
-  // 0ms Instagram/YouTube-style instant optimistic POST with background sync
+  // 0ms Local-First Outbox POST (instant normal UI, zero "Sending..." wait, silent background sync)
   const handleSend = useCallback(
     async (submittedText: string) => {
       const now = Date.now();
       if (now - lastSendTapRef.current < SEND_COOLDOWN_MS) {
         setRestoreDraftSignal({ id: now, text: submittedText });
-        return;
-      }
-
-      if (!isConnected) {
-        setRestoreDraftSignal({ id: now, text: submittedText });
-        showToast({ title: "Please connect to the Internet." });
         return;
       }
 
@@ -1793,175 +2066,35 @@ const CommentsDrawer = ({
       };
 
       const cacheKey = commentsCacheKey(validChapterId, isQuestion);
-      addPendingPost(cacheKey, optimisticComment);
       setFetchError(null);
       setComments((prev) => [optimisticComment, ...prev]);
       updateTotalCount(totalCountRef.current + 1);
-      triggerHaptic(10);
+      triggerHaptic("select");
 
-      void enqueueThreadMutation(cacheKey, async () => {
-        try {
-          if (cancelledTempIds.has(tempId)) {
-            cancelledTempIds.delete(tempId);
-            return;
-          }
-
-          const headers = await buildAuthHeaders(accessToken, user?.email);
-          const payload = {
-            chapterId: validChapterId,
-            text: trimmed,
-            isQna: Boolean(isQuestion),
-            qna: isQuestion ? 1 : 0,
-            clientRequestId,
-          };
-          const requestConfig = { headers, timeout: 12000 };
-
-          const postCommentOnce = async () => {
-            return await api.post("/chapter/comment/add", payload, requestConfig);
-          };
-
-          let res: any;
-          try {
-            res = await postCommentOnce();
-          } catch (firstErr: any) {
-            const status = firstErr?.response?.status;
-            const isTransient =
-              !firstErr?.isOfflineBlocked &&
-              (!status || status >= 500 || firstErr?.code === "ECONNABORTED");
-            if (!isTransient) throw firstErr;
-            // Safe idempotent retry using the same clientRequestId
-            res = await postCommentOnce();
-          }
-
-          const isSuccess =
-            res?.data?.success === true ||
-            res?.status === 200 ||
-            res?.status === 201;
-
-          if (!isSuccess) {
-            throw new Error(res?.data?.message || "Failed to post comment");
-          }
-
-          const realComment = res.data?.comment || res.data?.data;
-          if (!realComment?._id) {
-            throw new Error("Invalid server response");
-          }
-          const realId = String(realComment._id);
-
-          // If user deleted this comment while Vercel POST was still in-flight
-          if (cancelledTempIds.has(tempId)) {
-            cancelledTempIds.delete(tempId);
-            await api
-              .post(
-                "/chapter/comment/remove",
-                { commentId: realId, chapterId: validChapterId },
-                { headers, timeout: 10000 }
-              )
-              .catch(() => {});
-            return;
-          }
-
-          const finalizedComment: Comment = {
-            ...optimisticComment,
-            ...(typeof realComment === "object" ? realComment : {}),
-            _id: realId,
-            clientRequestId,
-            isPosting: false,
-            by: {
-              _id: user?._id || realComment?.by?._id,
-              name: user?.name || realComment?.by?.name || "You",
-              userId: user?.userId || realComment?.by?.userId || "you",
-              image: myAvatar || realComment?.by?.image || user?.image,
-              imageMd: (user as any)?.imageMd || realComment?.by?.imageMd,
-              imageSm: (user as any)?.imageSm || realComment?.by?.imageSm,
-              profileLevel:
-                user?.profileLevel || realComment?.by?.profileLevel || 1,
-            },
-            userEmail: user?.email,
-            text: trimmed,
-          };
-
-          void trackEvent("comment_post", {
-            chapter_id: validChapterId,
-            is_qna: Boolean(isQuestion),
-          });
-
-          removePendingPost(cacheKey, tempId);
-
-          if (mountedRef.current) {
-            setComments((prev) => {
-              const withoutDup = prev.filter(
-                (c) =>
-                  c._id !== realId &&
-                  (!c.clientRequestId ||
-                    c.clientRequestId !== clientRequestId ||
-                    c._id === tempId)
-              );
-              const replaced = withoutDup.some((c) => c._id === tempId);
-              const next = replaced
-                ? withoutDup.map((c) =>
-                    c._id === tempId ? finalizedComment : c
-                  )
-                : [finalizedComment, ...withoutDup];
-              persistCommentsCache(cacheKey, next, onCommentsUpdated);
-              return next;
-            });
-          } else {
-            const cachedList = stripTempComments(
-              getMemoryCache(cacheKey) || []
-            );
-            const updatedCache = [
-              finalizedComment,
-              ...cachedList.filter(
-                (c) =>
-                  String(c._id) !== realId &&
-                  (!clientRequestId || c.clientRequestId !== clientRequestId)
-              ),
-            ];
-            persistCommentsCache(cacheKey, updatedCache, onCommentsUpdated);
-          }
-        } catch (err: any) {
-          removePendingPost(cacheKey, tempId);
-          if (cancelledTempIds.has(tempId)) {
-            cancelledTempIds.delete(tempId);
-            return;
-          }
-          const msg =
-            err?.response?.data?.message ||
-            (err?.code === "ECONNABORTED"
-              ? "Request timed out. Please try again."
-              : !err?.response
-                ? "Connection unstable. Please try again."
-                : err?.message) ||
-            "Could not post comment";
-          console.warn(
-            "Comment post warning:",
-            err?.response?.status || err?.code || err?.message
-          );
-          recordCrashlyticsError(err, `comment_post:${validChapterId}`);
-          updateTotalCount(totalCountRef.current - 1);
-          if (mountedRef.current) {
-            setComments((prev) => prev.filter((c) => c._id !== tempId));
-            setRestoreDraftSignal({ id: Date.now(), text: trimmed });
-          }
-          if (!err?.isOfflineBlocked) {
-            if (visibleRef.current && mountedRef.current) {
-              showToast({ title: msg });
-            } else {
-              showToast({ title: "Comment failed to send. Reopen comments to retry." });
-            }
-          }
-        }
+      await enqueueOutboxEntry({
+        tempId,
+        cacheKey,
+        chapterId: validChapterId,
+        isQuestion: Boolean(isQuestion),
+        clientRequestId,
+        text: trimmed,
+        comment: optimisticComment,
+        attempts: 0,
+        nextRetryAt: 0,
+        queuedAt: now,
       });
+
+      if (isConnected) {
+        void flushCommentOutbox(accessToken, user?.email, true);
+      }
     },
     [
-      isConnected,
       chapterId,
       isQuestion,
+      isConnected,
       user,
       cachedUserAvatar,
       accessToken,
-      onCommentsUpdated,
       showToast,
       updateTotalCount,
     ]
@@ -2325,7 +2458,7 @@ const styles = StyleSheet.create({
     color: ACCENT,
   },
   listContent: {
-    paddingHorizontal: 20,
+    paddingHorizontal: 16,
     paddingBottom: 24,
     flexGrow: 1,
   },
@@ -2334,20 +2467,17 @@ const styles = StyleSheet.create({
     alignItems: "center",
   },
   commentItemWrapper: {
-    borderRadius: 10,
-    paddingHorizontal: 4,
-  },
-  commentItemPosting: {
-    opacity: 0.6,
-  },
-  textSubtleGray: {
-    color: "#9ca3af",
+    borderRadius: 12,
+    paddingHorizontal: 8,
+    borderWidth: 1,
+    borderColor: "transparent",
   },
   commentItemSelected: {
-    backgroundColor: "rgba(255, 255, 255, 0.06)",
+    backgroundColor: "rgba(0, 210, 180, 0.08)",
+    borderColor: "rgba(0, 210, 180, 0.28)",
   },
   commentItemPressed: {
-    backgroundColor: "rgba(255, 255, 255, 0.03)",
+    backgroundColor: "rgba(255, 255, 255, 0.04)",
   },
   commentItem: {
     flexDirection: "row",
@@ -2367,32 +2497,37 @@ const styles = StyleSheet.create({
   commentContent: {
     flex: 1,
     gap: 4,
+    minWidth: 0,
   },
   commentMeta: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 6,
-    flexWrap: "wrap",
+    justifyContent: "space-between",
+    gap: 8,
   },
   authorTouchRow: {
     flexDirection: "row",
     alignItems: "center",
     gap: 5,
-    flexShrink: 1,
+    flex: 1,
+    minWidth: 0,
   },
   userName: {
     fontSize: 13.5,
     fontWeight: "600",
-    color: "#e5e7eb",
+    color: "#f1f5f9",
+    flexShrink: 0,
   },
   userHandle: {
     fontSize: 11.5,
     fontWeight: "500",
     color: "#9ca3af",
+    flexShrink: 1,
   },
   commentDate: {
     fontSize: 11,
     color: "#6b7280",
+    flexShrink: 0,
   },
   commentText: {
     fontSize: 14,
@@ -2401,6 +2536,7 @@ const styles = StyleSheet.create({
   },
   skeletonList: {
     paddingTop: 2,
+    paddingHorizontal: 8,
   },
   skeletonRow: {
     flexDirection: "row",
@@ -2524,9 +2660,9 @@ const styles = StyleSheet.create({
     position: "absolute",
     zIndex: 10002,
     elevation: 12,
-    backgroundColor: "#1c1c1e",
+    backgroundColor: "#1c1c21",
     borderWidth: 1,
-    borderColor: "rgba(255, 255, 255, 0.12)",
+    borderColor: "rgba(255, 255, 255, 0.14)",
     borderRadius: 16,
   },
   floatingDeleteInner: {

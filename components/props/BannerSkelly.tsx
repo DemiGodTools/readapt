@@ -15,8 +15,10 @@ import pallete from "../../lib/Colors";
 
 const { width } = Dimensions.get("window");
 
-export const BANNER_CARD_WIDTH = Math.min(Math.round(width * 0.74), 285);
-export const BANNER_CARD_HEIGHT = Math.round(BANNER_CARD_WIDTH * (4 / 3));
+export const BANNER_CARD_WIDTH = Math.min(Math.round(width * 0.86), 380);
+export const BANNER_CARD_HEIGHT = Math.round((BANNER_CARD_WIDTH * 3) / 4);
+export const BANNER_STACK_INTERVAL = 18;
+export const BANNER_STACK_SCALE_INTERVAL = 0.05;
 
 // Google Material Design 3 (MD3) Dark Tonal Surface & Shimmer Palette
 const MD3_SURFACE_CONTAINER = "#111625";
@@ -25,9 +27,8 @@ const MD3_SHIMMER_ELEVATED = ["#171E30", "#25304A", "#171E30"];
 const MD3_SHIMMER_ACCENT = ["#132630", "#1E3B4A", "#132630"];
 const MD3_SHIMMER_SIDE = ["#0D121E", "#161E30", "#0D121E"];
 
-// Peeking Side Card Geometry matching BannerSlider parallax modeConfig
-const SIDE_CARD_SCALE = 0.88;
-const PEEK_OFFSET = 38;
+// Peeking Side Card Geometry matching BannerSlider horizontal-stack modeConfig
+const SIDE_CARD_TRANSLATE = width - BANNER_STACK_INTERVAL;
 
 export default function BannerSkelly() {
   // Subtle MD3 tonal breathing wave across the skeleton slider
@@ -59,7 +60,7 @@ export default function BannerSkelly() {
       <Animated.View
         style={[
           styles.carouselStage,
-          { height: BANNER_CARD_HEIGHT + 10 },
+          { height: BANNER_CARD_HEIGHT + 8 },
           animatedPulseStyle,
         ]}
       >
@@ -72,8 +73,8 @@ export default function BannerSkelly() {
               width: BANNER_CARD_WIDTH,
               height: BANNER_CARD_HEIGHT,
               transform: [
-                { translateX: -PEEK_OFFSET },
-                { scale: SIDE_CARD_SCALE },
+                { translateX: -BANNER_STACK_INTERVAL },
+                { scale: 1 - BANNER_STACK_SCALE_INTERVAL },
               ],
             },
           ]}
@@ -106,8 +107,8 @@ export default function BannerSkelly() {
               width: BANNER_CARD_WIDTH,
               height: BANNER_CARD_HEIGHT,
               transform: [
-                { translateX: PEEK_OFFSET },
-                { scale: SIDE_CARD_SCALE },
+                { translateX: BANNER_STACK_INTERVAL },
+                { scale: 1 - BANNER_STACK_SCALE_INTERVAL },
               ],
             },
           ]}
@@ -131,7 +132,7 @@ export default function BannerSkelly() {
           </View>
         </View>
 
-        {/* Center Focal 3:4 Card Skeleton (Exact BannerCard Anatomy) */}
+        {/* Center Focal 16:9 Card Skeleton (Exact BannerCard Anatomy) */}
         <View
           style={[
             styles.centerCard,
@@ -151,13 +152,22 @@ export default function BannerSkelly() {
           {/* Subtle MD3 Bottom Scrim for Tonal Hierarchy */}
           <LinearGradient
             colors={[
-              "rgba(19, 12, 37, 0.05)",
-              "rgba(19, 12, 37, 0.55)",
-              "rgba(13, 8, 26, 0.94)",
+              "rgba(11, 15, 23, 0.04)",
+              "rgba(11, 15, 23, 0.55)",
+              "rgba(11, 15, 23, 0.94)",
             ]}
             locations={[0, 0.55, 1]}
             style={StyleSheet.absoluteFillObject}
           />
+
+          {/* Top-Left Type Pill Skeleton */}
+          <View style={styles.topLeftPillWrap}>
+            <Shimmer
+              shimmerColors={MD3_SHIMMER_ELEVATED}
+              duration={1500}
+              style={styles.typePillSkelly}
+            />
+          </View>
 
           {/* Top-Right Circular Media Badge Skeleton (Matches chapterMediaBadge) */}
           <View style={styles.topRightBadgeWrap}>
@@ -170,17 +180,11 @@ export default function BannerSkelly() {
 
           {/* Bottom Content Stack Skeleton (Matches bannerTitle, bannerAuthor, ctaButton) */}
           <View style={styles.bottomContent}>
-            {/* Title Line 1 */}
+            {/* Title Line */}
             <Shimmer
               shimmerColors={MD3_SHIMMER_ELEVATED}
               duration={1500}
               style={styles.titleLinePrimary}
-            />
-            {/* Title Line 2 */}
-            <Shimmer
-              shimmerColors={MD3_SHIMMER_ELEVATED}
-              duration={1500}
-              style={styles.titleLineSecondary}
             />
 
             {/* Author / Subtitle Metadata Line */}
@@ -232,12 +236,12 @@ const styles = StyleSheet.create({
   },
   sideCard: {
     position: "absolute",
-    borderRadius: 22,
-    backgroundColor: "#110B1F",
+    borderRadius: 16,
+    backgroundColor: "#111625",
     overflow: "hidden",
     borderWidth: 1,
-    borderColor: "rgba(255, 255, 255, 0.05)",
-    opacity: 0.52,
+    borderColor: "rgba(255, 255, 255, 0.06)",
+    opacity: 0.6,
   },
   leftPeekCard: {
     left: (width - BANNER_CARD_WIDTH) / 2,
@@ -249,24 +253,25 @@ const styles = StyleSheet.create({
   },
   sideCardBottom: {
     position: "absolute",
-    bottom: 18,
-    left: 16,
-    right: 16,
-    gap: 8,
+    bottom: 12,
+    left: 14,
+    right: 14,
+    gap: 6,
     opacity: 0.5,
   },
   sideTitleSkelly: {
-    width: "70%",
-    height: 16,
-    borderRadius: 8,
+    width: "68%",
+    height: 14,
+    borderRadius: 7,
   },
   sideSubSkelly: {
-    width: "45%",
-    height: 11,
-    borderRadius: 6,
+    width: "42%",
+    height: 10,
+    borderRadius: 5,
   },
   centerCard: {
-    borderRadius: 22,
+    borderRadius: 18,
+    aspectRatio: 4 / 3,
     backgroundColor: pallete.bgcard || MD3_SURFACE_CONTAINER,
     overflow: "hidden",
     borderWidth: 1,
@@ -276,65 +281,70 @@ const styles = StyleSheet.create({
     ...Platform.select({
       ios: {
         shadowColor: "#000",
-        shadowOffset: { width: 0, height: 10 },
-        shadowOpacity: 0.35,
-        shadowRadius: 16,
+        shadowOffset: { width: 0, height: 8 },
+        shadowOpacity: 0.34,
+        shadowRadius: 14,
       },
       android: {
-        elevation: 8,
+        elevation: 6,
       },
     }),
   },
   coverShimmer: {
     ...StyleSheet.absoluteFillObject,
-    borderRadius: 22,
+    borderRadius: 16,
+  },
+  topLeftPillWrap: {
+    position: "absolute",
+    top: 10,
+    left: 12,
+    zIndex: 10,
+  },
+  typePillSkelly: {
+    width: 58,
+    height: 18,
+    borderRadius: 9,
   },
   topRightBadgeWrap: {
     position: "absolute",
-    top: 14,
-    right: 14,
+    top: 10,
+    right: 12,
     zIndex: 10,
   },
   mediaIconSkelly: {
-    width: 32,
-    height: 32,
-    borderRadius: 16,
+    width: 28,
+    height: 28,
+    borderRadius: 14,
     borderWidth: 1,
     borderColor: "rgba(255, 255, 255, 0.1)",
   },
   bottomContent: {
     position: "absolute",
-    bottom: 16,
-    left: 16,
-    right: 16,
+    bottom: 12,
+    left: 14,
+    right: 14,
     zIndex: 10,
   },
   titleLinePrimary: {
-    width: "84%",
-    height: 18,
-    borderRadius: 9,
+    width: "72%",
+    height: 16,
+    borderRadius: 8,
     marginBottom: 6,
   },
-  titleLineSecondary: {
-    width: "56%",
-    height: 18,
-    borderRadius: 9,
-    marginBottom: 10,
-  },
   subtitleSkelly: {
-    width: "62%",
-    height: 12,
+    width: "52%",
+    height: 11,
     borderRadius: 6,
-    marginBottom: 14,
+    marginBottom: 9,
   },
   actionRow: {
     flexDirection: "row",
     alignItems: "center",
   },
   ctaButtonSkelly: {
-    width: 116,
-    height: 30,
-    borderRadius: 14,
+    width: 104,
+    height: 26,
+    borderRadius: 13,
   },
   paginationRow: {
     flexDirection: "row",

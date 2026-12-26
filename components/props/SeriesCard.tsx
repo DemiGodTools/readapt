@@ -13,6 +13,7 @@ import { useNavigation } from "@react-navigation/native";
 import { NativeStackNavigationProp } from "@react-navigation/native-stack";
 import { RootStackParamList } from "../nav/MainNavigation";
 import CachedImage from "./CachedImage";
+import MostJoinedBadge from "./MostJoinedBadge";
 import { safeNavigate } from "../../lib/safeNav";
 
 type Props = {
@@ -23,6 +24,7 @@ type Props = {
   chapterCount: number;
   type?: string;
   cardWidth?: number;
+  isMostJoined?: boolean;
   style?: any;
 };
 
@@ -34,6 +36,7 @@ const SeriesCard = ({
   chapterCount,
   type,
   cardWidth,
+  isMostJoined = false,
   style,
 }: Props) => {
   const scaleAnim = useRef(new Animated.Value(1)).current;
@@ -60,7 +63,13 @@ const SeriesCard = ({
   };
 
   const handlePress = () => {
-    safeNavigate(navigation, "SeriesOverview", { seriesId: id });
+    safeNavigate(navigation, "SeriesOverview", {
+      seriesId: id,
+      cover,
+      title,
+      author,
+      type,
+    });
   };
 
   const renderTitle = () => {
@@ -124,6 +133,23 @@ const SeriesCard = ({
             style={styles.seriesImage}
             letterSize={isSubtleMini ? 26 : 44}
           />
+
+          {/* Most Joined Badge (Top-Left, strictly single winning series) */}
+          {isMostJoined && (
+            <View
+              style={[
+                styles.mostJoinedPos,
+                isCompact && styles.compactMostJoinedPos,
+                isSubtleMini && styles.miniMostJoinedPos,
+              ]}
+            >
+              <MostJoinedBadge
+                variant="overlay"
+                compact={isCompact}
+                mini={isSubtleMini}
+              />
+            </View>
+          )}
 
           {/* Badge */}
           <View
@@ -280,6 +306,20 @@ const styles = StyleSheet.create({
     width: "100%",
     height: "100%",
     resizeMode: "cover",
+  },
+  mostJoinedPos: {
+    position: "absolute",
+    top: 0,
+    left: 0,
+    zIndex: 6,
+  },
+  compactMostJoinedPos: {
+    top: 0,
+    left: 0,
+  },
+  miniMostJoinedPos: {
+    top: 0,
+    left: 0,
   },
   seriesBadge: {
     position: "absolute",

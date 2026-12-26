@@ -80,6 +80,7 @@ interface ReaderMetaSectionProps {
   seriesData: ISeries | null;
   routeSeriesId?: string;
   cardHeight: number;
+  previewContent?: React.ReactNode;
   currentBgColor: string;
   currentBorderColor: string;
   isLiked: boolean;
@@ -110,6 +111,7 @@ export const ReaderMetaSection = memo(
     seriesData,
     routeSeriesId,
     cardHeight,
+    previewContent,
     currentBgColor,
     currentBorderColor,
     isLiked,
@@ -148,9 +150,12 @@ export const ReaderMetaSection = memo(
                 borderColor: currentBorderColor,
                 borderWidth: 1,
                 borderRadius: CARD_RADIUS,
+                overflow: "hidden",
               },
             ]}
-          />
+          >
+            {previewContent}
+          </View>
 
           <View style={styles.bookDetails}>
             <Text style={styles.bookTitle}>{book?.title}</Text>

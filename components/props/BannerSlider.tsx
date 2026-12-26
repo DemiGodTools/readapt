@@ -1,22 +1,19 @@
 // File: components/props/BannerSlider.tsx
-import React, { memo, useState, useCallback, useMemo, useEffect } from "react";
+import React, { memo, useState, useCallback, useMemo, useEffect, useRef } from "react";
 import {
   View,
   Text,
   StyleSheet,
-  Dimensions,
   Pressable,
   Platform,
+  AppState,
+  useWindowDimensions,
 } from "react-native";
 import Carousel from "react-native-reanimated-carousel";
 import Animated, {
   useSharedValue,
   useAnimatedStyle,
-  withRepeat,
-  withSequence,
   withTiming,
-  withSpring,
-  cancelAnimation,
   Easing,
   interpolate,
   interpolateColor,
@@ -25,7 +22,7 @@ import Animated, {
 } from "react-native-reanimated";
 import { LinearGradient } from "expo-linear-gradient";
 import Svg, { Path } from "react-native-svg";
-import { useNavigation } from "@react-navigation/native";
+import { useIsFocused, useNavigation } from "@react-navigation/native";
 import { NativeStackNavigationProp } from "@react-navigation/native-stack";
 import { RootStackParamList } from "../nav/MainNavigation";
 import { safeNavigate } from "../../lib/safeNav";
@@ -33,15 +30,96 @@ import { useUser } from "../../hooks/useUser";
 import { useToast } from "../../hooks/useToast";
 import { canUserAccessChapter } from "../../lib/entitlements";
 import { checkAndOpenSeriesGateIfBlocked } from "../../lib/seriesAccessGuard";
-import pallete from "../../lib/Colors";
-import BannerSkelly, { BANNER_CARD_WIDTH, BANNER_CARD_HEIGHT } from "./BannerSkelly";
+import BannerSkelly, {
+  BANNER_CARD_WIDTH,
+  BANNER_CARD_HEIGHT,
+  BANNER_STACK_INTERVAL,
+  BANNER_STACK_SCALE_INTERVAL,
+} from "./BannerSkelly";
 import CachedImage, { prefetchImages } from "./CachedImage";
-import Shimmer from "./Shimmer";
-const { width } = Dimensions.get("window");
-const AnimatedPressable = Animated.createAnimatedComponent(Pressable);
 
-// --- Icons ---
-const HeadphoneIcon = () => (
+const AnimatedPressable = Animated.createAnimatedComponent(Pressable);
+const TAP_COOLDOWN_MS = 450;
+const SCREEN_DESTINATIONS = new Set([
+  "downloads",
+  "trending",
+  "subscription",
+  "upgrade",
+  "profile",
+  "liked",
+  "recent_reads",
+  "history",
+]);
+
+const PRESS_IN_TIMING = { duration: 90, easing: Easing.out(Easing.cubic) };
+const PRESS_OUT_TIMING = { duration: 140, easing: Easing.out(Easing.cubic) };
+const SNAP_TIMING_CONFIG = { duration: 280, easing: Easing.out(Easing.cubic) };
+
+// --- Shared Banner Classification (Single Source of Truth for UI & Routing) ---
+function classifyBanner(item: any) {
+  const bannerType = String(item?.bannerType || "standalone_book").toLowerCase().trim();
+  const redirectionType = String(item?.redirectionType || "").toLowerCase().trim();
+  const action = String(item?.action || "").toLowerCase().trim();
+  const rawType = String(item?.type || "").toLowerCase().trim();
+  const targetModel = String(item?.targetModel || "").toLowerCase().trim();
+
+  const rawTargetScreen = (
+    item?.targetScreen ||
+    item?.action ||
+    (bannerType === "screen" || redirectionType === "screen"
+      ? item?.targetId
+      : redirectionType) ||
+    ""
+  )
+    .toString()
+    .toLowerCase()
+    .trim();
+
+  const isSeries =
+    bannerType === "series" ||
+    redirectionType === "series" ||
+    rawType === "series" ||
+    targetModel === "series";
+
+  const isScreen =
+    !isSeries &&
+    (bannerType === "screen" ||
+      redirectionType === "screen" ||
+      redirectionType === "page" ||
+      Boolean(item?.targetScreen) ||
+      SCREEN_DESTINATIONS.has(redirectionType) ||
+      SCREEN_DESTINATIONS.has(action) ||
+      SCREEN_DESTINATIONS.has(rawTargetScreen));
+
+  const isAnnouncement =
+    !isSeries &&
+    !isScreen &&
+    (bannerType === "announcement" || redirectionType === "none");
+
+  const isChapter = !isSeries && !isScreen && !isAnnouncement;
+  const isFramework = Boolean(item?.isFramework || rawType === "framework");
+  const isAudio = rawType.includes("audio");
+  const targetScreen = isScreen
+    ? SCREEN_DESTINATIONS.has(rawTargetScreen)
+      ? rawTargetScreen
+      : redirectionType
+    : rawTargetScreen;
+
+  return {
+    bannerType,
+    redirectionType,
+    isSeries,
+    isScreen,
+    isAnnouncement,
+    isChapter,
+    isFramework,
+    isAudio,
+    targetScreen,
+  };
+}
+
+// --- Memoized Icons ---
+const HeadphoneIcon = memo(() => (
   <Svg width={15} height={15} viewBox="0 0 24 24" fill="none">
     <Path
       d="M3 18v-6a9 9 0 0 1 18 0v6"
@@ -55,9 +133,9 @@ const HeadphoneIcon = () => (
       fill="#38bdf8"
     />
   </Svg>
-);
+));
 
-const DocumentIcon = () => (
+const DocumentIcon = memo(() => (
   <Svg width={13} height={13} viewBox="0 0 24 24" fill="none">
     <Path
       d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"
@@ -81,9 +159,9 @@ const DocumentIcon = () => (
       strokeLinejoin="round"
     />
   </Svg>
-);
+));
 
-const ChevronRightIcon = () => (
+const ChevronRightIcon = memo(() => (
   <Svg width={14} height={14} viewBox="0 0 24 24" fill="none">
     <Path
       d="M9 18l6-6-6-6"
@@ -93,9 +171,9 @@ const ChevronRightIcon = () => (
       strokeLinejoin="round"
     />
   </Svg>
-);
+));
 
-// --- 120 FPS Worklet Pagination Dot with Liquid Color & Width Interpolation ---
+// --- Worklet Pagination Dot ---
 const NativePaginationDot = memo(
   ({
     index,
@@ -154,344 +232,149 @@ const NativePaginationDot = memo(
 
 interface BannerCardProps {
   item: any;
-  index: number;
-  count: number;
-  progress: SharedValue<number>;
   isActive: boolean;
   onPress: (item: any) => void;
 }
 
-const BannerCard = memo(
-  ({ item, index, count, progress, isActive, onPress }: BannerCardProps) => {
-    const loadedRef = React.useRef(false);
-    const shimmerOpacity = useSharedValue(0);
-    const zoomScale = useSharedValue(1);
-    const pressScale = useSharedValue(1);
+const BannerCard = memo(({ item, isActive, onPress }: BannerCardProps) => {
+  const pressScale = useSharedValue(1);
 
-    // Only show shimmer if image hasn't resolved from cache within 90ms (eliminates blink)
-    useEffect(() => {
-      loadedRef.current = false;
-      shimmerOpacity.value = 0;
-      const timer = setTimeout(() => {
-        if (!loadedRef.current) {
-          shimmerOpacity.value = withTiming(1, { duration: 160 });
-        }
-      }, 90);
-      return () => clearTimeout(timer);
-    }, [item?.cover, item?.image, shimmerOpacity]);
+  const animatedCardContainerStyle = useAnimatedStyle(() => ({
+    transform: [{ scale: pressScale.value }],
+  }));
 
-    const handleImageSettled = useCallback(() => {
-      loadedRef.current = true;
-      shimmerOpacity.value = withTiming(0, {
-        duration: 220,
-        easing: Easing.out(Easing.cubic),
-      });
-    }, [shimmerOpacity]);
+  const handlePressIn = useCallback(() => {
+    pressScale.value = withTiming(0.976, PRESS_IN_TIMING);
+  }, [pressScale]);
 
-    const shimmerOverlayStyle = useAnimatedStyle(() => ({
-      opacity: shimmerOpacity.value,
-    }));
+  const handlePressOut = useCallback(() => {
+    pressScale.value = withTiming(1, PRESS_OUT_TIMING);
+  }, [pressScale]);
 
-    // Smooth continuous Ken Burns slow zoom loop on active front card
-    useEffect(() => {
-      if (isActive) {
-        zoomScale.value = withRepeat(
-          withSequence(
-            withTiming(1.05, {
-              duration: 5600,
-              easing: Easing.inOut(Easing.sin),
-            }),
-            withTiming(1.0, {
-              duration: 4200,
-              easing: Easing.inOut(Easing.sin),
-            })
-          ),
-          -1,
-          true
-        );
-      } else {
-        cancelAnimation(zoomScale);
-        zoomScale.value = withTiming(1, {
-          duration: 360,
-          easing: Easing.out(Easing.cubic),
-        });
-      }
-    }, [isActive, zoomScale]);
+  const handleCardPress = useCallback(() => {
+    onPress(item);
+  }, [onPress, item]);
 
-    // Real-time 120fps UI-Thread Card Container Interpolation during swipe
-    const animatedCardContainerStyle = useAnimatedStyle(() => {
-      if (count <= 1) {
-        return {
-          transform: [{ scale: pressScale.value }],
-        };
-      }
+  const {
+    isSeries,
+    isScreen,
+    isAnnouncement,
+    isChapter,
+    isFramework,
+    isAudio,
+    targetScreen,
+    redirectionType,
+  } = classifyBanner(item);
 
-      const current = progress.value;
-      const mod = ((current % count) + count) % count;
-      let signedDiff = mod - index;
-      if (signedDiff > count / 2) signedDiff -= count;
-      if (signedDiff < -count / 2) signedDiff += count;
-      const absDiff = Math.abs(signedDiff);
+  const isNoTarget =
+    isAnnouncement &&
+    (redirectionType === "none" || !targetScreen || targetScreen === "toast");
 
-      // Subtle vertical elevation & rotation polish as card enters/leaves center
-      const translateY = interpolate(
-        absDiff,
-        [0, 1],
-        [0, 6],
-        Extrapolation.CLAMP
-      );
-      const cardOpacity = interpolate(
-        absDiff,
-        [0, 1, 1.5],
-        [1, 0.76, 0.45],
-        Extrapolation.CLAMP
-      );
-
-      return {
-        opacity: cardOpacity,
-        transform: [
-          { translateY },
-          { scale: pressScale.value },
-        ],
-      };
-    });
-
-    // Inner Cover Art Window Parallax + Ken Burns Scale on UI Thread
-    const animatedImageStyle = useAnimatedStyle(() => {
-      if (count <= 1) {
-        return {
-          transform: [{ scale: zoomScale.value }],
-        };
-      }
-
-      const current = progress.value;
-      const mod = ((current % count) + count) % count;
-      let signedDiff = mod - index;
-      if (signedDiff > count / 2) signedDiff -= count;
-      if (signedDiff < -count / 2) signedDiff += count;
-
-      // Opposite horizontal shift creates a deep window-parallax optical effect without edge gaps
-      const parallaxTranslateX = interpolate(
-        signedDiff,
-        [-1, 0, 1],
-        [-12, 0, 12],
-        Extrapolation.CLAMP
-      );
-
-      return {
-        transform: [
-          { translateX: parallaxTranslateX },
-          { scale: zoomScale.value * 1.1 },
-        ],
-      };
-    });
-
-    // Bottom Text & CTA Staggered Focus Interpolation on UI Thread
-    const animatedContentStyle = useAnimatedStyle(() => {
-      if (count <= 1) return {};
-
-      const current = progress.value;
-      const mod = ((current % count) + count) % count;
-      let diff = Math.abs(mod - index);
-      if (diff > count / 2) diff = count - diff;
-
-      const contentOpacity = interpolate(
-        diff,
-        [0, 0.75, 1],
-        [1, 0.72, 0.45],
-        Extrapolation.CLAMP
-      );
-      const contentTranslateY = interpolate(
-        diff,
-        [0, 1],
-        [0, 8],
-        Extrapolation.CLAMP
-      );
-
-      return {
-        opacity: contentOpacity,
-        transform: [{ translateY: contentTranslateY }],
-      };
-    });
-
-    const handlePressIn = useCallback(() => {
-      pressScale.value = withSpring(0.968, {
-        damping: 17,
-        stiffness: 280,
-        mass: 0.6,
-      });
-    }, []);
-
-    const handlePressOut = useCallback(() => {
-      pressScale.value = withSpring(1, {
-        damping: 14,
-        stiffness: 220,
-        mass: 0.6,
-      });
-    }, []);
-
-    const bannerType = item?.bannerType || "standalone_book";
-    const redirectionType = item?.redirectionType;
-    const isSeries =
-      bannerType === "series" ||
-      redirectionType === "series" ||
-      item?.type === "series";
-    const isScreen =
-      bannerType === "screen" ||
-      redirectionType === "screen" ||
-      redirectionType === "page" ||
-      Boolean(item?.targetScreen) ||
-      [
-        "downloads",
-        "trending",
-        "subscription",
-        "upgrade",
-        "profile",
-        "liked",
-        "recent_reads",
-      ].includes(redirectionType) ||
-      [
-        "downloads",
-        "trending",
-        "subscription",
-        "upgrade",
-        "profile",
-        "liked",
-        "recent_reads",
-      ].includes(item?.action);
-    const isAnnouncement =
-      (bannerType === "announcement" || redirectionType === "none") &&
-      !isSeries &&
-      !isScreen;
-    const isChapter = !isSeries && !isScreen && !isAnnouncement;
-    const isFramework = Boolean(item?.isFramework || item?.type === "framework");
-    const isAudio = String(item?.type || "").toLowerCase().includes("audio");
-
-    const targetScreen = (
-      item?.targetScreen ||
-      item?.action ||
-      (isScreen ? redirectionType : "") ||
-      ""
-    ).toLowerCase();
-
-    // Title & Subtext
-    const title = item?.title || "Featured Selection";
-    const subText = isAnnouncement
-      ? item?.subText || item?.subtitle || "Stay updated with Readapt milestones"
-      : isScreen
+  const title = item?.title || "Featured Selection";
+  const subText = isAnnouncement
+    ? item?.subText || item?.subtitle || "Stay updated with Readapt milestones"
+    : isScreen
       ? item?.subText || item?.subtitle || "Tap to explore"
       : isSeries
-      ? item?.subText || `${item?.chapters?.length || 0} Chapters • Curated Series`
-      : item?.subText || `By ${item?.author || "Readapt Curators"}`;
+        ? item?.subText || `${item?.chapters?.length || 0} Chapters • Curated Series`
+        : item?.subText || `By ${item?.author || "Readapt Curators"}`;
 
-    // CTA Button Text
-    let ctaText = "Start Reading";
-    if (isSeries) {
-      ctaText = isFramework ? "Join Framework" : "Join Series";
-    } else if (isChapter) {
-      ctaText = isAudio ? "Listen Now" : "Start Reading";
-    } else if (isScreen) {
-      if (targetScreen === "downloads") ctaText = "Go to Downloads";
-      else if (targetScreen === "trending") ctaText = "Go to Trending";
-      else if (targetScreen === "subscription" || targetScreen === "upgrade")
-        ctaText = "Early Access Perks";
-      else if (targetScreen === "profile") ctaText = "Go to Profile";
-      else if (targetScreen === "liked") ctaText = "Go to Favorites";
-      else if (targetScreen === "recent_reads") ctaText = "Go to Recent Reads";
-      else ctaText = item?.ctaText || "Explore";
-    } else if (isAnnouncement) {
-      ctaText = item?.ctaText || "Explore";
-    }
+  let ctaText: string | null = "Start Reading";
+  if (isSeries) {
+    ctaText = isFramework ? "Join Framework" : "Join Series";
+  } else if (isChapter) {
+    ctaText = isAudio ? "Listen Now" : "Start Reading";
+  } else if (isScreen) {
+    if (targetScreen === "downloads") ctaText = "Go to Downloads";
+    else if (targetScreen === "trending") ctaText = "Go to Trending";
+    else if (targetScreen === "subscription" || targetScreen === "upgrade")
+      ctaText = "Early Access Perks";
+    else if (targetScreen === "profile") ctaText = "Go to Profile";
+    else if (targetScreen === "liked") ctaText = "Go to Favorites";
+    else if (targetScreen === "recent_reads" || targetScreen === "history")
+      ctaText = "Go to Recent Reads";
+    else ctaText = item?.ctaText || "Explore";
+  } else if (isNoTarget) {
+    ctaText = null;
+  } else if (isAnnouncement) {
+    ctaText = item?.ctaText || "Explore";
+  }
 
-    const badgeLabel = isSeries
-      ? isFramework
-        ? "FRAMEWORK"
-        : "SERIES"
-      : isChapter
+  const badgeLabel = isSeries
+    ? isFramework
+      ? "FRAMEWORK"
+      : "SERIES"
+    : isChapter
       ? isAudio
         ? "AUDIO"
         : "READ"
-      : "SPOTLIGHT";
+      : null;
 
-    return (
-      <AnimatedPressable
-        onPressIn={handlePressIn}
-        onPressOut={handlePressOut}
-        onPress={() => onPress(item)}
-        style={[
-          styles.cardContainer,
-          { width: BANNER_CARD_WIDTH, height: BANNER_CARD_HEIGHT },
-          animatedCardContainerStyle,
-        ]}
-      >
-        {/* 3:4 Cover Art with UI-thread Window Parallax + Continuous Ken Burns */}
-        {Boolean(item?.cover || item?.image) && (
-          <Animated.View
-            style={[styles.coverImage, styles.coverImageClip, animatedImageStyle]}
-          >
-            <CachedImage
-              uri={item.cover || item.image}
-              label={title}
-              style={StyleSheet.absoluteFillObject}
-              letterSize={72}
-              priority={isActive ? "high" : "low"}
-              onLoad={handleImageSettled}
-              onError={handleImageSettled}
-            />
-          </Animated.View>
-        )}
-
-        {/* Smoothly faded shimmer overlay (only visible on slow network fetches) */}
-        <Animated.View
-          pointerEvents="none"
-          style={[StyleSheet.absoluteFillObject, shimmerOverlayStyle]}
-        >
-          <Shimmer
-            shimmerColors={["#111625", "#1C2438", "#111625"]}
-            duration={1400}
-            style={StyleSheet.absoluteFillObject}
-          />
-        </Animated.View>
-
-        {/* Cinematic Dark Obsidian Gradient Backdrop */}
-        <LinearGradient
-          colors={[
-            "rgba(0, 0, 0, 0.36)",
-            "rgba(11, 15, 23, 0.08)",
-            "rgba(11, 15, 23, 0.82)",
-            "rgba(11, 15, 23, 0.98)",
-          ]}
-          locations={[0, 0.34, 0.72, 1]}
-          style={styles.gradientOverlay}
+  return (
+    <AnimatedPressable
+      disabled={isNoTarget}
+      onPressIn={isNoTarget ? undefined : handlePressIn}
+      onPressOut={isNoTarget ? undefined : handlePressOut}
+      onPress={isNoTarget ? undefined : handleCardPress}
+      style={[
+        styles.cardContainer,
+        { width: BANNER_CARD_WIDTH, height: BANNER_CARD_HEIGHT },
+        animatedCardContainerStyle,
+      ]}
+    >
+      <View style={[styles.coverImage, styles.coverImageClip]}>
+        <CachedImage
+          uri={item?.cover || item?.image || undefined}
+          label={title}
+          contentFit="cover"
+          style={StyleSheet.absoluteFillObject}
+          letterSize={64}
+          transition={0}
+          priority={isActive ? "high" : "normal"}
         />
+      </View>
 
-        {/* Top-left minimal editorial type pill */}
+      <LinearGradient
+        colors={[
+          "rgba(0, 0, 0, 0.22)",
+          "rgba(11, 15, 23, 0.0)",
+          "rgba(11, 15, 23, 0.78)",
+          "rgba(11, 15, 23, 0.96)",
+        ]}
+        locations={[0, 0.28, 0.68, 1]}
+        style={styles.gradientOverlay}
+      />
+
+      {badgeLabel && (
         <View style={styles.topTypePill}>
           <Text style={styles.topTypePillText}>{badgeLabel}</Text>
         </View>
+      )}
 
-        {/* Top Media Tag: ONLY shown for standalone Chapter banners */}
-        {isChapter && (
-          <View
-            style={[
-              styles.chapterMediaBadge,
-              isAudio && styles.audioChapterMediaBadge,
-            ]}
-          >
-            {isAudio ? <HeadphoneIcon /> : <DocumentIcon />}
-          </View>
-        )}
+      {isChapter && (
+        <View
+          style={[
+            styles.chapterMediaBadge,
+            isAudio && styles.audioChapterMediaBadge,
+          ]}
+        >
+          {isAudio ? <HeadphoneIcon /> : <DocumentIcon />}
+        </View>
+      )}
 
-        {/* Bottom Content Area with Smooth Parallax Focus */}
-        <Animated.View style={[styles.bottomContent, animatedContentStyle]}>
-          <Text style={styles.bannerTitle} numberOfLines={2}>
-            {title}
-          </Text>
+      <View style={styles.bottomContent}>
+        <Text style={styles.bannerTitle} numberOfLines={2}>
+          {title}
+        </Text>
 
-          <Text style={styles.bannerAuthor} numberOfLines={2}>
-            {subText}
-          </Text>
+        <Text
+          style={[styles.bannerAuthor, !ctaText && { marginBottom: 0 }]}
+          numberOfLines={1}
+        >
+          {subText}
+        </Text>
 
+        {ctaText && (
           <View style={styles.actionRow}>
             <View
               style={[
@@ -506,11 +389,11 @@ const BannerCard = memo(
               <ChevronRightIcon />
             </View>
           </View>
-        </Animated.View>
-      </AnimatedPressable>
-    );
-  }
-);
+        )}
+      </View>
+    </AnimatedPressable>
+  );
+});
 
 interface BannerSliderProps {
   banners: any[];
@@ -521,57 +404,47 @@ export default function BannerSlider({
   banners,
   loading = false,
 }: BannerSliderProps) {
+  const { width: windowWidth } = useWindowDimensions();
+  const isFocused = useIsFocused();
   const navigation =
     useNavigation<NativeStackNavigationProp<RootStackParamList>>();
   const { user } = useUser();
   const { showToast } = useToast();
 
   const [activeSlideIndex, setActiveSlideIndex] = useState(0);
+  const [isAppActive, setIsAppActive] = useState(
+    AppState.currentState === "active"
+  );
   const progressValue = useSharedValue<number>(0);
+  const lastTapAtRef = useRef(0);
+
+  useEffect(() => {
+    const sub = AppState.addEventListener("change", (nextState) => {
+      setIsAppActive(nextState === "active");
+    });
+    return () => sub.remove();
+  }, []);
 
   const handlePress = useCallback(
     (item: any) => {
       if (!item) return;
 
-      const bannerType = item?.bannerType;
-      const redirectionType = item?.redirectionType;
-      const targetScreen = (
-        item?.targetScreen ||
-        item?.action ||
-        (bannerType === "screen" || redirectionType === "screen"
-          ? item?.targetId
-          : "") ||
-        ""
-      )
-        .toLowerCase()
-        .trim();
+      const now = Date.now();
+      if (now - lastTapAtRef.current < TAP_COOLDOWN_MS) return;
+      lastTapAtRef.current = now;
+
+      const {
+        isSeries,
+        isScreen,
+        isAnnouncement,
+        isAudio,
+        targetScreen,
+        redirectionType,
+      } = classifyBanner(item);
 
       // 1. App Screen / Page Redirection
-      if (
-        bannerType === "screen" ||
-        redirectionType === "screen" ||
-        redirectionType === "page" ||
-        [
-          "downloads",
-          "trending",
-          "subscription",
-          "upgrade",
-          "profile",
-          "liked",
-          "recent_reads",
-        ].includes(targetScreen) ||
-        [
-          "downloads",
-          "trending",
-          "subscription",
-          "upgrade",
-          "profile",
-          "liked",
-          "recent_reads",
-        ].includes(redirectionType)
-      ) {
-        const dest =
-          targetScreen || (redirectionType || "").toLowerCase().trim();
+      if (isScreen) {
+        const dest = targetScreen || redirectionType;
         switch (dest) {
           case "downloads":
             navigation.navigate("Tabs" as any, { screen: "Downloads" } as any);
@@ -599,28 +472,18 @@ export default function BannerSlider({
         }
       }
 
-      // 2. Announcement without redirection / Static
+      // 2. Announcement without redirection / Static -> Do nothing
       if (
-        redirectionType === "none" ||
-        (bannerType === "announcement" &&
-          (!targetScreen || targetScreen === "toast"))
+        isAnnouncement &&
+        (redirectionType === "none" ||
+          !targetScreen ||
+          targetScreen === "toast")
       ) {
-        showToast({
-          title:
-            item?.subText ||
-            item?.subtitle ||
-            item?.title ||
-            "Spotlight Featured",
-        });
         return;
       }
 
       // 3. Series Banner Action -> Navigate to Series Overview
-      if (
-        bannerType === "series" ||
-        redirectionType === "series" ||
-        item?.targetModel === "Series"
-      ) {
+      if (isSeries) {
         const seriesId = item?.targetId || item?._id || item?.id;
         if (seriesId) {
           navigation.navigate("SeriesOverview", { seriesId: String(seriesId) });
@@ -647,7 +510,6 @@ export default function BannerSlider({
         return;
       }
 
-      const isAudio = String(item?.type || "").toLowerCase().includes("audio");
       if (isAudio) {
         safeNavigate(navigation, "AudioRdr", {
           bookId: String(targetId),
@@ -664,14 +526,118 @@ export default function BannerSlider({
   );
 
   const data = useMemo(() => {
-    if (!banners || banners.length === 0) return [];
-    return banners;
+    if (!Array.isArray(banners) || banners.length === 0) return [];
+    return banners.filter(Boolean);
   }, [banners]);
 
   useEffect(() => {
     if (data.length === 0) return;
-    prefetchImages(data.map((b) => b?.cover || b?.image));
+    prefetchImages(
+      data
+        .slice(0, 3)
+        .map((b) => b?.cover || b?.image)
+        .filter(Boolean)
+    );
   }, [data]);
+
+  // Symmetric 1:1 card-deck animation:
+  // Swiping left smoothly peels the top card away and brings the next card forward.
+  // Swiping right immediately slides the previous card back on top with identical sensitivity.
+  const customAnimation = useCallback(
+    (value: number) => {
+      "worklet";
+      const zIndex = Math.round(
+        interpolate(
+          value,
+          [-1, 0, 1, 2],
+          [4, 3, 2, 1],
+          Extrapolation.CLAMP
+        )
+      );
+
+      const translateX = interpolate(
+        value,
+        [-1, 0, 1, 2],
+        [
+          -windowWidth * 0.92,
+          0,
+          BANNER_STACK_INTERVAL,
+          BANNER_STACK_INTERVAL * 2,
+        ],
+        Extrapolation.CLAMP
+      );
+
+      const scale = interpolate(
+        value,
+        [-1, 0, 1, 2],
+        [
+          0.95,
+          1,
+          Math.max(0.84, 1 - BANNER_STACK_SCALE_INTERVAL),
+          Math.max(0.76, 1 - BANNER_STACK_SCALE_INTERVAL * 2),
+        ],
+        Extrapolation.CLAMP
+      );
+
+      const opacity = interpolate(
+        value,
+        [-1.1, -1, 0, 1, 2, 2.2],
+        [0, 0.92, 1, 0.86, 0.58, 0],
+        Extrapolation.CLAMP
+      );
+
+      const rotateZ = interpolate(
+        value,
+        [-1, 0, 1, 2],
+        [-1.6, 0, 1.2, 2.2],
+        Extrapolation.CLAMP
+      );
+
+      return {
+        zIndex,
+        opacity,
+        transform: [
+          { translateX },
+          { scale },
+          { rotateZ: `${rotateZ}deg` },
+        ],
+      };
+    },
+    [windowWidth]
+  );
+
+  const withAnimation = useMemo(
+    () => ({
+      type: "timing" as const,
+      config: SNAP_TIMING_CONFIG,
+    }),
+    []
+  );
+
+  const handleConfigurePanGesture = useCallback(
+    (gestureChain: any) =>
+      gestureChain
+        .activeOffsetX([-10, 10])
+        .failOffsetY([-12, 12]),
+    []
+  );
+
+  const handleSnapToItem = useCallback((index: number) => {
+    setActiveSlideIndex((prev) => (prev === index ? prev : index));
+  }, []);
+
+  const renderItem = useCallback(
+    ({ item, index }: { item: any; index: number }) => (
+      <View style={[styles.slideItemWrap, { width: windowWidth }]}>
+        <BannerCard
+          item={item}
+          isActive={index === activeSlideIndex}
+          onPress={handlePress}
+        />
+      </View>
+    ),
+    [windowWidth, activeSlideIndex, handlePress]
+  );
 
   if (loading) {
     return <BannerSkelly />;
@@ -681,65 +647,36 @@ export default function BannerSlider({
     return null;
   }
 
+  const shouldAutoPlay = data.length > 1 && isFocused && isAppActive;
+
   return (
     <View style={styles.sliderWrapper}>
       <Carousel
         loop={data.length > 1}
-        autoPlay={data.length > 1}
-        autoPlayInterval={5200}
-        scrollAnimationDuration={480}
-        withAnimation={{
-          type: "spring",
-          config: {
-            damping: 26,
-            stiffness: 220,
-            mass: 0.72,
-            overshootClamping: true,
-          },
-        }}
-        width={BANNER_CARD_WIDTH + 14}
-        height={BANNER_CARD_HEIGHT + 10}
-        style={{ width, alignSelf: "center" }}
+        autoPlay={shouldAutoPlay}
+        autoPlayInterval={4800}
+        scrollAnimationDuration={280}
+        withAnimation={withAnimation}
+        width={windowWidth}
+        height={BANNER_CARD_HEIGHT + 16}
+        windowSize={Math.min(5, data.length)}
+        style={{ width: windowWidth, alignSelf: "center" }}
         data={data}
         pagingEnabled
         snapEnabled
         overscrollEnabled={false}
-        maxScrollDistancePerSwipe={width * 0.85}
-        mode="parallax"
-        modeConfig={{
-          parallaxScrollingScale: 0.92,
-          parallaxScrollingOffset: 38,
-          parallaxAdjacentItemScale: 0.86,
-        }}
-        onProgressChange={(_, absoluteProgress) => {
-          progressValue.value = absoluteProgress;
-        }}
-        onSnapToItem={(index) => {
-          setActiveSlideIndex(index);
-        }}
-        onConfigurePanGesture={(gestureChain: any) =>
-          gestureChain.activeOffsetX([-8, 8]).failOffsetY([-20, 20])
-        }
-        renderItem={({ item, index }) => (
-          <View style={styles.slideItemWrap}>
-            <BannerCard
-              item={item}
-              index={index}
-              count={data.length}
-              progress={progressValue}
-              isActive={index === activeSlideIndex}
-              onPress={handlePress}
-            />
-          </View>
-        )}
+        customAnimation={customAnimation}
+        onProgressChange={progressValue}
+        onSnapToItem={handleSnapToItem}
+        onConfigurePanGesture={handleConfigurePanGesture}
+        renderItem={renderItem}
       />
 
-      {/* Real-Time Native 120 FPS UI-Thread Pagination Dots */}
       {data.length > 1 && (
         <View style={styles.paginationRow}>
-          {data.map((_, idx) => (
+          {data.map((item, idx) => (
             <NativePaginationDot
-              key={idx}
+              key={String(item?._id || item?.id || idx)}
               index={idx}
               progress={progressValue}
               count={data.length}
@@ -759,13 +696,12 @@ const styles = StyleSheet.create({
     alignItems: "center",
   },
   slideItemWrap: {
-    width: BANNER_CARD_WIDTH + 14,
-    height: BANNER_CARD_HEIGHT + 10,
+    height: BANNER_CARD_HEIGHT + 16,
     justifyContent: "center",
     alignItems: "center",
   },
   cardContainer: {
-    borderRadius: 22,
+    borderRadius: 18,
     backgroundColor: "#111625",
     overflow: "hidden",
     position: "relative",
@@ -774,32 +710,32 @@ const styles = StyleSheet.create({
     ...Platform.select({
       ios: {
         shadowColor: "#000",
-        shadowOffset: { width: 0, height: 10 },
-        shadowOpacity: 0.36,
-        shadowRadius: 16,
+        shadowOffset: { width: 0, height: 8 },
+        shadowOpacity: 0.34,
+        shadowRadius: 14,
       },
       android: {
-        elevation: 8,
+        elevation: 6,
       },
     }),
   },
   coverImage: {
     ...StyleSheet.absoluteFillObject,
-    borderRadius: 22,
+    borderRadius: 18,
   },
   coverImageClip: {
     overflow: "hidden",
   },
   gradientOverlay: {
     ...StyleSheet.absoluteFillObject,
-    borderRadius: 22,
+    borderRadius: 18,
   },
   topTypePill: {
     position: "absolute",
-    top: 14,
-    left: 14,
-    paddingHorizontal: 9,
-    paddingVertical: 4,
+    top: 10,
+    left: 12,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
     borderRadius: 999,
     backgroundColor: "rgba(11, 15, 23, 0.62)",
     borderWidth: 1,
@@ -807,18 +743,18 @@ const styles = StyleSheet.create({
     zIndex: 10,
   },
   topTypePillText: {
-    fontSize: 10,
+    fontSize: 9.5,
     fontWeight: "700",
     color: "#E2E8F0",
-    letterSpacing: 0.7,
+    letterSpacing: 0.65,
   },
   chapterMediaBadge: {
     position: "absolute",
-    top: 14,
-    right: 14,
-    width: 32,
-    height: 32,
-    borderRadius: 16,
+    top: 10,
+    right: 12,
+    width: 28,
+    height: 28,
+    borderRadius: 14,
     backgroundColor: "rgba(11, 15, 23, 0.65)",
     borderWidth: 1,
     borderColor: "rgba(255, 255, 255, 0.18)",
@@ -832,25 +768,25 @@ const styles = StyleSheet.create({
   },
   bottomContent: {
     position: "absolute",
-    bottom: 16,
-    left: 16,
-    right: 16,
+    bottom: 12,
+    left: 14,
+    right: 14,
     zIndex: 10,
   },
   bannerTitle: {
-    fontSize: 18,
+    fontSize: 15.5,
     fontWeight: "800",
     color: "#F8FAFC",
-    lineHeight: 24,
-    letterSpacing: -0.3,
-    marginBottom: 4,
+    lineHeight: 20,
+    letterSpacing: -0.25,
+    marginBottom: 2,
   },
   bannerAuthor: {
-    fontSize: 12,
+    fontSize: 11.5,
     fontWeight: "500",
     color: "#CBD5E1",
-    lineHeight: 16,
-    marginBottom: 12,
+    lineHeight: 15,
+    marginBottom: 8,
   },
   actionRow: {
     flexDirection: "row",
@@ -859,13 +795,13 @@ const styles = StyleSheet.create({
   ctaButton: {
     flexDirection: "row",
     alignItems: "center",
-    backgroundColor: "rgba(255, 255, 255, 0.12)",
-    paddingHorizontal: 13,
-    paddingVertical: 6.5,
+    backgroundColor: "rgba(255, 255, 255, 0.14)",
+    paddingHorizontal: 11,
+    paddingVertical: 5,
     borderRadius: 999,
-    gap: 6,
+    gap: 5,
     borderWidth: 1,
-    borderColor: "rgba(255, 255, 255, 0.2)",
+    borderColor: "rgba(255, 255, 255, 0.22)",
   },
   seriesCtaButton: {
     backgroundColor: "rgba(16, 185, 129, 0.2)",
@@ -877,7 +813,7 @@ const styles = StyleSheet.create({
   },
   ctaButtonText: {
     color: "#FFFFFF",
-    fontSize: 12,
+    fontSize: 11.5,
     fontWeight: "700",
   },
   paginationRow: {

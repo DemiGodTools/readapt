@@ -9,6 +9,7 @@ export const SCROLLVIEW_MARGIN_TOP = 20;
 export const PLAYER_CONTAINER_PADDING = 16;
 export const PDF_FRAME_MARGIN_TOP = 12;
 export const CARD_SCALE = 0.62;
+export const A4_ASPECT_RATIO = 297 / 210; // Standard A4 height / width (~1.414)
 export const CARD_WIDTH = SCREEN_WIDTH * CARD_SCALE;
 export const CARD_HEIGHT = SCREEN_HEIGHT * CARD_SCALE;
 export const CARD_RADIUS = 12;

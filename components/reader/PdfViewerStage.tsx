@@ -172,6 +172,7 @@ interface PdfViewerStageProps {
   expandOverlayOpacity: Animated.AnimatedInterpolation<string | number>;
   loadError: string | null;
   downloadPercent: number;
+  downloadStatusText?: string | null;
   onRetryLoad: () => void;
   onExpandToRead: () => void;
   onCollapseReader: () => void;
@@ -194,6 +195,11 @@ interface PdfViewerStageProps {
   currentToolOpacity: number;
 }
 
+/**
+ * Pure Native-Driver Morph PDF Stage (0 JS frames during drag, 0 layout animations, 0 flicker).
+ * Only GPU transform (translateY + scale) and opacity animate.
+ * renderToHardwareTextureAndroid is intentionally omitted to avoid Android stale clip/texture bugs.
+ */
 export const PdfViewerStage = memo(
   ({
     pdfRef,
@@ -215,6 +221,7 @@ export const PdfViewerStage = memo(
     expandOverlayOpacity,
     loadError,
     downloadPercent,
+    downloadStatusText,
     onRetryLoad,
     onExpandToRead,
     onCollapseReader,
@@ -296,7 +303,6 @@ export const PdfViewerStage = memo(
 
     return (
       <Animated.View
-        renderToHardwareTextureAndroid={true}
         pointerEvents={
           disableOuterTouches ? "none" : isLocked ? "box-none" : "auto"
         }
@@ -318,41 +324,108 @@ export const PdfViewerStage = memo(
             styles.morphFrameInner,
             {
               width: windowWidth,
+              height: fullHeight,
               borderRadius: isLocked ? CARD_RADIUS : 0,
               borderWidth: isLocked ? 1 : 0,
-              height: fullHeight,
               backgroundColor: currentBgColor,
               borderColor: currentBorderColor,
             },
           ]}
         >
           {pdfSource ? (
-            <View
-              style={[
-                styles.pdfBackdropContainer,
-                { width: windowWidth, height: fullHeight, backgroundColor: currentBgColor },
-              ]}
-            >
-              <MemoizedPdfCanvas
-                key={pdfSource.uri}
-                pdfRef={pdfRef}
-                source={pdfSource}
-                initialPage={incomingPage}
-                maxScaleTuned={maxScaleTuned}
-                antialiasingTuned={antialiasingTuned}
-                canvasBgColor={currentBgColor}
-                windowWidth={windowWidth}
-                onPageChanged={onPageChanged}
-                onLoadComplete={handleCanvasLoadComplete}
-                onPageSingleTap={onPageSingleTap}
-                onScaleChanged={handleScaleUpdate}
-                onError={handleCanvasError}
-                onDeviceRam={onDeviceRam}
-                onScreenCaptureChange={onScreenCaptureChange}
-                onLowMemory={onLowMemory}
-              />
+            <>
+              <View
+                style={[
+                  styles.pdfBackdropContainer,
+                  {
+                    width: windowWidth,
+                    height: fullHeight,
+                    backgroundColor: currentBgColor,
+                  },
+                ]}
+              >
+                <MemoizedPdfCanvas
+                  key={pdfSource.uri}
+                  pdfRef={pdfRef}
+                  source={pdfSource}
+                  initialPage={incomingPage}
+                  maxScaleTuned={maxScaleTuned}
+                  antialiasingTuned={antialiasingTuned}
+                  canvasBgColor={currentBgColor}
+                  windowWidth={windowWidth}
+                  onPageChanged={onPageChanged}
+                  onLoadComplete={handleCanvasLoadComplete}
+                  onPageSingleTap={onPageSingleTap}
+                  onScaleChanged={handleScaleUpdate}
+                  onError={handleCanvasError}
+                  onDeviceRam={onDeviceRam}
+                  onScreenCaptureChange={onScreenCaptureChange}
+                  onLowMemory={onLowMemory}
+                />
 
-              {/* Keep a lightweight spinner visible until Page 1 actually renders (prevents blank white flash) */}
+                {/* Dim / Dark Eye-Comfort Tint (120fps Reanimated opacity; keeps diagrams natural) */}
+                {isDimOrDark && (
+                  <Reanimated.View
+                    pointerEvents="none"
+                    style={[
+                      StyleSheet.absoluteFillObject,
+                      { backgroundColor: "#04060d" },
+                      tintAnimStyle,
+                    ]}
+                  />
+                )}
+
+                <AnnotationOverlay
+                  visible={!isLocked && (!isZoomed || isAnnotating)}
+                  isAnnotating={isAnnotating}
+                  onDrawBegin={onDrawBegin}
+                  onDrawMove={onDrawMove}
+                  onDrawEnd={onDrawEnd}
+                  strokes={currentPageStrokes}
+                  activeSvgPathRef={activeSvgPathRef}
+                  selectedColor={selectedColor}
+                  currentToolSize={currentToolSize}
+                  currentToolOpacity={currentToolOpacity}
+                  fullHeight={fullHeight}
+                />
+
+                {/* Fullscreen Pull-to-Collapse Handle */}
+                {!isLocked && !isAnnotating && (
+                  <GestureDetector gesture={pullDownGesture}>
+                    <View
+                      style={[
+                        styles.pullHandleZone,
+                        { top: insets.top + 4 },
+                      ]}
+                    >
+                      <View
+                        style={[
+                          styles.pullHandleBar,
+                          {
+                            backgroundColor:
+                              canvasTheme === "dark"
+                                ? "rgba(255,255,255,0.28)"
+                                : "rgba(0,0,0,0.22)",
+                          },
+                        ]}
+                      />
+                    </View>
+                  </GestureDetector>
+                )}
+
+                {/* iOS Screen Recording Shield */}
+                {isScreenCaptured && (
+                  <View style={styles.screenCaptureShield} pointerEvents="auto">
+                    <Feather name="shield" size={34} color="#00d2a0" />
+                    <Text style={styles.shieldTitle}>Screen Recording Detected</Text>
+                    <Text style={styles.shieldDesc}>
+                      Protected content is hidden while screen recording or mirroring is active.
+                    </Text>
+                  </View>
+                )}
+              </View>
+
+              {/* Keep a lightweight spinner visible until Page 1 renders */}
               {!isPageReady && !loadError && (
                 <View style={styles.streamLoadingOverlay} pointerEvents="none">
                   <ActivityIndicator color={pallete.accent} size="large" />
@@ -361,68 +434,7 @@ export const PdfViewerStage = memo(
                   </Text>
                 </View>
               )}
-
-              {/* Dim / Dark Eye-Comfort Tint (120fps Reanimated opacity; keeps diagrams natural) */}
-              {isDimOrDark && (
-                <Reanimated.View
-                  pointerEvents="none"
-                  style={[
-                    StyleSheet.absoluteFillObject,
-                    { backgroundColor: "#04060d" },
-                    tintAnimStyle,
-                  ]}
-                />
-              )}
-
-              <AnnotationOverlay
-                visible={!isLocked && (!isZoomed || isAnnotating)}
-                isAnnotating={isAnnotating}
-                onDrawBegin={onDrawBegin}
-                onDrawMove={onDrawMove}
-                onDrawEnd={onDrawEnd}
-                strokes={currentPageStrokes}
-                activeSvgPathRef={activeSvgPathRef}
-                selectedColor={selectedColor}
-                currentToolSize={currentToolSize}
-                currentToolOpacity={currentToolOpacity}
-                fullHeight={fullHeight}
-              />
-
-              {/* Fullscreen Pull-to-Collapse Handle */}
-              {!isLocked && !isAnnotating && (
-                <GestureDetector gesture={pullDownGesture}>
-                  <View
-                    style={[
-                      styles.pullHandleZone,
-                      { top: insets.top + 4 },
-                    ]}
-                  >
-                    <View
-                      style={[
-                        styles.pullHandleBar,
-                        {
-                          backgroundColor:
-                            canvasTheme === "dark"
-                              ? "rgba(255,255,255,0.28)"
-                              : "rgba(0,0,0,0.22)",
-                        },
-                      ]}
-                    />
-                  </View>
-                </GestureDetector>
-              )}
-
-              {/* iOS Screen Recording Shield */}
-              {isScreenCaptured && (
-                <View style={styles.screenCaptureShield} pointerEvents="auto">
-                  <Feather name="shield" size={34} color="#00d2a0" />
-                  <Text style={styles.shieldTitle}>Screen Recording Detected</Text>
-                  <Text style={styles.shieldDesc}>
-                    Protected content is hidden while screen recording or mirroring is active.
-                  </Text>
-                </View>
-              )}
-            </View>
+            </>
           ) : loadError ? (
             <View
               style={[
@@ -456,11 +468,13 @@ export const PdfViewerStage = memo(
               ]}
             >
               <ActivityIndicator color={pallete.accent} size="large" />
-              {downloadPercent > 0 && downloadPercent < 100 && (
-                <Text style={styles.loadingProgressText}>
-                  Preparing document... {downloadPercent}%
-                </Text>
-              )}
+              <Text style={styles.loadingProgressText}>
+                {downloadStatusText
+                  ? downloadStatusText
+                  : downloadPercent > 0 && downloadPercent < 100
+                  ? `Preparing document... ${downloadPercent}%`
+                  : "Preparing document..."}
+              </Text>
             </View>
           )}
 
@@ -504,15 +518,15 @@ export const PdfViewerStage = memo(
 const styles = StyleSheet.create({
   morphFrame: {
     position: "absolute",
+    top: 0,
+    left: 0,
     zIndex: 10,
     elevation: 10,
-    left: 0,
   },
   morphFrameInner: {
     overflow: "hidden",
     alignItems: "center",
     justifyContent: "center",
-    borderWidth: 1,
   },
   pdfBackdropContainer: {},
   singlePdfView: {
@@ -599,6 +613,7 @@ const styles = StyleSheet.create({
   expandOverlay: {
     ...StyleSheet.absoluteFillObject,
     backgroundColor: "rgba(0,0,0,0.22)",
+    zIndex: 47,
   },
   expandHitArea: {
     flex: 1,

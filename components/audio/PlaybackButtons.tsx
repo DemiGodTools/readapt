@@ -18,6 +18,10 @@ import {
   getTrackId,
 } from "../../hooks/useGlobalAudio";
 import { triggerTactileHaptic } from "../props/SmoothAudioSlider";
+import {
+  DEFAULT_AUDIO_THEME,
+  type AudioControlTheme,
+} from "../../lib/coverPalette";
 
 const colors = {
   ctlPillBg: "#F4F6F6",
@@ -31,10 +35,17 @@ interface PlaybackButtonsProps {
   canSeek: boolean;
   source: IChapter | null;
   initialPositionSec?: number;
+  theme?: AudioControlTheme;
 }
 
 export const PlaybackButtons = memo(
-  ({ skipBy, canSeek, source, initialPositionSec = 0 }: PlaybackButtonsProps) => {
+  ({
+    skipBy,
+    canSeek,
+    source,
+    initialPositionSec = 0,
+    theme = DEFAULT_AUDIO_THEME,
+  }: PlaybackButtonsProps) => {
     const sourceId = getTrackId(source);
     const currentTrackId = useAudioCurrentTrackId();
     const isPlaying = useAudioIsPlaying(sourceId);
@@ -161,22 +172,35 @@ export const PlaybackButtons = memo(
           hitSlop={8}
           disabled={!source}
         >
-          <Reanimated.View style={[styles.mainPlayBtn, mainPlayAnimStyle]}>
-            <Reanimated.View pointerEvents="none" style={[styles.playRippleCircle, rippleAnimStyle]} />
+          <Reanimated.View
+            style={[
+              styles.mainPlayBtn,
+              { backgroundColor: theme.pillBg },
+              mainPlayAnimStyle,
+            ]}
+          >
+            <Reanimated.View
+              pointerEvents="none"
+              style={[
+                styles.playRippleCircle,
+                { backgroundColor: theme.rippleBg },
+                rippleAnimStyle,
+              ]}
+            />
             <Reanimated.View style={[styles.mainPlayInner, mainPlayInnerStyle]}>
               {showLoadingSpinner ? (
-                <ActivityIndicator size="small" color={colors.ctlPillIcon} />
+                <ActivityIndicator size="small" color={theme.pillIcon} />
               ) : isPlaying ? (
                 <Svg width={18} height={18} viewBox="0 0 24 24" fill="none">
-                  <Rect x="6" y="5" width="4.2" height="14" rx="1" stroke={colors.ctlPillIcon} strokeWidth="2.2" />
-                  <Rect x="13.8" y="5" width="4.2" height="14" rx="1" stroke={colors.ctlPillIcon} strokeWidth="2.2" />
+                  <Rect x="6" y="5" width="4.2" height="14" rx="1" stroke={theme.pillIcon} strokeWidth="2.2" />
+                  <Rect x="13.8" y="5" width="4.2" height="14" rx="1" stroke={theme.pillIcon} strokeWidth="2.2" />
                 </Svg>
               ) : (
                 <Svg width={18} height={18} viewBox="0 0 24 24" fill="none">
-                  <Polygon points="7,5 19,12 7,19" stroke={colors.ctlPillIcon} strokeWidth="2.2" strokeLinejoin="round" fill="none" />
+                  <Polygon points="7,5 19,12 7,19" stroke={theme.pillIcon} strokeWidth="2.2" strokeLinejoin="round" fill="none" />
                 </Svg>
               )}
-              <Text style={styles.playBtnText}>
+              <Text style={[styles.playBtnText, { color: theme.pillIcon }]}>
                 {audioError ? "Retry" : showLoadingSpinner ? "Loading" : isPlaying ? "Pause" : "Play"}
               </Text>
             </Reanimated.View>

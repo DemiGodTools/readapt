@@ -49,7 +49,13 @@ import { setAnalyticsUser, trackEvent, trackScreenView } from "../../lib/analyti
 
 export type RootStackParamList = {
   Tabs: undefined;
-  SeriesOverview: { seriesId: string };
+  SeriesOverview: {
+    seriesId: string;
+    cover?: string;
+    title?: string;
+    author?: string;
+    type?: string;
+  };
   Login: undefined;
   ReadBook: { bookId: string; initialBookData?: any; showQnaRequirementToast?: boolean };
   AudioRdr: { bookId: string; initialBookData?: any; showQnaRequirementToast?: boolean };

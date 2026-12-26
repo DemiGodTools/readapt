@@ -1,6 +1,7 @@
 // File: components/nav/TopNav.tsx
 import React, { useState, useEffect, useMemo, useCallback, memo } from "react";
-import { View, Text, StyleSheet, Pressable } from "react-native";
+import { View, Text, StyleSheet, Pressable, Platform } from "react-native";
+import { BlurView } from "expo-blur";
 import {
   useFonts,
   Poppins_500Medium,
@@ -20,6 +21,8 @@ import Animated, {
 import pallete from "../../lib/Colors";
 import { RootStackParamList } from "./MainNavigation";
 import { useUser } from "../../hooks/useUser";
+import { avatarUri } from "../../lib/imageUpload";
+import CachedImage from "../props/CachedImage";
 import PlanPill from "./PlanPill";
 import StreakBadge from "../props/StreakBadge";
 
@@ -113,6 +116,9 @@ const TopNav = memo(() => {
     return "Welcome back";
   }, [isNewUser]);
 
+  // Small cached avatar URI (zero extra fetches, reuses already-loaded user object)
+  const smallAvatarUri = useMemo(() => avatarUri(user, "sm"), [user?.imageSm, user?.imageMd, user?.image]);
+
   // First name for greeting
   const firstName = useMemo(() => {
     const raw = (user?.name || "").trim();
@@ -173,10 +179,21 @@ const TopNav = memo(() => {
         styles.navbar,
         {
           paddingTop: insets.top,
-          height: 68 + insets.top,
+          height: 64 + insets.top,
         },
       ]}
     >
+      {/* Clean Telegram-style frosted blur backdrop */}
+      <BlurView
+        intensity={Platform.OS === "ios" ?45 : 35}
+        tint="dark"
+        experimentalBlurMethod="dimezisBlurView"
+        blurReductionFactor={4}
+        pointerEvents="none"
+        style={StyleSheet.absoluteFillObject}
+      />
+      <View pointerEvents="none" style={styles.blurScrim} />
+
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={`${firstName}, open profile`}
@@ -187,7 +204,16 @@ const TopNav = memo(() => {
         onPress={handleProfilePress}
       >
         <Animated.View style={[styles.leftContainer, profileAnimStyle]}>
-          <View style={styles.accentBar} />
+          <View style={styles.avatarRing}>
+            <CachedImage
+              uri={smallAvatarUri}
+              label={user?.name || firstName}
+              style={styles.avatarImg}
+              letterSize={15}
+              priority="high"
+              transition={0}
+            />
+          </View>
           <View style={styles.textBlock}>
             <Text
               style={[
@@ -239,14 +265,22 @@ const styles = StyleSheet.create({
     position: "absolute",
     left: 0,
     right: 0,
-    backgroundColor: "rgba(9, 3, 20, 0.72)",
-    borderBottomWidth: 1,
-    borderBottomColor: "rgba(45, 212, 191, 0.09)",
+    backgroundColor: "transparent",
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: "rgba(255, 255, 255, 0.1)",
     flexDirection: "row",
     justifyContent: "space-between",
     alignItems: "center",
-    paddingHorizontal: 18,
+    paddingHorizontal: 16,
     zIndex: 100,
+    overflow: "hidden",
+  },
+  blurScrim: {
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor:
+      Platform.OS === "ios"
+        ? "rgba(9, 11, 16, 0.42)"
+        : "rgba(9, 11, 16, 0.5)",
   },
   leftPressable: {
     flex: 1,
@@ -258,35 +292,37 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: 10,
   },
-  accentBar: {
-    width: 2.5,
-    height: 28,
-    borderRadius: 999,
-    backgroundColor: "#2DD4BF",
-    shadowColor: "#2DD4BF",
-    shadowOffset: { width: 0, height: 0 },
-    shadowOpacity: 0.45,
-    shadowRadius: 6,
+  avatarRing: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    overflow: "hidden",
+    borderWidth: 1,
+    borderColor: "rgba(255, 255, 255, 0.14)",
+    backgroundColor: "#131722",
+    flexShrink: 0,
+  },
+  avatarImg: {
+    width: "100%",
+    height: "100%",
   },
   textBlock: {
     flex: 1,
     justifyContent: "center",
   },
   greetingText: {
-    fontSize: 11,
+    fontSize: 10.5,
     color: pallete.textgray || "#94A3B8",
     fontWeight: "500",
-    letterSpacing: 0.35,
-    marginBottom: 1,
+    letterSpacing: 0.25,
+    lineHeight: 13,
   },
   userName: {
-    fontSize: 18,
+    fontSize: 16.5,
     fontWeight: "700",
     color: "#F8FAFC",
-    letterSpacing: -0.35,
-    textShadowColor: "rgba(255, 255, 255, 0.14)",
-    textShadowOffset: { width: 0, height: 1 },
-    textShadowRadius: 6,
+    letterSpacing: -0.25,
+    lineHeight: 20,
   },
   rightActions: {
     flexDirection: "row",

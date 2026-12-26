@@ -16,6 +16,7 @@ import {
   Image,
   Linking,
   Modal,
+  Platform,
   Pressable,
   RefreshControl,
   ScrollView,
@@ -53,7 +54,7 @@ import useAuth from "../../hooks/useAuth";
 import { useUser } from "../../hooks/useUser";
 import { api } from "../../lib/api";
 import { ISeries } from "../../types/Series";
-import CachedImage, { prefetchImages } from "../../components/props/CachedImage";
+import CachedImage, { isRenderableUrl, prefetchImages } from "../../components/props/CachedImage";
 import ProfileSkeleton from "../../components/props/ProfileSkeleton";
 import UpgradeSheet from "../../components/props/UpgradeSheet";
 import EarlyBadgeUnlockModal from "../../components/props/EarlyBadgeUnlockModal";
@@ -1742,15 +1743,40 @@ const ProfileScreen = () => {
 
   const isBusy = uploadingPhoto;
 
+  const hasAmbientAvatar = isRenderableUrl(avatarSource);
+
   return (
     <View style={[styles.container, { paddingTop: insets.top + 6 }]}>
-      {/* Ambient Top Teal Gradient Drop (Matches SettingsScreen) */}
-      <LinearGradient
-        colors={["rgba(0, 210, 180, 0.14)", "rgba(7, 11, 13, 0)"]}
-        locations={[0, 0.45]}
-        style={styles.ambientTopGlow}
-        pointerEvents="none"
-      />
+      {/* Ambient Top Backdrop (Instant from avatar memory-disk cache; falls back to teal glow) */}
+      {hasAmbientAvatar ? (
+        <View pointerEvents="none" style={styles.ambientBackdropWrap}>
+          <CachedImage
+            uri={avatarSource}
+            style={styles.ambientBackdropImage}
+            blurRadius={Platform.OS === "ios" ? 36 : 24}
+            priority="high"
+            transition={0}
+            showInitial={false}
+            placeholder={<View />}
+          />
+          <LinearGradient
+            colors={[
+              "rgba(7, 11, 13, 0.32)",
+              "rgba(7, 11, 13, 0.76)",
+              SURFACE_BG,
+            ]}
+            locations={[0, 0.56, 1]}
+            style={StyleSheet.absoluteFillObject}
+          />
+        </View>
+      ) : (
+        <LinearGradient
+          colors={["rgba(0, 210, 180, 0.14)", "rgba(7, 11, 13, 0)"]}
+          locations={[0, 0.45]}
+          style={styles.ambientTopGlow}
+          pointerEvents="none"
+        />
+      )}
 
       <ScrollView
         showsVerticalScrollIndicator={false}
@@ -2166,6 +2192,20 @@ const styles = StyleSheet.create({
     left: 0,
     right: 0,
     height: 260,
+  },
+  ambientBackdropWrap: {
+    position: "absolute",
+    top: 0,
+    left: 0,
+    right: 0,
+    height: 300,
+    overflow: "hidden",
+  },
+  ambientBackdropImage: {
+    width: "100%",
+    height: "100%",
+    opacity: 0.46,
+    transform: [{ scale: 1.15 }],
   },
   centered: { alignItems: "center", justifyContent: "center", paddingHorizontal: 24 },
   scrollContent: { paddingBottom: 110 },

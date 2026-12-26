@@ -20,7 +20,7 @@ import {
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Source } from "react-native-pdf";
 import * as Haptics from "expo-haptics";
-import {
+import Reanimated, {
   useSharedValue,
   useAnimatedStyle,
   withTiming,
@@ -76,6 +76,7 @@ import { ReaderControlOverlays } from "../../components/reader/ReaderControlOver
 import { ReaderMetaSection } from "../../components/reader/ReaderMetaSection";
 
 import {
+  A4_ASPECT_RATIO,
   CanvasTheme,
   CARD_HEIGHT,
   CARD_SCALE,
@@ -113,10 +114,7 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
   const scrollRef = useRef<any>(null);
   const scrollY = useRef(new Animated.Value(MORPH_DISTANCE)).current;
   const currentScrollYRef = useRef(MORPH_DISTANCE);
-  const scrollDirectionRef = useRef<"up" | "down" | null>(null);
-  const isSnappingRef = useRef(false);
   const snapTargetRef = useRef<0 | typeof MORPH_DISTANCE | null>(null);
-  const isDraggingScrollRef = useRef(false);
   const snapFallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const didInitScrollRef = useRef(false);
   const pdfRef = useRef<any>(null);
@@ -261,6 +259,7 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
   }, [removeAllTracks]);
 
   const fullHeight = windowHeight + insets.top + insets.bottom;
+  // Exact scaled fullscreen height so morphFrame aligns 1:1 with the ScrollView slot (0 jump, 0 lag)
   const cardHeight = fullHeight * CARD_SCALE;
   const targetCenterY =
     CONTAINER_PADDING_TOP +
@@ -289,6 +288,7 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
     isQnaLoading,
     loadError,
     downloadPercent,
+    downloadStatusText,
     deviceRamMb,
     setDeviceRamMb,
     lowMemoryMode,
@@ -509,8 +509,6 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
       snapFallbackTimerRef.current = null;
     }
     snapTargetRef.current = null;
-    isSnappingRef.current = false;
-    isDraggingScrollRef.current = false;
     setIsLocked(true);
     setShowDetailsPanel(false);
     setIsTocOpen(false);
@@ -707,7 +705,9 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
     [isAnnotating, onUserActivity]
   );
 
-  // Pure Native-Driver Flicker-Free Scroll Morph
+  // Pure 100% Native-Driver Scroll Morph:
+  // NO listener inside Animated.event (0 JS frames during drag!), NO runOnJS per frame!
+  // State (isLocked) only updates at gesture end / snap completion.
   const finalizeSnap = useCallback(
     (target: 0 | typeof MORPH_DISTANCE) => {
       if (snapFallbackTimerRef.current) {
@@ -715,7 +715,6 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
         snapFallbackTimerRef.current = null;
       }
       snapTargetRef.current = null;
-      isSnappingRef.current = false;
       currentScrollYRef.current = target;
       if (target === 0) {
         setIsLocked(false);
@@ -732,100 +731,43 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
 
   const handleScroll = useMemo(
     () =>
-      Animated.event([{ nativeEvent: { contentOffset: { y: scrollY } } }], {
-        useNativeDriver: true,
-        listener: (e: any) => {
-          const y = e.nativeEvent.contentOffset.y;
-          const prevY = currentScrollYRef.current;
-          if (Math.abs(y - prevY) > 0.5) {
-            scrollDirectionRef.current = y > prevY ? "down" : "up";
-          }
-          currentScrollYRef.current = y;
-
-          if (snapTargetRef.current === 0) {
-            if (y <= 1.5) {
-              finalizeSnap(0);
-            }
-            return;
-          }
-          if (snapTargetRef.current === MORPH_DISTANCE) {
-            if (y >= MORPH_DISTANCE - 1.5) {
-              finalizeSnap(MORPH_DISTANCE);
-            }
-            return;
-          }
-
-          // Never mutate isLocked while finger is still dragging
-          if (isDraggingScrollRef.current || isSnappingRef.current) {
-            return;
-          }
-
-          if (y >= MORPH_DISTANCE - 2 && !isLockedRef.current) {
-            finalizeSnap(MORPH_DISTANCE);
-          } else if (y <= 2 && isLockedRef.current) {
-            finalizeSnap(0);
-          }
-        },
-      }),
-    [scrollY, finalizeSnap]
+      Animated.event(
+        [{ nativeEvent: { contentOffset: { y: scrollY } } }],
+        { useNativeDriver: true }
+      ),
+    [scrollY]
   );
 
   const snapTo = useCallback(
     (target: 0 | typeof MORPH_DISTANCE) => {
-      if (snapTargetRef.current === target && isSnappingRef.current) return;
       if (snapFallbackTimerRef.current) {
         clearTimeout(snapFallbackTimerRef.current);
         snapFallbackTimerRef.current = null;
       }
-      const curY = currentScrollYRef.current;
-      if (
-        (target === 0 && curY <= 1.5) ||
-        (target === MORPH_DISTANCE && curY >= MORPH_DISTANCE - 1.5)
-      ) {
-        finalizeSnap(target);
-        return;
-      }
-      isSnappingRef.current = true;
       snapTargetRef.current = target;
-      scrollDirectionRef.current = target === MORPH_DISTANCE ? "down" : "up";
       scrollRef.current?.scrollTo({ y: target, animated: true });
-      // Fallback finalizer in case native ScrollView completes without crossing 1.5px threshold
       snapFallbackTimerRef.current = setTimeout(() => {
         if (snapTargetRef.current === target) {
           finalizeSnap(target);
         }
-      }, 280);
+      }, 300);
     },
     [finalizeSnap]
   );
 
-  const handleScrollBeginDrag = useCallback(() => {
-    isDraggingScrollRef.current = true;
-    isSnappingRef.current = false;
-    snapTargetRef.current = null;
-    if (snapFallbackTimerRef.current) {
-      clearTimeout(snapFallbackTimerRef.current);
-      snapFallbackTimerRef.current = null;
-    }
-  }, []);
-
   const snapToNearestState = useCallback(
     (y: number, velocityY: number = 0) => {
-      if (y <= 1.5) {
+      if (y <= 2) {
         finalizeSnap(0);
         return;
       }
-      if (y >= MORPH_DISTANCE - 1.5) {
+      if (y >= MORPH_DISTANCE - 2) {
         finalizeSnap(MORPH_DISTANCE);
         return;
       }
       if (velocityY < -0.25) {
         snapTo(0);
       } else if (velocityY > 0.25) {
-        snapTo(MORPH_DISTANCE);
-      } else if (scrollDirectionRef.current === "up" && y < MORPH_DISTANCE * 0.65) {
-        snapTo(0);
-      } else if (scrollDirectionRef.current === "down" && y > MORPH_DISTANCE * 0.35) {
         snapTo(MORPH_DISTANCE);
       } else {
         snapTo(y < MORPH_DISTANCE * 0.5 ? 0 : MORPH_DISTANCE);
@@ -834,11 +776,19 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
     [finalizeSnap, snapTo]
   );
 
+  const handleScrollBeginDrag = useCallback(() => {
+    if (snapFallbackTimerRef.current) {
+      clearTimeout(snapFallbackTimerRef.current);
+      snapFallbackTimerRef.current = null;
+    }
+    snapTargetRef.current = null;
+  }, []);
+
   const handleScrollEndDrag = useCallback(
     (e: any) => {
-      isDraggingScrollRef.current = false;
       const y = e.nativeEvent.contentOffset.y;
       const vy = e.nativeEvent.velocity?.y ?? 0;
+      currentScrollYRef.current = y;
       snapToNearestState(y, vy);
     },
     [snapToNearestState]
@@ -846,8 +796,8 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
 
   const handleMomentumScrollEnd = useCallback(
     (e: any) => {
-      isDraggingScrollRef.current = false;
       const y = e.nativeEvent.contentOffset.y;
+      currentScrollYRef.current = y;
       if (snapTargetRef.current !== null) {
         const t = snapTargetRef.current;
         if (
@@ -866,12 +816,10 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
   );
 
   const handleExpandToRead = useCallback(() => {
-    isDraggingScrollRef.current = false;
     snapTo(0);
   }, [snapTo]);
 
   const handleCollapseReader = useCallback(() => {
-    isDraggingScrollRef.current = false;
     snapTo(MORPH_DISTANCE);
   }, [snapTo]);
 
@@ -1428,14 +1376,16 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
 
   return (
     <View style={styles.container}>
-      <SubscriptionExpiredModal
-        visible={showBlockPopup}
-        expiredPlanLabel={expiredPlanLabel}
-        expiredDateTimeStr={expiredDateTimeStr}
-        countdown={countdown}
-        onUpgrade={handleUpgradeFromPopup}
-        onGoHome={handleSecureEject}
-      />
+      {isAccessBlocked && (
+        <SubscriptionExpiredModal
+          visible={showBlockPopup}
+          expiredPlanLabel={expiredPlanLabel}
+          expiredDateTimeStr={expiredDateTimeStr}
+          countdown={countdown}
+          onUpgrade={handleUpgradeFromPopup}
+          onGoHome={handleSecureEject}
+        />
+      )}
 
       {!isAccessBlocked && (
         <>
@@ -1459,6 +1409,7 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
             expandOverlayOpacity={progress}
             loadError={loadError}
             downloadPercent={downloadPercent}
+            downloadStatusText={downloadStatusText}
             onRetryLoad={retryLoad}
             onExpandToRead={handleExpandToRead}
             onCollapseReader={handleCollapseReader}
@@ -1583,204 +1534,216 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
             onExit={handleExitAnnotationMode}
           />
 
-          <Modal
-            visible={customModal.visible}
-            transparent={true}
-            animationType="fade"
-            statusBarTranslucent={true}
-            onRequestClose={() =>
-              setCustomModal((prev) => ({ ...prev, visible: false }))
-            }
-          >
-            <TouchableOpacity
-              style={styles.customModalOverlay}
-              activeOpacity={1}
-              onPress={() =>
+          {customModal.visible && (
+            <Modal
+              visible={customModal.visible}
+              transparent={true}
+              animationType="fade"
+              statusBarTranslucent={true}
+              onRequestClose={() =>
                 setCustomModal((prev) => ({ ...prev, visible: false }))
               }
             >
               <TouchableOpacity
+                style={styles.customModalOverlay}
                 activeOpacity={1}
-                style={styles.customModalContainer}
-                onPress={() => {}}
-              >
-                <Text style={styles.customModalTitle}>{customModal.title}</Text>
-                <Text style={styles.customModalDesc}>
-                  {customModal.description}
-                </Text>
-
-                <View style={styles.customModalButtons}>
-                  <TouchableOpacity
-                    style={styles.modalCancelBtn}
-                    onPress={() =>
-                      setCustomModal((prev) => ({ ...prev, visible: false }))
-                    }
-                    activeOpacity={0.8}
-                  >
-                    <Text style={styles.modalCancelText}>
-                      {customModal.cancelText || "Cancel"}
-                    </Text>
-                  </TouchableOpacity>
-
-                  <TouchableOpacity
-                    style={styles.modalConfirmBtn}
-                    onPress={customModal.onConfirm}
-                    activeOpacity={0.8}
-                  >
-                    <Text style={styles.modalConfirmText}>
-                      {customModal.confirmText}
-                    </Text>
-                  </TouchableOpacity>
-                </View>
-              </TouchableOpacity>
-            </TouchableOpacity>
-          </Modal>
-
-          <TocDrawer
-            isOpen={isTocOpen}
-            onClose={handleCloseToc}
-            toc={book?.toc}
-            bookmarks={bookmarks}
-            onRemoveBookmark={removeBookmark}
-            onSelectPage={goToPage}
-          />
-
-          <ChapterDetailsPanel
-            isOpen={showDetailsPanel}
-            onClose={() => setShowDetailsPanel(false)}
-            book={book}
-            totalPages={totalCountResolved}
-          />
-
-          <ChapterQnaModal
-            visible={showQnaPanel}
-            onClose={() => setShowQnaPanel(false)}
-            onRequestClose={() => {
-              setShowQnaPanel(false);
-              return true;
-            }}
-            questions={questions}
-            isQnaLoading={isQnaLoading}
-            solvedIds={solvedIds}
-            userAnswersMap={userAnswersMap}
-            onAttempted={(qId, isCorrect, selectedIndex) => {
-              setUserAnswersMap((prev) => {
-                const updatedMap = {
-                  ...prev,
-                  [qId]: {
-                    selectedIndex:
-                      selectedIndex !== undefined ? selectedIndex : 0,
-                    isCorrect,
-                  },
-                };
-                AsyncStorage.setItem(
-                  `@chapter_qna_answers_${activeChapterId}`,
-                  JSON.stringify(updatedMap)
-                ).catch(() => {});
-                return updatedMap;
-              });
-              setSolvedIds((prev) => {
-                const next = new Set(prev);
-                next.add(qId);
-                AsyncStorage.setItem(
-                  `@chapter_solved_qna_${activeChapterId}`,
-                  JSON.stringify(Array.from(next))
-                ).catch(() => {});
-                const allCompleted =
-                  Array.isArray(questions) &&
-                  questions.length > 0 &&
-                  questions.every((q) => q?._id && next.has(String(q._id)));
-                if (allCompleted) {
-                  void markChapterQnaCompleted(activeChapterId);
+                onPress={() =>
+                  setCustomModal((prev) => ({ ...prev, visible: false }))
                 }
-                return next;
-              });
-            }}
-            onOpenCompletionModal={(reviewOnly) => {
-              setCompletionReviewOnly(Boolean(reviewOnly));
-              setShowCompletionModal(true);
-            }}
-            resolvedChapterId={String(book?._id || activeChapterId || "").trim()}
-            book={book}
-            reloadChapter={reloadChapter}
-            showQnaComments={showQnaComments}
-            onOpenQnaComments={() => setShowQnaComments(true)}
-            onCloseQnaComments={() => setShowQnaComments(false)}
-            onQnaCommentCountChange={(nextTotal) => {
-              const targetId = String(book?._id || activeChapterId || "").trim();
-              updateChapterStats(targetId, { qnaCommentsCount: nextTotal });
-              setBook((prev) =>
-                prev
-                  ? ({
-                      ...prev,
-                      qnaCommentsCount: nextTotal,
-                    } as any)
-                  : prev
-              );
-            }}
-          />
+              >
+                <TouchableOpacity
+                  activeOpacity={1}
+                  style={styles.customModalContainer}
+                  onPress={() => {}}
+                >
+                  <Text style={styles.customModalTitle}>{customModal.title}</Text>
+                  <Text style={styles.customModalDesc}>
+                    {customModal.description}
+                  </Text>
 
-          <LevelCompletionModal
-            visible={showCompletionModal}
-            reviewOnly={completionReviewOnly}
-            onClose={() => {
-              setShowCompletionModal(false);
-              if (!completionReviewOnly) {
+                  <View style={styles.customModalButtons}>
+                    <TouchableOpacity
+                      style={styles.modalCancelBtn}
+                      onPress={() =>
+                        setCustomModal((prev) => ({ ...prev, visible: false }))
+                      }
+                      activeOpacity={0.8}
+                    >
+                      <Text style={styles.modalCancelText}>
+                        {customModal.cancelText || "Cancel"}
+                      </Text>
+                    </TouchableOpacity>
+
+                    <TouchableOpacity
+                      style={styles.modalConfirmBtn}
+                      onPress={customModal.onConfirm}
+                      activeOpacity={0.8}
+                    >
+                      <Text style={styles.modalConfirmText}>
+                        {customModal.confirmText}
+                      </Text>
+                    </TouchableOpacity>
+                  </View>
+                </TouchableOpacity>
+              </TouchableOpacity>
+            </Modal>
+          )}
+
+          {isTocOpen && (
+            <TocDrawer
+              isOpen={isTocOpen}
+              onClose={handleCloseToc}
+              toc={book?.toc}
+              bookmarks={bookmarks}
+              onRemoveBookmark={removeBookmark}
+              onSelectPage={goToPage}
+            />
+          )}
+
+          {showDetailsPanel && (
+            <ChapterDetailsPanel
+              isOpen={showDetailsPanel}
+              onClose={() => setShowDetailsPanel(false)}
+              book={book}
+              totalPages={totalCountResolved}
+            />
+          )}
+
+          {showQnaPanel && (
+            <ChapterQnaModal
+              visible={showQnaPanel}
+              onClose={() => setShowQnaPanel(false)}
+              onRequestClose={() => {
                 setShowQnaPanel(false);
-              }
-            }}
-            onNextLevel={() => {
-              setShowCompletionModal(false);
-              setShowQnaPanel(false);
-              setTimeout(() => {
-                handleOpenNextLevel();
-              }, 160);
-            }}
-            contentType={
-              isFrameworkSeries
-                ? "framework"
-                : isSeriesContent
-                  ? "series"
-                  : "standalone"
-            }
-            levelNumber={currentLevelNum}
-            levelTitle={book?.title || `Level ${currentLevelNum}`}
-            nextLevelNumber={currentLevelNum + 1}
-            nextLevelTitle={nextLevelTitle}
-            hasNextLevel={hasNextLevel}
-            questions={questions || []}
-            userAnswers={userAnswersMap}
-            isAllLevelsCompleted={isAllLevelsCompleted}
-            totalLevels={frameworkChapterList.length}
-            levelsSummary={levelsSummary}
-          />
+                return true;
+              }}
+              questions={questions}
+              isQnaLoading={isQnaLoading}
+              solvedIds={solvedIds}
+              userAnswersMap={userAnswersMap}
+              onAttempted={(qId, isCorrect, selectedIndex) => {
+                setUserAnswersMap((prev) => {
+                  const updatedMap = {
+                    ...prev,
+                    [qId]: {
+                      selectedIndex:
+                        selectedIndex !== undefined ? selectedIndex : 0,
+                      isCorrect,
+                    },
+                  };
+                  AsyncStorage.setItem(
+                    `@chapter_qna_answers_${activeChapterId}`,
+                    JSON.stringify(updatedMap)
+                  ).catch(() => {});
+                  return updatedMap;
+                });
+                setSolvedIds((prev) => {
+                  const next = new Set(prev);
+                  next.add(qId);
+                  AsyncStorage.setItem(
+                    `@chapter_solved_qna_${activeChapterId}`,
+                    JSON.stringify(Array.from(next))
+                  ).catch(() => {});
+                  const allCompleted =
+                    Array.isArray(questions) &&
+                    questions.length > 0 &&
+                    questions.every((q) => q?._id && next.has(String(q._id)));
+                  if (allCompleted) {
+                    void markChapterQnaCompleted(activeChapterId);
+                  }
+                  return next;
+                });
+              }}
+              onOpenCompletionModal={(reviewOnly) => {
+                setCompletionReviewOnly(Boolean(reviewOnly));
+                setShowCompletionModal(true);
+              }}
+              resolvedChapterId={String(book?._id || activeChapterId || "").trim()}
+              book={book}
+              reloadChapter={reloadChapter}
+              showQnaComments={showQnaComments}
+              onOpenQnaComments={() => setShowQnaComments(true)}
+              onCloseQnaComments={() => setShowQnaComments(false)}
+              onQnaCommentCountChange={(nextTotal) => {
+                const targetId = String(book?._id || activeChapterId || "").trim();
+                updateChapterStats(targetId, { qnaCommentsCount: nextTotal });
+                setBook((prev) =>
+                  prev
+                    ? ({
+                        ...prev,
+                        qnaCommentsCount: nextTotal,
+                      } as any)
+                    : prev
+                );
+              }}
+            />
+          )}
 
-          <CommentsDrawer
-            visible={showComments}
-            reload={reloadChapter}
-            onClose={() => setShowComments(false)}
-            chapterId={String(book?._id || activeChapterId || "").trim()}
-            initialComments={
-              Array.isArray(book?.comments) ? (book?.comments as any) : []
-            }
-            initialTotalCount={resolveCommentsCount(
-              book,
-              getChapterStats(activeChapterId)?.commentsCount ?? 0
-            )}
-            onCommentCountChange={(nextTotal) => {
-              const targetId = String(book?._id || activeChapterId || "").trim();
-              updateChapterStats(targetId, { commentsCount: nextTotal });
-              setBook((prev) =>
-                prev
-                  ? ({
-                      ...prev,
-                      commentsCount: nextTotal,
-                    } as any)
-                  : prev
-              );
-            }}
-            isQuestion={false}
-          />
+          {showCompletionModal && (
+            <LevelCompletionModal
+              visible={showCompletionModal}
+              reviewOnly={completionReviewOnly}
+              onClose={() => {
+                setShowCompletionModal(false);
+                if (!completionReviewOnly) {
+                  setShowQnaPanel(false);
+                }
+              }}
+              onNextLevel={() => {
+                setShowCompletionModal(false);
+                setShowQnaPanel(false);
+                setTimeout(() => {
+                  handleOpenNextLevel();
+                }, 160);
+              }}
+              contentType={
+                isFrameworkSeries
+                  ? "framework"
+                  : isSeriesContent
+                    ? "series"
+                    : "standalone"
+              }
+              levelNumber={currentLevelNum}
+              levelTitle={book?.title || `Level ${currentLevelNum}`}
+              nextLevelNumber={currentLevelNum + 1}
+              nextLevelTitle={nextLevelTitle}
+              hasNextLevel={hasNextLevel}
+              questions={questions || []}
+              userAnswers={userAnswersMap}
+              isAllLevelsCompleted={isAllLevelsCompleted}
+              totalLevels={frameworkChapterList.length}
+              levelsSummary={levelsSummary}
+            />
+          )}
+
+          {showComments && (
+            <CommentsDrawer
+              visible={showComments}
+              reload={reloadChapter}
+              onClose={() => setShowComments(false)}
+              chapterId={String(book?._id || activeChapterId || "").trim()}
+              initialComments={
+                Array.isArray(book?.comments) ? (book?.comments as any) : []
+              }
+              initialTotalCount={resolveCommentsCount(
+                book,
+                getChapterStats(activeChapterId)?.commentsCount ?? 0
+              )}
+              onCommentCountChange={(nextTotal) => {
+                const targetId = String(book?._id || activeChapterId || "").trim();
+                updateChapterStats(targetId, { commentsCount: nextTotal });
+                setBook((prev) =>
+                  prev
+                    ? ({
+                        ...prev,
+                        commentsCount: nextTotal,
+                      } as any)
+                    : prev
+                );
+              }}
+              isQuestion={false}
+            />
+          )}
         </>
       )}
     </View>

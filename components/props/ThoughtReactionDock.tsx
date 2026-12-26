@@ -27,7 +27,7 @@ import Animated, {
 const THOUGHT_REACTION_DISCOVERED_KEY = "@thought_reaction_discovered_v1";
 let cachedHasDiscoveredReaction: boolean | null = null;
 
-const DEFAULT_EMOJIS = ["🔥", "💡", "❤️", "👏", "🤯", "✨"] as const;
+const DEFAULT_EMOJIS = ["🔥", "💡", "❤️", "👏", "🤯", "✨", "🤔"] as const;
 
 const REACTION_LABEL_POOLS: Record<string, readonly string[]> = {
   "🔥": [
@@ -114,7 +114,22 @@ const REACTION_LABEL_POOLS: Record<string, readonly string[]> = {
     "Clean",
     "Quietly brilliant",
   ],
+  "🤔": [
+    "Deep",
+    "Mind-bending",
+    "Fresh angle",
+    "Food for thought",
+    "Perspective shift",
+    "Brain fuel",
+    "Eye-opening",
+    "Brilliant take",
+    "Makes you think",
+    "Pure insight",
+    "Genius angle",
+    "Next-level",
+  ],
 };
+
 
 const FALLBACK_LABELS = [
   "Resonates",
