@@ -41,19 +41,9 @@ let isResumeLoaded = false;
 
 const loadResumeMap = async () => {
   if (isResumeLoaded) return;
-  try {
-    const raw = await AsyncStorage.getItem(PDF_RESUME_DATA_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === "object") {
-        for (const [k, v] of Object.entries(parsed)) {
-          if (typeof v === "string" && v.length > 0) {
-            resumeDataMap.set(k, v);
-          }
-        }
-      }
-    }
-  } catch {}
+  // One-time cleanup of legacy resumeData snapshots that caused expo-file-system resumeAsync() hangs
+  AsyncStorage.removeItem(PDF_RESUME_DATA_KEY).catch(() => {});
+  resumeDataMap.clear();
   isResumeLoaded = true;
 };
 
@@ -423,32 +413,6 @@ export const PdfCacheManager = {
         entry.url = expectedUrl;
       }
       ramUriMap.set(key, validUri);
-
-      // Migrate legacy volatile cacheDirectory/pdf_cache/ entries to persistent documentDirectory/pdf_cache/
-      if (
-        LEGACY_PDF_CACHE_DIR !== PDF_CACHE_DIR &&
-        validUri.startsWith(LEGACY_PDF_CACHE_DIR)
-      ) {
-        const fileName = validUri.split("/").pop();
-        if (fileName) {
-          const persistentUri = `${PDF_CACHE_DIR}${fileName}`;
-          void (async () => {
-            try {
-              await ensureCacheDir();
-              await FileSystem.deleteAsync(persistentUri, { idempotent: true }).catch(() => {});
-              await FileSystem.moveAsync({ from: validUri!, to: persistentUri });
-              const movedInfo = await FileSystem.getInfoAsync(persistentUri);
-              if (movedInfo.exists) {
-                entry.localUri = movedInfo.uri;
-                ramUriMap.set(key, movedInfo.uri);
-                ramVerifiedUris.set(movedInfo.uri, verifiedSize);
-                scheduleFlushIndex();
-              }
-            } catch {}
-          })();
-        }
-      }
-
       scheduleFlushIndex();
       return { uri: validUri, url: entry.url };
     }
@@ -583,17 +547,7 @@ export const PdfCacheManager = {
 
     const pauseForResume = () => {
       clearStallTimer();
-      void jobRecord.resumable
-        ?.pauseAsync()
-        .then((paused) => {
-          if (paused?.resumeData) {
-            resumeDataMap.set(resumeKey, paused.resumeData);
-            void persistResumeMap();
-          }
-        })
-        .catch(() => {
-          void savePauseSnapshot();
-        });
+      void jobRecord.resumable?.cancelAsync().catch(() => {});
     };
 
     const resetStallTimer = () => {
@@ -606,18 +560,9 @@ export const PdfCacheManager = {
       }, DOWNLOAD_STALL_TIMEOUT_MS);
     };
 
-    // Check if we have a valid partial .tmp + saved resumeData from an interrupted download
-    let savedResumeData: string | undefined;
-    try {
-      const tmpInfo = await FileSystem.getInfoAsync(tmpUri);
-      const candidateResume = resumeDataMap.get(resumeKey);
-      if (tmpInfo.exists && candidateResume) {
-        savedResumeData = candidateResume;
-        lastBytesWritten = "size" in tmpInfo ? Number(tmpInfo.size || 0) : 0;
-      } else if (tmpInfo.exists && !candidateResume) {
-        await FileSystem.deleteAsync(tmpUri, { idempotent: true }).catch(() => {});
-      }
-    } catch {}
+    // Always start clean on a fresh .tmp (avoids Android expo-file-system resumeAsync() infinite hangs)
+    await FileSystem.deleteAsync(tmpUri, { idempotent: true }).catch(() => {});
+    await clearResumeSnapshot();
 
     const progressCallback = (prog: FileSystem.DownloadProgressData) => {
       if (prog.totalBytesWritten > lastBytesWritten) {
@@ -648,8 +593,7 @@ export const PdfCacheManager = {
       cleanUrl,
       tmpUri,
       options?.headers ? { headers: options.headers } : {},
-      progressCallback,
-      savedResumeData
+      progressCallback
     );
     jobRecord.resumable = resumable;
 
@@ -663,35 +607,11 @@ export const PdfCacheManager = {
       try {
         if (aborted) return null;
         resetStallTimer();
-        let res: FileSystem.FileSystemDownloadResult | undefined;
-        try {
-          res = savedResumeData
-            ? await resumable.resumeAsync()
-            : await resumable.downloadAsync();
-        } catch (resumeErr) {
-          // If resuming failed (e.g. rotated signed URL or server dropped Range), cleanly restart once
-          if (savedResumeData && !aborted && !stalled) {
-            await clearResumeSnapshot();
-            await FileSystem.deleteAsync(tmpUri, { idempotent: true }).catch(() => {});
-            const freshResumable = FileSystem.createDownloadResumable(
-              cleanUrl,
-              tmpUri,
-              options?.headers ? { headers: options.headers } : {},
-              progressCallback
-            );
-            jobRecord.resumable = freshResumable;
-            lastBytesWritten = 0;
-            resetStallTimer();
-            res = await freshResumable.downloadAsync();
-          } else {
-            throw resumeErr;
-          }
-        }
+        const res = await resumable.downloadAsync();
         clearStallTimer();
 
         if (aborted || stalled || !res?.uri) {
-          // Keep .tmp + resumeData so slow-internet retries pick up where they left off!
-          await savePauseSnapshot();
+          await FileSystem.deleteAsync(tmpUri, { idempotent: true }).catch(() => {});
           return null;
         }
 
@@ -748,8 +668,7 @@ export const PdfCacheManager = {
         return finalResolvedUri;
       } catch {
         clearStallTimer();
-        // Preserve partial .tmp snapshot for resumable retry on flaky networks
-        await savePauseSnapshot();
+        await FileSystem.deleteAsync(tmpUri, { idempotent: true }).catch(() => {});
         return null;
       } finally {
         clearStallTimer();

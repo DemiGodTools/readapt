@@ -130,7 +130,7 @@ export const useReaderProgress = ({
         await saveRecentReads(userId, filtered);
       } catch {}
     },
-    [activeChapterId, book, questions, isAccessBlocked, userId]
+    [activeChapterId, book, isAccessBlocked, userId]
   );
 
   const queueDebouncedSaveProgress = useCallback(

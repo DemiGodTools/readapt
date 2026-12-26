@@ -120,13 +120,12 @@ export const useReaderEntitlements = ({
     [showBlockPopup, handleSecureEject, onBeforeBlockEject]
   );
 
-  // Screen Capture Protection with ref-counted lifecycle (prevents replace-transition race)
+  // Screen Capture Protection with ref-counted lifecycle (prevents replace-transition race & FLAG_SECURE flicker)
+  const bookIsProtected = (book || initialBookParam)?.isProtected !== false;
   useEffect(() => {
-    const activeBook = book || initialBookParam;
-    const shouldProtect = !activeBook || activeBook.isProtected !== false;
     let incremented = false;
 
-    if (shouldProtect) {
+    if (bookIsProtected) {
       activeProtectedReaders += 1;
       incremented = true;
       ScreenCapture.preventScreenCaptureAsync().catch((e) => {
@@ -144,7 +143,7 @@ export const useReaderEntitlements = ({
         }
       }
     };
-  }, [book, initialBookParam]);
+  }, [bookIsProtected]);
 
   const evaluateEntitlement = useCallback(() => {
     const activeBook = book || initialBookParam;

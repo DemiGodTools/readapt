@@ -146,9 +146,9 @@ export const ReaderMetaSection = memo(
               styles.pdfFramePlaceholder,
               {
                 height: cardHeight,
-                backgroundColor: currentBgColor,
+                backgroundColor: previewContent ? currentBgColor : "transparent",
                 borderColor: currentBorderColor,
-                borderWidth: 1,
+                borderWidth: previewContent ? 1 : 0,
                 borderRadius: CARD_RADIUS,
                 overflow: "hidden",
               },

@@ -221,41 +221,59 @@ const GlobeIcon = memo(() => (
   </Svg>
 ));
 
-const FlameIcon = memo(({ size = 30, fill = "none" }: { size?: number; fill?: string }) => (
-  <Svg
-    width={size}
-    height={size}
-    viewBox="0 0 24 24"
-    fill={fill}
-    stroke={fill === "none" ? AMBER : "none"}
-    strokeWidth={1.9}
-    strokeLinejoin="round"
-  >
-    <Path d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z" />
-  </Svg>
-));
+const FlameIcon = memo(
+  ({
+    size = 30,
+    fill = "none",
+    stroke,
+  }: {
+    size?: number;
+    fill?: string;
+    stroke?: string;
+  }) => (
+    <Svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill={fill}
+      stroke={stroke ?? (fill === "none" ? AMBER : "none")}
+      strokeWidth={1.9}
+      strokeLinejoin="round"
+    >
+      <Path d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z" />
+    </Svg>
+  )
+);
 
 const ANIFLAME_ASSET = require("../../assets/aniflame.webp");
+const ANIFLAME_OFF_ASSET = require("../../assets/aniflame_off.png");
 const STREAK_FLAME_PLAY_MS = 3000;
 
-// Warm the local animated WebP in memory-disk cache at module load so first
-// paint is instant and flicker-free, offline and on low-end devices.
+// Warm the local flame assets in memory-disk cache at module load so first
+// paint and active/inactive swaps are instant and flicker-free, offline and on low-end devices.
 try {
-  const resolved = Image.resolveAssetSource(ANIFLAME_ASSET);
-  if (resolved?.uri) {
-    ExpoImage.prefetch(resolved.uri, "memory-disk").catch(() => {});
+  const resolvedOn = Image.resolveAssetSource(ANIFLAME_ASSET);
+  if (resolvedOn?.uri) {
+    ExpoImage.prefetch(resolvedOn.uri, "memory-disk").catch(() => {});
+  }
+  const resolvedOff = Image.resolveAssetSource(ANIFLAME_OFF_ASSET);
+  if (resolvedOff?.uri) {
+    ExpoImage.prefetch(resolvedOff.uri, "memory-disk").catch(() => {});
   }
 } catch {}
 
 /**
  * Animated WebP flame for the Profile Streak card.
- * Plays for 3s on every Profile tab focus, then pauses in-place as a static
- * frame via native startAnimating/stopAnimating with zero re-renders or flicker.
+ * Active: plays for 3s on focus (or when toggled on), then pauses in-place.
+ * Inactive: stops animating and cross-fades instantly (0ms) to the exact same
+ * frozen grayscale frame (aniflame_off.png) with zero layout shift or flicker.
  */
-const StreakFlame = memo(() => {
+const StreakFlame = memo(({ active = true }: { active?: boolean }) => {
   const imageRef = useRef<ExpoImage>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isFocusedRef = useRef(false);
+  const activeRef = useRef(active);
+  activeRef.current = active;
 
   const clearStopTimer = useCallback(() => {
     if (timerRef.current !== null) {
@@ -264,8 +282,12 @@ const StreakFlame = memo(() => {
     }
   }, []);
 
-  const playForFiveSeconds = useCallback(() => {
+  const playForThreeSeconds = useCallback(() => {
     clearStopTimer();
+    if (!activeRef.current) {
+      imageRef.current?.stopAnimating().catch(() => {});
+      return;
+    }
     imageRef.current?.startAnimating().catch(() => {});
     timerRef.current = setTimeout(() => {
       timerRef.current = null;
@@ -273,40 +295,72 @@ const StreakFlame = memo(() => {
     }, STREAK_FLAME_PLAY_MS);
   }, [clearStopTimer]);
 
+  useEffect(() => {
+    if (!isFocusedRef.current) return;
+    if (active) {
+      playForThreeSeconds();
+    } else {
+      clearStopTimer();
+      imageRef.current?.stopAnimating().catch(() => {});
+    }
+  }, [active, playForThreeSeconds, clearStopTimer]);
+
   useFocusEffect(
     useCallback(() => {
       isFocusedRef.current = true;
-      playForFiveSeconds();
+      if (activeRef.current) {
+        playForThreeSeconds();
+      } else {
+        imageRef.current?.stopAnimating().catch(() => {});
+      }
 
       return () => {
         isFocusedRef.current = false;
         clearStopTimer();
         imageRef.current?.stopAnimating().catch(() => {});
       };
-    }, [playForFiveSeconds, clearStopTimer])
+    }, [playForThreeSeconds, clearStopTimer])
   );
 
   const handleLoad = useCallback(() => {
-    if (isFocusedRef.current) {
-      playForFiveSeconds();
+    if (isFocusedRef.current && activeRef.current) {
+      playForThreeSeconds();
     } else {
       imageRef.current?.stopAnimating().catch(() => {});
     }
-  }, [playForFiveSeconds]);
+  }, [playForThreeSeconds]);
 
   return (
-    <ExpoImage
-      ref={imageRef}
-      source={ANIFLAME_ASSET}
-      style={styles.streakFlameImage}
-      contentFit="contain"
-      autoplay={true}
-      allowDownscaling={true}
-      cachePolicy="memory-disk"
-      priority="high"
-      transition={0}
-      onLoad={handleLoad}
-    />
+    <View style={styles.streakFlameStack}>
+      <ExpoImage
+        source={ANIFLAME_OFF_ASSET}
+        style={[
+          styles.streakFlameImage,
+          styles.streakFlameLayer,
+          { opacity: active ? 0 : 1 },
+        ]}
+        contentFit="contain"
+        cachePolicy="memory-disk"
+        priority="high"
+        transition={0}
+      />
+      <ExpoImage
+        ref={imageRef}
+        source={ANIFLAME_ASSET}
+        style={[
+          styles.streakFlameImage,
+          styles.streakFlameLayer,
+          { opacity: active ? 1 : 0 },
+        ]}
+        contentFit="contain"
+        autoplay={active}
+        allowDownscaling={true}
+        cachePolicy="memory-disk"
+        priority="high"
+        transition={0}
+        onLoad={handleLoad}
+      />
+    </View>
   );
 });
 
@@ -1147,7 +1201,10 @@ const ProfileScreen = () => {
   const { user, reload, loadingUser, updateUser, logout } = useUser() as any;
   const { showToast } = useToast();
   const { isConnected } = useNetworkStatus();
-  const { streak, refreshStreak } = useStreak();
+  const { streak, isCompletedToday, refreshStreak } = useStreak();
+  const [previewStreakActive, setPreviewStreakActive] = useState(false);
+  const isStreakActive = previewStreakActive || streak > 0 || isCompletedToday;
+  const displayStreak = isStreakActive ? (streak > 0 ? streak : 1) : 0;
 
   const [isAppActive, setIsAppActive] = useState(AppState.currentState === "active");
   const [avatarOverride, setAvatarOverride] = useState<string | null>(null);
@@ -1941,29 +1998,69 @@ const ProfileScreen = () => {
 
         {/* Streak */}
         <Pressable
-          onPress={openDailyRewards}
+          onPress={() => setPreviewStreakActive((prev) => !prev)}
           onLongPress={() => setShowStreakInfo(true)}
           delayLongPress={400}
-          style={({ pressed }) => [styles.streakCard, pressed && styles.cardPressed]}
+          style={({ pressed }) => [
+            styles.streakCard,
+            !isStreakActive && styles.streakCardInactive,
+            pressed && styles.cardPressed,
+          ]}
         >
-          <View style={styles.streakIconWrap}>
-            <StreakFlame />
+          <View
+            style={[
+              styles.streakIconWrap,
+              !isStreakActive && styles.streakIconWrapInactive,
+            ]}
+          >
+            <StreakFlame active={isStreakActive} />
           </View>
           <View style={styles.streakBody}>
             <View style={styles.streakHeaderRow}>
-              <Text style={styles.streakLabel}>CURRENT STREAK</Text>
+              <Text
+                style={[
+                  styles.streakLabel,
+                  !isStreakActive && styles.streakLabelInactive,
+                ]}
+              >
+                CURRENT STREAK
+              </Text>
               <InfoQuestionIcon
                 onPress={() => setShowStreakInfo(true)}
                 size={13}
-                color="rgba(255,255,255,0.7)"
+                color={
+                  isStreakActive
+                    ? "rgba(255,255,255,0.7)"
+                    : "rgba(148,163,184,0.65)"
+                }
               />
             </View>
             <View style={styles.streakNumbers}>
-              <Text style={styles.streakNumber}>{streak}</Text>
-              <Text style={styles.streakDays}>Days</Text>
+              <Text
+                style={[
+                  styles.streakNumber,
+                  !isStreakActive && styles.streakNumberInactive,
+                ]}
+              >
+                {displayStreak}
+              </Text>
+              <Text
+                style={[
+                  styles.streakDays,
+                  !isStreakActive && styles.streakDaysInactive,
+                ]}
+              >
+                Days
+              </Text>
             </View>
           </View>
-          <ChevronRight color="rgba(255,255,255,0.75)" />
+          <ChevronRight
+            color={
+              isStreakActive
+                ? "rgba(255,255,255,0.75)"
+                : "rgba(148,163,184,0.55)"
+            }
+          />
         </Pressable>
 
         {/* Refer & Earn Card */}
@@ -2416,6 +2513,10 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: "rgba(245,158,11,0.45)",
   },
+  streakCardInactive: {
+    backgroundColor: "rgba(148,163,184,0.07)",
+    borderColor: "rgba(148,163,184,0.22)",
+  },
   streakIconWrap: {
     width: 56,
     height: 56,
@@ -2424,6 +2525,22 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     backgroundColor: "rgba(245,158,11,0.12)",
     marginRight: 14,
+  },
+  streakIconWrapInactive: {
+    backgroundColor: "rgba(148,163,184,0.1)",
+    borderWidth: 1,
+    borderColor: "rgba(148,163,184,0.18)",
+  },
+  streakFlameStack: {
+    width: 59,
+    height: 59,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  streakFlameLayer: {
+    position: "absolute",
+    top: 0,
+    left: 0,
   },
   streakFlameImage: {
     width: 59,
@@ -2442,6 +2559,9 @@ const styles = StyleSheet.create({
     fontWeight: "800",
     letterSpacing: 1.2,
   },
+  streakLabelInactive: {
+    color: "#94a3b8",
+  },
   streakNumbers: {
     flexDirection: "row",
     alignItems: "baseline",
@@ -2455,10 +2575,16 @@ const styles = StyleSheet.create({
     fontStyle: "italic",
     letterSpacing: -1,
   },
+  streakNumberInactive: {
+    color: "#7c8798",
+  },
   streakDays: {
     color: "rgba(203,213,225,0.75)",
     fontSize: 20,
     fontWeight: "700",
+  },
+  streakDaysInactive: {
+    color: "rgba(148,163,184,0.58)",
   },
   // Refer & Earn Card
   referCard: {

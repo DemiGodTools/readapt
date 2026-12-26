@@ -328,7 +328,7 @@ export const resolveRelatedStandaloneBooks = async ({
 
       if (catId) {
         try {
-          const catRes = await api.get(`/chapter/by-category/${catId}`, {
+          const catRes = await api.get(`/chapter/by-category/${catId}?limit=12`, {
             timeout: 8000,
           });
           const payload = catRes?.data?.data;
@@ -364,6 +364,9 @@ export const resolveRelatedStandaloneBooks = async ({
         } else {
           relatedMemoryCache.set(bookId, { items, at: Date.now() });
         }
+      } else {
+        // Cache empty result briefly so books with 0 standalone neighbors don't re-hammer endpoints
+        relatedMemoryCache.set(bookId, { items: [], at: Date.now() });
       }
 
       return items;

@@ -197,6 +197,35 @@ export const downloadChapter = async (
     try {
       await FileSystem.deleteAsync(tmpUri, { idempotent: true }).catch(() => {});
 
+      const isPdf = fileExtension.toLowerCase() === 'pdf' || chapter.type === 'pdf';
+      let sizeBytes = 0;
+
+      // 0. Fast path: reuse an already-cached PDF from PdfCacheManager to avoid duplicate network downloads
+      if (isPdf) {
+        try {
+          const { PdfCacheManager, verifyPdfFileIntegrity } = await import('./pdfCacheManager');
+          const cachedHit = await PdfCacheManager.getCachedPdf(chId, rawSourceUrl);
+          if (cachedHit?.uri) {
+            const check = await verifyPdfFileIntegrity(cachedHit.uri);
+            if (check.valid) {
+              await FileSystem.deleteAsync(localUri, { idempotent: true }).catch(() => {});
+              await FileSystem.copyAsync({ from: check.uri, to: localUri });
+              sizeBytes = check.size;
+              onProgress?.(1);
+              const newEntry: DownloadedChapter = {
+                ...chapter,
+                localUri,
+                dateAdded: new Date().toISOString(),
+                fileSize: formatFileSize(sizeBytes),
+                userId: activeUid,
+              };
+              await upsertDownloadedChapterInStore(newEntry, activeUid);
+              return localUri;
+            }
+          }
+        } catch {}
+      }
+
       // 1. Download into temporary file with clamped progress (prevents NaN/Infinity/-1)
       const downloadResumable = FileSystem.createDownloadResumable(
         rawSourceUrl,
@@ -223,8 +252,6 @@ export const downloadChapter = async (
       }
 
       // 2. Verify PDF integrity before committing so error HTML / truncated files are never saved
-      const isPdf = fileExtension.toLowerCase() === 'pdf' || chapter.type === 'pdf';
-      let sizeBytes = 0;
       if (isPdf) {
         const { verifyPdfFileIntegrity } = await import('./pdfCacheManager');
         const check = await verifyPdfFileIntegrity(result.uri, false);

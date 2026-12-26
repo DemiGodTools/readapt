@@ -157,6 +157,7 @@ interface PdfViewerStageProps {
   pdfSource: Source | null;
   incomingPage: number;
   fullHeight: number;
+  deadBandHeight?: number;
   isLocked: boolean;
   canvasTheme: CanvasTheme;
   dimOpacityShared: SharedValue<number>;
@@ -206,6 +207,7 @@ export const PdfViewerStage = memo(
     pdfSource,
     incomingPage,
     fullHeight,
+    deadBandHeight = 0,
     isLocked,
     canvasTheme,
     dimOpacityShared,
@@ -252,21 +254,27 @@ export const PdfViewerStage = memo(
     const antialiasingTuned = !isLowRam && !lowMemoryMode;
     const [isZoomed, setIsZoomed] = useState(false);
     const [isPageReady, setIsPageReady] = useState(false);
+    const loadedUriRef = useRef<string | null>(null);
 
     useEffect(() => {
-      setIsPageReady(false);
+      const nextUri = pdfSource?.uri || null;
+      if (nextUri !== loadedUriRef.current) {
+        setIsPageReady(false);
+      }
     }, [pdfSource?.uri]);
 
     const handleCanvasLoadComplete = useCallback(
       (numPages: number) => {
+        loadedUriRef.current = pdfSource?.uri || null;
         setIsPageReady(true);
         onLoadComplete(numPages);
       },
-      [onLoadComplete]
+      [onLoadComplete, pdfSource?.uri]
     );
 
     const handleCanvasError = useCallback(
       (err: any) => {
+        loadedUriRef.current = null;
         setIsPageReady(true);
         onError(err);
       },
@@ -301,6 +309,19 @@ export const PdfViewerStage = memo(
       opacity: isDimOrDark ? dimOpacityShared.value : 0,
     }));
 
+    // Fullscreen reader backdrop stays completely invisible (0) in small card mode
+    // so TopNav and the Title/Action bar are never covered, and fades in smoothly
+    // synced 1:1 with the drag/expand gesture to fullscreen.
+    const readerBgOpacity = useMemo(
+      () =>
+        expandOverlayOpacity.interpolate({
+          inputRange: [0, 0.75, 1],
+          outputRange: [1, 0.25, 0],
+          extrapolate: "clamp",
+        }),
+      [expandOverlayOpacity]
+    );
+
     return (
       <Animated.View
         pointerEvents={
@@ -320,27 +341,40 @@ export const PdfViewerStage = memo(
         ]}
       >
         <View
+          pointerEvents={isLocked ? "box-none" : "auto"}
           style={[
             styles.morphFrameInner,
             {
               width: windowWidth,
               height: fullHeight,
-              borderRadius: isLocked ? CARD_RADIUS : 0,
-              borderWidth: isLocked ? 1 : 0,
-              backgroundColor: currentBgColor,
-              borderColor: currentBorderColor,
+              backgroundColor: "transparent",
             },
           ]}
         >
+          {/* Fullscreen reader background: hidden in small window, smoothly fades in while expanding */}
+          <Animated.View
+            pointerEvents="none"
+            style={[
+              StyleSheet.absoluteFillObject,
+              {
+                backgroundColor: currentBgColor,
+                opacity: readerBgOpacity,
+              },
+            ]}
+          />
+
           {pdfSource ? (
             <>
               <View
+                pointerEvents={isLocked ? "box-none" : "auto"}
                 style={[
                   styles.pdfBackdropContainer,
                   {
-                    width: windowWidth,
-                    height: fullHeight,
-                    backgroundColor: currentBgColor,
+                    top: deadBandHeight,
+                    bottom: deadBandHeight,
+                    borderRadius: isLocked ? CARD_RADIUS : 0,
+                    overflow: "hidden",
+                    backgroundColor: "transparent",
                   },
                 ]}
               >
@@ -351,7 +385,7 @@ export const PdfViewerStage = memo(
                   initialPage={incomingPage}
                   maxScaleTuned={maxScaleTuned}
                   antialiasingTuned={antialiasingTuned}
-                  canvasBgColor={currentBgColor}
+                  canvasBgColor="transparent"
                   windowWidth={windowWidth}
                   onPageChanged={onPageChanged}
                   onLoadComplete={handleCanvasLoadComplete}
@@ -386,44 +420,44 @@ export const PdfViewerStage = memo(
                   selectedColor={selectedColor}
                   currentToolSize={currentToolSize}
                   currentToolOpacity={currentToolOpacity}
-                  fullHeight={fullHeight}
+                  fullHeight={Math.max(1, fullHeight - deadBandHeight * 2)}
                 />
+              </View>
 
-                {/* Fullscreen Pull-to-Collapse Handle */}
-                {!isLocked && !isAnnotating && (
-                  <GestureDetector gesture={pullDownGesture}>
+              {/* Fullscreen Pull-to-Collapse Handle */}
+              {!isLocked && !isAnnotating && (
+                <GestureDetector gesture={pullDownGesture}>
+                  <View
+                    style={[
+                      styles.pullHandleZone,
+                      { top: insets.top + 4 },
+                    ]}
+                  >
                     <View
                       style={[
-                        styles.pullHandleZone,
-                        { top: insets.top + 4 },
+                        styles.pullHandleBar,
+                        {
+                          backgroundColor:
+                            canvasTheme === "dark"
+                              ? "rgba(255,255,255,0.28)"
+                              : "rgba(0,0,0,0.22)",
+                        },
                       ]}
-                    >
-                      <View
-                        style={[
-                          styles.pullHandleBar,
-                          {
-                            backgroundColor:
-                              canvasTheme === "dark"
-                                ? "rgba(255,255,255,0.28)"
-                                : "rgba(0,0,0,0.22)",
-                          },
-                        ]}
-                      />
-                    </View>
-                  </GestureDetector>
-                )}
-
-                {/* iOS Screen Recording Shield */}
-                {isScreenCaptured && (
-                  <View style={styles.screenCaptureShield} pointerEvents="auto">
-                    <Feather name="shield" size={34} color="#00d2a0" />
-                    <Text style={styles.shieldTitle}>Screen Recording Detected</Text>
-                    <Text style={styles.shieldDesc}>
-                      Protected content is hidden while screen recording or mirroring is active.
-                    </Text>
+                    />
                   </View>
-                )}
-              </View>
+                </GestureDetector>
+              )}
+
+              {/* iOS Screen Recording Shield */}
+              {isScreenCaptured && (
+                <View style={styles.screenCaptureShield} pointerEvents="auto">
+                  <Feather name="shield" size={34} color="#00d2a0" />
+                  <Text style={styles.shieldTitle}>Screen Recording Detected</Text>
+                  <Text style={styles.shieldDesc}>
+                    Protected content is hidden while screen recording or mirroring is active.
+                  </Text>
+                </View>
+              )}
 
               {/* Keep a lightweight spinner visible until Page 1 renders */}
               {!isPageReady && !loadError && (
@@ -439,7 +473,12 @@ export const PdfViewerStage = memo(
             <View
               style={[
                 styles.pdfPlaceholder,
-                { backgroundColor: currentBgColor },
+                {
+                  top: isLocked ? deadBandHeight : 0,
+                  bottom: isLocked ? deadBandHeight : 0,
+                  borderRadius: isLocked ? CARD_RADIUS : 0,
+                  backgroundColor: currentBgColor,
+                },
               ]}
             >
               <Feather name="alert-circle" size={32} color="#f87171" />
@@ -464,7 +503,12 @@ export const PdfViewerStage = memo(
             <View
               style={[
                 styles.pdfPlaceholder,
-                { backgroundColor: currentBgColor },
+                {
+                  top: isLocked ? deadBandHeight : 0,
+                  bottom: isLocked ? deadBandHeight : 0,
+                  borderRadius: isLocked ? CARD_RADIUS : 0,
+                  backgroundColor: currentBgColor,
+                },
               ]}
             >
               <ActivityIndicator color={pallete.accent} size="large" />
@@ -478,11 +522,29 @@ export const PdfViewerStage = memo(
             </View>
           )}
 
+          {/* Smooth GPU-faded A4 card border (zero abrupt snap when isLocked toggles) */}
+          <Animated.View
+            pointerEvents="none"
+            style={[
+              styles.a4CardBorderOverlay,
+              {
+                top: deadBandHeight,
+                bottom: deadBandHeight,
+                borderColor: currentBorderColor,
+                opacity: expandOverlayOpacity,
+              },
+            ]}
+          />
+
           {isLocked && !hideExpandBadge && !loadError && (
             <Animated.View
               style={[
                 styles.expandOverlay,
-                { opacity: expandOverlayOpacity },
+                {
+                  top: deadBandHeight,
+                  bottom: deadBandHeight,
+                  opacity: expandOverlayOpacity,
+                },
               ]}
             >
               <TouchableOpacity
@@ -528,7 +590,11 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
   },
-  pdfBackdropContainer: {},
+  pdfBackdropContainer: {
+    position: "absolute",
+    left: 0,
+    right: 0,
+  },
   singlePdfView: {
     flex: 1,
     height: "100%",
@@ -570,8 +636,9 @@ const styles = StyleSheet.create({
     lineHeight: 19,
   },
   pdfPlaceholder: {
-    flex: 1,
-    width: "100%",
+    position: "absolute",
+    left: 0,
+    right: 0,
     alignItems: "center",
     justifyContent: "center",
     paddingHorizontal: 28,
@@ -610,8 +677,20 @@ const styles = StyleSheet.create({
     fontSize: 13,
     fontWeight: "700",
   },
+  a4CardBorderOverlay: {
+    position: "absolute",
+    left: 0,
+    right: 0,
+    borderRadius: CARD_RADIUS,
+    borderWidth: 1,
+    zIndex: 46,
+  },
   expandOverlay: {
-    ...StyleSheet.absoluteFillObject,
+    position: "absolute",
+    left: 0,
+    right: 0,
+    borderRadius: CARD_RADIUS,
+    overflow: "hidden",
     backgroundColor: "rgba(0,0,0,0.22)",
     zIndex: 47,
   },

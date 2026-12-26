@@ -243,6 +243,7 @@ export default function MainNavigation() {
           <Stack.Screen
             name="ReadBook"
             component={SafeReadBook}
+            options={{ headerShown: false }}
           />
           
           <Stack.Screen

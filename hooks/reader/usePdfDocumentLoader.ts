@@ -199,9 +199,12 @@ export const usePdfDocumentLoader = ({
   const loadStartAtRef = useRef<number>(Date.now());
   const ttfpLoggedRef = useRef<boolean>(false);
 
-  // Direct file:// via single-stream PdfCacheManager avoids Android openProxyFileDescriptor
-  // FUSE/Binder IPC overhead (3-4s even on cached books) and gives instant ~150-300ms repeat opens.
-  const canUseNativeHttpStreaming = false;
+  // Hybrid mode:
+  // - Cached/downloaded PDFs always mount directly via file:// (instant ~150-300ms, zero FUSE IPC).
+  // - Uncached PDFs on Android API 26+ stream immediately via RangeHttpDocumentSource (first 512KB -> Page 1!)
+  //   with automatic fallback to full verified download on stream errors.
+  const canUseNativeHttpStreaming =
+    Platform.OS === "android" && Number(Platform.Version) >= 26;
 
   const retryCountRef = useRef<Map<string, number>>(new Map());
   const sessionAbortRef = useRef<AbortController | null>(null);
@@ -421,12 +424,21 @@ export const usePdfDocumentLoader = ({
                 streamRes?.data?.media
               );
               if (freshStreamUrl && !freshStreamUrl.startsWith("file://")) {
-                void downloadAndMountPdf(
-                  targetId,
-                  freshStreamUrl,
-                  cancelToken,
-                  signal
-                );
+                if (canUseNativeHttpStreaming) {
+                  setLoadError(null);
+                  setPdfPathSynced(freshStreamUrl);
+                } else {
+                  void downloadAndMountPdf(
+                    targetId,
+                    freshStreamUrl,
+                    cancelToken,
+                    signal
+                  ).then((uri) => {
+                    if (!uri && !cancelToken.current && !signal?.aborted && !pdfPathRef.current) {
+                      setLoadError("Could not download PDF. Please check your connection and retry.");
+                    }
+                  });
+                }
               }
             })
             .catch(() => {});

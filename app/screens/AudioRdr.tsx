@@ -73,6 +73,11 @@ import {
   getCachedRelatedBooks,
   resolveRelatedStandaloneBooks,
 } from "../../lib/relatedContent";
+import {
+  getCachedOwningSeriesForChapter,
+  resolveOwningSeriesForChapter,
+  type ResolvedOwnerSeries,
+} from "../../lib/seriesLookup";
 import RelatedContentSkelly from "../../components/props/RelatedContentSkelly";
 import { getRecentReads, saveRecentReads, getChapterProgressLocal } from "../../lib/userStorage";
 import { useToast } from "../../hooks/useToast";
@@ -243,6 +248,19 @@ const {
   const [seriesData, setSeriesData] = useState<ISeries | null>(null);
   const [relatedStandaloneBooks, setRelatedStandaloneBooks] = useState<any[]>([]);
   const [isRelatedLoading, setIsRelatedLoading] = useState(false);
+  const [resolvedChapterId, setResolvedChapterId] = useState<string>("");
+  const [ownerSeriesLookup, setOwnerSeriesLookup] = useState<{
+    chapterId: string;
+    series: ResolvedOwnerSeries | null;
+    done: boolean;
+  }>(() => {
+    const cached = getCachedOwningSeriesForChapter(chapterId);
+    return {
+      chapterId: String(chapterId || ""),
+      series: cached,
+      done: Boolean(cached),
+    };
+  });
   const relatedBookRef = useRef<any>(book);
   relatedBookRef.current = book;
 
@@ -796,9 +814,16 @@ const {
 
         setBook((prev) => {
           const cleanPrev = prev && String(prev._id) === String(chapterId) ? prev : null;
+          // Never overwrite a known series reference with server's series: null
+          const preservedSeries =
+            resolvedBook!.series ||
+            cleanPrev?.series ||
+            (route?.params as any)?.seriesId ||
+            null;
           return {
             ...(cleanPrev || {}),
             ...resolvedBook,
+            ...(preservedSeries ? { series: preservedSeries } : {}),
             media: downloaded?.localUri || resolvedBook!.media,
             likes: finalLikes,
             isLiked: finalIsLiked,
@@ -807,6 +832,7 @@ const {
             qnaCommentsCount: serverQnaCount,
           } as any;
         });
+        setResolvedChapterId(String(chapterId));
         setIsLiked(finalIsLiked);
 
         if (downloaded && (resolvedBook.likes !== undefined || resolvedBook.comments !== undefined)) {
@@ -1069,17 +1095,61 @@ const {
   }, [navigation, updateRecentReads]);
 
   // Deferred loading of related content for standalone audio books.
-  // Cached per book, so collapsing to the mini player and opening the player
-  // again keeps the row instead of wiping it and starting from zero.
+  // Also resolves owning series via /api/series index when chapter.series is null in DB.
   const relatedBookId = String((book as any)?._id || chapterId || "");
-  const isRelatedSeriesBook = Boolean((book as any)?.series);
+  const knownOwnerSeries =
+    ownerSeriesLookup.chapterId === relatedBookId ? ownerSeriesLookup.series : null;
+  const effectiveSeries =
+    seriesData ||
+    (book as any)?.series ||
+    knownOwnerSeries ||
+    (route?.params as any)?.seriesId ||
+    null;
+  const isRelatedSeriesBook = Boolean(effectiveSeries);
+
+  useEffect(() => {
+    if (!relatedBookId || seriesData || (book as any)?.series || (route?.params as any)?.seriesId) {
+      return;
+    }
+    const cached = getCachedOwningSeriesForChapter(relatedBookId);
+    if (cached) {
+      setOwnerSeriesLookup({ chapterId: relatedBookId, series: cached, done: true });
+      return;
+    }
+    if (!isConnected) {
+      setOwnerSeriesLookup({ chapterId: relatedBookId, series: null, done: true });
+      return;
+    }
+    let active = true;
+    resolveOwningSeriesForChapter(relatedBookId).then((found) => {
+      if (!active) return;
+      setOwnerSeriesLookup({ chapterId: relatedBookId, series: found, done: true });
+    });
+    return () => {
+      active = false;
+    };
+  }, [relatedBookId, seriesData, (book as any)?.series, (route?.params as any)?.seriesId, isConnected]);
+
+  const hasResolvedChapterMeta = Boolean(
+    relatedBookId &&
+      (resolvedChapterId === relatedBookId ||
+        Object.prototype.hasOwnProperty.call(book || {}, "series") ||
+        (typeof (book as any)?.category === "object" && (book as any)?.category !== null)) &&
+      ownerSeriesLookup.chapterId === relatedBookId &&
+      ownerSeriesLookup.done
+  );
   const hasRelatedBook = Boolean((book as any)?._id);
   const relatedCategoryId = String(
     (book as any)?.category?._id || (book as any)?.category || ""
   );
   useEffect(() => {
-    // Wait for the chapter document (it carries the category used for matching).
-    if (!relatedBookId || !hasRelatedBook || isRelatedSeriesBook) {
+    // Do not assume "standalone" until chapter metadata AND owning-series lookup have resolved.
+    if (
+      !relatedBookId ||
+      !hasRelatedBook ||
+      isRelatedSeriesBook ||
+      !hasResolvedChapterMeta
+    ) {
       setRelatedStandaloneBooks([]);
       setIsRelatedLoading(false);
       return;
@@ -1125,15 +1195,14 @@ const {
     relatedBookId,
     hasRelatedBook,
     isRelatedSeriesBook,
+    hasResolvedChapterMeta,
     relatedCategoryId,
     accessToken,
     isConnected,
   ]);
 
 
-  const isSeriesContent = Boolean(
-    (book as any)?.series || seriesData || (route?.params as any)?.seriesId
-  );
+  const isSeriesContent = Boolean(effectiveSeries);
   const showStandaloneRelated =
     !isSeriesContent && (relatedStandaloneBooks.length > 0 || isRelatedLoading);
 
@@ -1143,6 +1212,7 @@ const {
     initialData?.seriesType === "framework" ||
     seriesData?.type === "framework" ||
     (book as any)?.series?.type === "framework" ||
+    knownOwnerSeries?.type === "framework" ||
     (book as any)?.seriesType === "framework"
   );
 
@@ -1603,27 +1673,60 @@ const {
             </View>
             {book && (
               <NextChapter
-                book={book as any}
+                book={{
+                  ...(book as any),
+                  series: effectiveSeries,
+                }}
                 onOpen={(nextBook: any) => {
                   updateRecentReads();
                   const rawNextId = nextBook?._id || nextBook?.id;
                   if (!rawNextId) return;
                   const nextId = String(rawNextId);
+                  const accessCheck = canUserAccessChapter(
+                    user,
+                    nextBook?.for ?? 0,
+                    Date.now()
+                  );
+                  if (!IS_EARLY_ACCESS_FREE && !accessCheck.allowed) {
+                    showToast({
+                      title:
+                        accessCheck.reason ||
+                        "Upgrade your subscription to access this content.",
+                    });
+                    return;
+                  }
+                  const enrichedNextBook = {
+                    ...nextBook,
+                    _id: nextId,
+                    // Preserve populated series context when queue item carries only an ID
+                    series:
+                      typeof nextBook?.series === "object" && nextBook?.series
+                        ? nextBook.series
+                        : (book as any)?.series || nextBook?.series,
+                  };
                   if (nextBook?.type === "pdf") {
-                    safeNavigate(navigation, "ReadBook", {
-                      bookId: nextId,
-                      initialBookData: nextBook,
-                    }, { replaceIfInReader: true });
+                    safeNavigate(
+                      navigation,
+                      "ReadBook",
+                      {
+                        bookId: nextId,
+                        initialBookData: enrichedNextBook,
+                      },
+                      { replaceIfInReader: true }
+                    );
                   } else {
-                    navigation.setParams({ bookId: nextId, initialBookData: nextBook } as any);
+                    navigation.setParams({
+                      bookId: nextId,
+                      initialBookData: enrichedNextBook,
+                    } as any);
                     resetInfo();
-                    setBook(nextBook);
-                    const targetTrack = {
-                      ...nextBook,
-                      _id: nextId,
-                      media: nextBook.media || "",
-                    };
-                    if (targetTrack.media) void playTrack(targetTrack, 0);
+                    setBook(enrichedNextBook);
+                    // Only call playTrack immediately if a playable URL is already present;
+                    // otherwise AudioRdr's chapter fetch loads /chapter/:id and starts playback safely.
+                    const playableUrl = enrichedNextBook.streamUrl || enrichedNextBook.media || "";
+                    if (playableUrl) {
+                      void playTrack({ ...enrichedNextBook, media: playableUrl }, 0);
+                    }
                   }
                 }}
                 viewer="audio"

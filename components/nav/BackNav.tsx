@@ -1,5 +1,5 @@
 import React from "react";
-import { StyleSheet, View, TouchableOpacity, Platform, Dimensions } from "react-native";
+import { StyleSheet, View, Text, TouchableOpacity, Platform, Dimensions, Animated } from "react-native";
 import { BlurView } from "expo-blur";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import Svg, { Polyline } from "react-native-svg";
@@ -17,19 +17,37 @@ const {width } = Dimensions.get("window");
 const BackNav = ({
   onBackPress,
   onSubscriptionPress,
+  title,
+  titleOpacity,
+  titleTranslateY,
+  containerOpacity,
+  pointerEvents,
 }: {
   onBackPress: () => void;
   onSubscriptionPress: () => void;
+  title?: string;
+  titleOpacity?: Animated.AnimatedInterpolation<string | number> | number;
+  titleTranslateY?: Animated.AnimatedInterpolation<string | number> | number;
+  containerOpacity?: Animated.AnimatedInterpolation<string | number> | number;
+  pointerEvents?: "auto" | "none" | "box-none" | "box-only";
 }) => {
 
   const insets = useSafeAreaInsets()
 
   return (
-    <View style={[styles.navbarContainer, {paddingTop: insets.top + 5}]}>
+    <Animated.View
+      pointerEvents={pointerEvents ?? "auto"}
+      style={[
+        styles.navbarContainer,
+        {
+          paddingTop: insets.top + 5,
+          opacity: containerOpacity ?? 1,
+        },
+      ]}
+    >
       <BlurView intensity={25} tint="dark" style={StyleSheet.absoluteFill} />
 
-      <View style={[styles.navbarContent, {
-    height: 30 + insets.top,}]}>
+      <View style={[styles.navbarContent, { height: 30 + insets.top }]}>
         <TouchableOpacity
           style={styles.backButton}
           onPress={onBackPress}
@@ -44,37 +62,67 @@ const BackNav = ({
             />
           </Svg>
         </TouchableOpacity>
+        {title ? (
+          <Animated.View
+            pointerEvents="none"
+            style={[
+              styles.titleWrap,
+              {
+                opacity: titleOpacity ?? 0,
+                transform: [{ translateY: titleTranslateY ?? 0 }],
+              },
+            ]}
+          >
+            <Text style={styles.navTitle} numberOfLines={1} ellipsizeMode="tail">
+              {title}
+            </Text>
+          </Animated.View>
+        ) : (
+          <View style={styles.titleWrap} />
+        )}
         <PopButton onPress={onSubscriptionPress}>
           <PlanPill />
         </PopButton>
       </View>
-    </View>
+    </Animated.View>
   );
 };
 
 const styles = StyleSheet.create({
   navbarContainer: {
     position: "absolute",
+    top: 0,
     left: 0,
     right: 0,
     backgroundColor:
-      Platform.OS === "ios" ? "rgba(5, 5, 5, 0.75)" : "rgba(5, 5, 5, 0.92)",
+      Platform.OS === "ios" ? "rgba(5, 5, 5, 0.78)" : "rgba(5, 5, 5, 0.96)",
     borderBottomWidth: 1,
     borderBottomColor: "rgba(255, 255, 255, 0.1)",
     justifyContent: "center",
     zIndex: 100,
+    elevation: 100,
   },
   navbarContent: {
-    // height: 65,
     width: width,
     flexDirection: "row",
     justifyContent: "space-between",
     alignItems: "center",
-    paddingHorizontal: 28,
+    paddingHorizontal: 20,
+  },
+  titleWrap: {
+    flex: 1,
+    marginHorizontal: 10,
+    justifyContent: "center",
+  },
+  navTitle: {
+    color: palette.textwhite,
+    fontSize: 15,
+    fontWeight: "700",
+    letterSpacing: -0.2,
   },
   backButton: {
     paddingVertical: 6,
-    paddingHorizontal: 10,
+    paddingHorizontal: 8,
     borderRadius: 50,
     justifyContent: "center",
     alignItems: "center",

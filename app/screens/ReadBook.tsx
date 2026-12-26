@@ -34,6 +34,11 @@ import {
   getCachedRelatedBooks,
   resolveRelatedStandaloneBooks,
 } from "../../lib/relatedContent";
+import {
+  getCachedOwningSeriesForChapter,
+  resolveOwningSeriesForChapter,
+  type ResolvedOwnerSeries,
+} from "../../lib/seriesLookup";
 import useAuth from "../../hooks/useAuth";
 import { useToast } from "../../hooks/useToast";
 import { useUser } from "../../hooks/useUser";
@@ -59,7 +64,7 @@ import {
   hydrateChapterAnswersFromUser,
 } from "../../lib/questionUtils";
 import ChapterDetailsPanel from "../../components/props/ChapterDetailsPanel";
-import { canUserAccessChapter, getEntitlementState } from "../../lib/entitlements";
+import { IS_EARLY_ACCESS_FREE, canUserAccessChapter, getEntitlementState } from "../../lib/entitlements";
 import { PdfCacheManager } from "../../lib/pdfCacheManager";
 
 import { usePdfDocumentLoader, getCachedBookMeta } from "../../hooks/reader/usePdfDocumentLoader";
@@ -74,6 +79,7 @@ import { TocDrawer } from "../../components/reader/TocDrawer";
 import { SubscriptionExpiredModal } from "../../components/reader/SubscriptionExpiredModal";
 import { ReaderControlOverlays } from "../../components/reader/ReaderControlOverlays";
 import { ReaderMetaSection } from "../../components/reader/ReaderMetaSection";
+import BackNav from "../../components/nav/BackNav";
 
 import {
   A4_ASPECT_RATIO,
@@ -117,6 +123,7 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
   const snapTargetRef = useRef<0 | typeof MORPH_DISTANCE | null>(null);
   const snapFallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const didInitScrollRef = useRef(false);
+  const userHasDraggedRef = useRef(false);
   const pdfRef = useRef<any>(null);
 
   const activeChapterId = String(route.params?.bookId || "").trim();
@@ -179,6 +186,18 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
   // Related content state
   const [relatedStandaloneBooks, setRelatedStandaloneBooks] = useState<any[]>([]);
   const [isRelatedLoading, setIsRelatedLoading] = useState(false);
+  const [ownerSeriesLookup, setOwnerSeriesLookup] = useState<{
+    chapterId: string;
+    series: ResolvedOwnerSeries | null;
+    done: boolean;
+  }>(() => {
+    const cached = getCachedOwningSeriesForChapter(activeChapterId);
+    return {
+      chapterId: String(activeChapterId || ""),
+      series: cached,
+      done: Boolean(cached),
+    };
+  });
 
   // Q&A Requirement Sticky Toast
   const [showQnaNoticeToast, setShowQnaNoticeToast] = useState(
@@ -259,8 +278,10 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
   }, [removeAllTracks]);
 
   const fullHeight = windowHeight + insets.top + insets.bottom;
-  // Exact scaled fullscreen height so morphFrame aligns 1:1 with the ScrollView slot (0 jump, 0 lag)
-  const cardHeight = fullHeight * CARD_SCALE;
+  // Crop dead top/bottom letterbox space in small card mode while keeping the PDFView at constant fullHeight
+  const a4PageHeight = Math.min(fullHeight, Math.round(windowWidth * A4_ASPECT_RATIO));
+  const deadBandHeight = Math.max(0, (fullHeight - a4PageHeight) / 2);
+  const cardHeight = a4PageHeight * CARD_SCALE;
   const targetCenterY =
     CONTAINER_PADDING_TOP +
     SCROLLVIEW_MARGIN_TOP +
@@ -512,9 +533,13 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
     setIsLocked(true);
     setShowDetailsPanel(false);
     setIsTocOpen(false);
+    didInitScrollRef.current = false;
+    userHasDraggedRef.current = false;
     currentScrollYRef.current = MORPH_DISTANCE;
     scrollY.setValue(MORPH_DISTANCE);
-    scrollRef.current?.scrollTo({ y: MORPH_DISTANCE, animated: false });
+    requestAnimationFrame(() => {
+      scrollRef.current?.scrollTo({ y: MORPH_DISTANCE, animated: false });
+    });
 
     const cleanupSession = startSessionLoad();
     return () => {
@@ -546,16 +571,58 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
     });
   }, [activeChapterId, questions, user?.questionsAttempted]);
 
-  // Related standalone content loader
+  // Related standalone content loader.
+  // Also resolves owning series via /api/series index when chapter.series is null in DB.
   const relatedBookId = String(book?._id || activeChapterId || "");
-  const isRelatedSeriesBook = Boolean(book?.series);
+  const knownOwnerSeries =
+    ownerSeriesLookup.chapterId === relatedBookId ? ownerSeriesLookup.series : null;
+  const effectiveSeries =
+    seriesData || book?.series || knownOwnerSeries || route.params?.seriesId || null;
+  const isRelatedSeriesBook = Boolean(effectiveSeries);
+
+  useEffect(() => {
+    if (!relatedBookId || seriesData || book?.series || route.params?.seriesId) {
+      return;
+    }
+    const cached = getCachedOwningSeriesForChapter(relatedBookId);
+    if (cached) {
+      setOwnerSeriesLookup({ chapterId: relatedBookId, series: cached, done: true });
+      return;
+    }
+    if (!isConnected) {
+      setOwnerSeriesLookup({ chapterId: relatedBookId, series: null, done: true });
+      return;
+    }
+    let active = true;
+    resolveOwningSeriesForChapter(relatedBookId).then((found) => {
+      if (!active) return;
+      setOwnerSeriesLookup({ chapterId: relatedBookId, series: found, done: true });
+    });
+    return () => {
+      active = false;
+    };
+  }, [relatedBookId, seriesData, book?.series, route.params?.seriesId, isConnected]);
+
+  const hasResolvedChapterMeta = Boolean(
+    book &&
+      (Object.prototype.hasOwnProperty.call(book, "series") ||
+        (typeof (book as any)?.category === "object" && (book as any)?.category !== null) ||
+        Boolean(loadError)) &&
+      ownerSeriesLookup.chapterId === relatedBookId &&
+      ownerSeriesLookup.done
+  );
   const hasRelatedBook = Boolean(book?._id);
   const relatedCategoryId = String(
     (book as any)?.category?._id || (book as any)?.category || ""
   );
 
   useEffect(() => {
-    if (!relatedBookId || !hasRelatedBook || isRelatedSeriesBook) {
+    if (
+      !relatedBookId ||
+      !hasRelatedBook ||
+      isRelatedSeriesBook ||
+      !hasResolvedChapterMeta
+    ) {
       setRelatedStandaloneBooks([]);
       setIsRelatedLoading(false);
       return;
@@ -601,6 +668,7 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
     relatedBookId,
     hasRelatedBook,
     isRelatedSeriesBook,
+    hasResolvedChapterMeta,
     relatedCategoryId,
     accessToken,
     isConnected,
@@ -716,6 +784,10 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
       }
       snapTargetRef.current = null;
       currentScrollYRef.current = target;
+      // Always force-sync both Animated.Value and ScrollView so Android never traps the user
+      // in fullscreen when collapsing from scrollEnabled={false}
+      scrollY.setValue(target);
+      scrollRef.current?.scrollTo({ y: target, animated: false });
       if (target === 0) {
         setIsLocked(false);
       } else {
@@ -726,7 +798,7 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
         }
       }
     },
-    [isAnnotating, setIsAnnotating, setShowSizeSlider]
+    [scrollY, isAnnotating, setIsAnnotating, setShowSizeSlider]
   );
 
   const handleScroll = useMemo(
@@ -761,6 +833,20 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
         finalizeSnap(0);
         return;
       }
+      // Below the morph zone (user scrolled down to read Title / Related Content):
+      // NEVER snap back to MORPH_DISTANCE!
+      if (y >= MORPH_DISTANCE) {
+        if (snapFallbackTimerRef.current) {
+          clearTimeout(snapFallbackTimerRef.current);
+          snapFallbackTimerRef.current = null;
+        }
+        snapTargetRef.current = null;
+        currentScrollYRef.current = y;
+        if (!isLockedRef.current) {
+          setIsLocked(true);
+        }
+        return;
+      }
       if (y >= MORPH_DISTANCE - 2) {
         finalizeSnap(MORPH_DISTANCE);
         return;
@@ -777,6 +863,7 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
   );
 
   const handleScrollBeginDrag = useCallback(() => {
+    userHasDraggedRef.current = true;
     if (snapFallbackTimerRef.current) {
       clearTimeout(snapFallbackTimerRef.current);
       snapFallbackTimerRef.current = null;
@@ -800,11 +887,20 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
       currentScrollYRef.current = y;
       if (snapTargetRef.current !== null) {
         const t = snapTargetRef.current;
-        if (
-          (t === 0 && y <= 4) ||
-          (t === MORPH_DISTANCE && y >= MORPH_DISTANCE - 4)
-        ) {
-          finalizeSnap(t);
+        if (t === 0 && y <= 4) {
+          finalizeSnap(0);
+        } else if (t === MORPH_DISTANCE && y >= MORPH_DISTANCE - 4) {
+          if (y > MORPH_DISTANCE + 4) {
+            if (snapFallbackTimerRef.current) {
+              clearTimeout(snapFallbackTimerRef.current);
+              snapFallbackTimerRef.current = null;
+            }
+            snapTargetRef.current = null;
+            currentScrollYRef.current = y;
+            if (!isLockedRef.current) setIsLocked(true);
+          } else {
+            finalizeSnap(MORPH_DISTANCE);
+          }
         } else {
           scrollRef.current?.scrollTo({ y: t, animated: true });
         }
@@ -823,13 +919,28 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
     snapTo(MORPH_DISTANCE);
   }, [snapTo]);
 
+  const alignInitialCollapsedScroll = useCallback(() => {
+    if (userHasDraggedRef.current || !isLockedRef.current) return;
+    scrollRef.current?.scrollTo({ y: MORPH_DISTANCE, animated: false });
+    scrollY.setValue(MORPH_DISTANCE);
+    currentScrollYRef.current = MORPH_DISTANCE;
+    didInitScrollRef.current = true;
+  }, [scrollY]);
+
   const handleScrollLayout = useCallback(() => {
     if (!didInitScrollRef.current) {
-      didInitScrollRef.current = true;
-      scrollRef.current?.scrollTo({ y: MORPH_DISTANCE, animated: false });
-      scrollY.setValue(MORPH_DISTANCE);
+      alignInitialCollapsedScroll();
     }
-  }, [scrollY]);
+  }, [alignInitialCollapsedScroll]);
+
+  const handleScrollContentSizeChange = useCallback(
+    (_w: number, h: number) => {
+      if (!userHasDraggedRef.current && isLockedRef.current && h > MORPH_DISTANCE) {
+        alignInitialCollapsedScroll();
+      }
+    },
+    [alignInitialCollapsedScroll]
+  );
 
   useEffect(() => {
     return () => {
@@ -1195,16 +1306,14 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
   );
 
   // Series & Framework calculations
-  const isSeriesContent = Boolean(
-    book?.series || seriesData || route.params?.seriesId
-  );
+  const isSeriesContent = Boolean(effectiveSeries);
   const showStandaloneRelated =
     !isSeriesContent && (relatedStandaloneBooks.length > 0 || isRelatedLoading);
 
   const resolvedSeriesBook = useMemo(() => {
     if (!book) return null;
-    return { ...book, series: seriesData || book.series };
-  }, [book, seriesData]);
+    return { ...book, series: effectiveSeries };
+  }, [book, effectiveSeries]);
 
   const isFrameworkSeries = Boolean(
     route.params?.isFramework ||
@@ -1212,6 +1321,7 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
       initialBookParam?.seriesType === "framework" ||
       seriesData?.type === "framework" ||
       (resolvedSeriesBook as any)?.series?.type === "framework" ||
+      knownOwnerSeries?.type === "framework" ||
       (resolvedSeriesBook as any)?.seriesType === "framework"
   );
 
@@ -1300,7 +1410,7 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
         targetBook?.for ?? 0,
         Date.now()
       );
-      if (!accessCheck.allowed) {
+      if (!IS_EARLY_ACCESS_FREE && !accessCheck.allowed) {
         showToast({
           title:
             accessCheck.reason ||
@@ -1352,6 +1462,19 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
     extrapolateLeft: "clamp",
     extrapolateRight: "extend",
   });
+  // Sticky chapter title smoothly glides into BackNav once the in-page title/action bar scroll under it
+  const stickyTitleStart = MORPH_DISTANCE + cardHeight + 28;
+  const stickyTitleEnd = stickyTitleStart + 64;
+  const stickyTitleOpacity = scrollY.interpolate({
+    inputRange: [stickyTitleStart, stickyTitleEnd],
+    outputRange: [0, 1],
+    extrapolate: "clamp",
+  });
+  const stickyTitleTranslateY = scrollY.interpolate({
+    inputRange: [stickyTitleStart, stickyTitleEnd],
+    outputRange: [10, 0],
+    extrapolate: "clamp",
+  });
 
   // Capture mount/remount target page (preserves current page if source URI upgrades mid-session)
   const lastChapterForMountPageRef = useRef(activeChapterId);
@@ -1394,6 +1517,7 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
             pdfSource={pdfSource}
             incomingPage={pdfInitialPage}
             fullHeight={fullHeight}
+            deadBandHeight={deadBandHeight}
             isLocked={isLocked}
             canvasTheme={canvasTheme}
             dimOpacityShared={dimOpacityShared}
@@ -1434,7 +1558,9 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
 
           <Animated.ScrollView
             ref={scrollRef}
+            contentOffset={{ x: 0, y: MORPH_DISTANCE }}
             onLayout={handleScrollLayout}
+            onContentSizeChange={handleScrollContentSizeChange}
             scrollEnabled={isLocked}
             overScrollMode="never"
             bounces={false}
@@ -1744,6 +1870,16 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
               isQuestion={false}
             />
           )}
+
+          <BackNav
+            onBackPress={handleBackAction}
+            onSubscriptionPress={() => navigation?.navigate("Subscription")}
+            title={book?.title || initialBookParam?.title || ""}
+            titleOpacity={stickyTitleOpacity}
+            titleTranslateY={stickyTitleTranslateY}
+            containerOpacity={progress}
+            pointerEvents={isLocked ? "auto" : "none"}
+          />
         </>
       )}
     </View>
