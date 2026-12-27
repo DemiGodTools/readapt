@@ -8,6 +8,8 @@ export interface LikeEntry {
   timestamp: number;
 }
 
+type LikeListener = (entry: { liked: boolean; count: number }) => void;
+
 const STORAGE_KEY = "@readapt_like_state_cache";
 
 let mmkvInstance: MMKV | null = null;
@@ -19,6 +21,7 @@ try {
 
 class LikeManagerClass {
   private cache: Map<string, LikeEntry> = new Map();
+  private listeners: Map<string, Set<LikeListener>> = new Map();
   private isLoaded = false;
   private loadPromise: Promise<void> | null = null;
   private persistTimer: any = null;
@@ -96,6 +99,23 @@ class LikeManagerClass {
     return entry !== undefined ? entry.liked : Boolean(fallbackLiked);
   }
 
+  public subscribe(chapterId: string | undefined | null, listener: LikeListener): () => void {
+    if (!chapterId) return () => {};
+    const id = String(chapterId);
+    let set = this.listeners.get(id);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(id, set);
+    }
+    set.add(listener);
+    return () => {
+      const current = this.listeners.get(id);
+      if (!current) return;
+      current.delete(listener);
+      if (current.size === 0) this.listeners.delete(id);
+    };
+  }
+
   public set(
     chapterId: string | undefined | null,
     liked: boolean,
@@ -113,6 +133,14 @@ class LikeManagerClass {
     this.cache.set(strId, entry);
 
     if (broadcast) {
+      const keyed = this.listeners.get(strId);
+      if (keyed) {
+        keyed.forEach((cb) => {
+          try {
+            cb({ liked: entry.liked, count: entry.count });
+          } catch {}
+        });
+      }
       try {
         DeviceEventEmitter.emit("like-updated", {
           chapterId: strId,

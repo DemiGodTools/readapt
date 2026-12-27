@@ -295,3 +295,72 @@ export function getExpectedQnaCount(bookOrChapter: any): number {
   }
   return 0;
 }
+
+/**
+ * Single source of truth for completed chapters in a series across Home, Profile,
+ * and SeriesOverview. Merges AsyncStorage completed chapter IDs with any chapter
+ * whose questions are all present in `user.questionsAttempted`.
+ */
+export function getCompletedSeriesChapterCount(
+  seriesData: any,
+  storedCompletedIds: string[] | null | undefined,
+  userAttempts: any[] | null | undefined
+): number {
+  const entries = Array.isArray(seriesData?.items) && seriesData.items.length > 0
+    ? seriesData.items
+    : Array.isArray(seriesData?.chapters)
+    ? seriesData.chapters
+    : [];
+
+  if (entries.length === 0) return 0;
+
+  const storedSet = new Set((storedCompletedIds || []).map(String));
+  const attemptedQIds = new Set<string>();
+  if (Array.isArray(userAttempts)) {
+    for (const att of userAttempts) {
+      if (!att) continue;
+      const rawId =
+        att.questionId ||
+        (typeof att.question === "object" ? att.question?._id : att.question);
+      const clean = rawId ? String(rawId).trim() : "";
+      if (clean) attemptedQIds.add(clean);
+    }
+  }
+
+  let completed = 0;
+  const seen = new Set<string>();
+
+  for (const item of entries) {
+    if (!item) continue;
+    const model =
+      typeof item.contentModel === "string"
+        ? item.contentModel.trim().toLowerCase()
+        : "";
+    if (model === "question") continue;
+
+    const ch = item.content && typeof item.content === "object" ? item.content : null;
+    const chId = String(
+      ch ? ch._id || ch.id || "" : item.content || ""
+    ).trim();
+    if (!chId || seen.has(chId)) continue;
+    seen.add(chId);
+
+    if (storedSet.has(chId)) {
+      completed++;
+      continue;
+    }
+
+    const qs = Array.isArray(ch?.questions) ? ch.questions : [];
+    if (qs.length > 0 && attemptedQIds.size > 0) {
+      const allAnswered = qs.every((q: any) => {
+        const qId = String(
+          typeof q === "object" ? q?._id || q?.id || "" : q || ""
+        ).trim();
+        return Boolean(qId && attemptedQIds.has(qId));
+      });
+      if (allAnswered) completed++;
+    }
+  }
+
+  return completed;
+}

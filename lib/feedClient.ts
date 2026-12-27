@@ -1,5 +1,4 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
-import * as SecureStore from "expo-secure-store";
 import { api } from "./api";
 
 const FEED_SWR_MS = 15_000;
@@ -7,35 +6,6 @@ const FEED_SWR_MS = 15_000;
 let cachedFeedPayload: any = null;
 let lastFeedFetchedAt = 0;
 let inFlightFeedPromise: Promise<any> | null = null;
-
-async function resolveAuthToken(explicitToken?: string | null): Promise<string | null> {
-  if (explicitToken && typeof explicitToken === "string" && explicitToken.trim()) {
-    return explicitToken.trim();
-  }
-  try {
-    const secure = await SecureStore.getItemAsync("accessToken");
-    if (secure) {
-      try {
-        const parsed = JSON.parse(secure);
-        const t = parsed?.token || (typeof parsed === "string" ? parsed : null);
-        if (t && String(t).trim()) return String(t).trim();
-      } catch {
-        if (secure.trim()) return secure.trim();
-      }
-    }
-    const stored = await AsyncStorage.getItem("accessToken");
-    if (stored) {
-      try {
-        const parsed = JSON.parse(stored);
-        const t = parsed?.token || (typeof parsed === "string" ? parsed : null);
-        if (t && String(t).trim()) return String(t).trim();
-      } catch {
-        if (stored.trim()) return stored.trim();
-      }
-    }
-  } catch {}
-  return null;
-}
 
 export function invalidateFeedCache(): void {
   lastFeedFetchedAt = 0;
@@ -72,9 +42,8 @@ export async function fetchFeedShared(options?: {
 
   inFlightFeedPromise = (async () => {
     const headers: Record<string, string> = {};
-    const token = await resolveAuthToken(accessToken);
-    if (token) {
-      headers.Authorization = `Bearer ${token}`;
+    if (accessToken && typeof accessToken === "string" && accessToken.trim()) {
+      headers.Authorization = `Bearer ${accessToken.trim()}`;
     }
 
     const res = await api.get("/feed", {

@@ -363,7 +363,7 @@ const CategoryCard = memo(
                 initialNumToRender={3}
                 maxToRenderPerBatch={3}
                 windowSize={3}
-                removeClippedSubviews={Platform.OS === "android"}
+                removeClippedSubviews={false}
               />
             </View>
           </Animated.View>
@@ -856,7 +856,7 @@ const Categories = () => {
         initialNumToRender={5}
         maxToRenderPerBatch={4}
         windowSize={7}
-        removeClippedSubviews={Platform.OS === "android"}
+        removeClippedSubviews={false}
         contentContainerStyle={[
           styles.scrollContent,
           { paddingBottom: 100 + insets.bottom },

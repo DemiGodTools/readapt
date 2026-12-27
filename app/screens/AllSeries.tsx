@@ -59,6 +59,8 @@ const BackIcon = memo(() => (
   </Svg>
 ));
 
+const SeriesListSeparator = () => <View style={{ height: 18 }} />;
+
 const FilterSortIcon = memo(({ hasActiveFilter }: { hasActiveFilter: boolean }) => (
   <View style={styles.iconWrapper}>
     <Svg width={22} height={22} viewBox="0 0 24 24" fill="none">
@@ -444,10 +446,10 @@ export default function AllSeries() {
       ) : (
         <FlashList
           data={filteredAndSortedSeries}
-          keyExtractor={(item: any, index: number) => String(item?._id ?? index)}
+          keyExtractor={(item: any) => String(item?._id || item?.id || "")}
           renderItem={renderCard}
           numColumns={2}
-          ItemSeparatorComponent={() => <View style={{ height: 18 }} />}
+          ItemSeparatorComponent={SeriesListSeparator}
           contentContainerStyle={[
             styles.listContent,
             { paddingBottom: Math.max(insets.bottom + 32, 40) },

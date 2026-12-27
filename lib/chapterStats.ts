@@ -13,8 +13,31 @@ export interface ChapterStats {
   updatedAt: number;
 }
 
+type ChapterStatsListener = (stats: ChapterStats) => void;
+
 const MAX_STATS_ENTRIES = 250;
 const statsMap = new Map<string, ChapterStats>();
+const statsListeners = new Map<string, Set<ChapterStatsListener>>();
+
+export function subscribeChapterStats(
+  chapterId: string | undefined | null,
+  listener: ChapterStatsListener
+): () => void {
+  if (!chapterId) return () => {};
+  const id = String(chapterId);
+  let set = statsListeners.get(id);
+  if (!set) {
+    set = new Set();
+    statsListeners.set(id, set);
+  }
+  set.add(listener);
+  return () => {
+    const current = statsListeners.get(id);
+    if (!current) return;
+    current.delete(listener);
+    if (current.size === 0) statsListeners.delete(id);
+  };
+}
 
 export function resolveCommentsCount(book: any, fallback = 0): number {
   const safeFallback = Math.max(0, fallback);
@@ -82,6 +105,14 @@ export function updateChapterStats(
   if (statsMap.size > MAX_STATS_ENTRIES) {
     const oldestKey = statsMap.keys().next().value;
     if (oldestKey) statsMap.delete(oldestKey);
+  }
+  const keyed = statsListeners.get(id);
+  if (keyed) {
+    keyed.forEach((cb) => {
+      try {
+        cb(next);
+      } catch {}
+    });
   }
   try {
     DeviceEventEmitter.emit("chapter-stats-updated", {

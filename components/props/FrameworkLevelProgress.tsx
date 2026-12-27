@@ -1,20 +1,34 @@
-import React, { useEffect, useState, useMemo } from "react";
-import { View, Text, StyleSheet, TouchableOpacity } from "react-native";
+import React, { useEffect, useState, useMemo, useCallback } from "react";
+import {
+  View,
+  Text,
+  StyleSheet,
+  TouchableOpacity,
+  DeviceEventEmitter,
+} from "react-native";
 import Svg, { Circle, Path, Rect } from "react-native-svg";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { api } from "../../lib/api";
 import { useUser } from "../../hooks/useUser";
+import { useToast } from "../../hooks/useToast";
 import { ISeries } from "../../types/Series";
 import CachedImage from "./CachedImage";
 
 const COMPLETED_QNA_KEY_PREFIX = "@completed_qna_chapters_";
 
+const ACCENT_BLUE = "#38bdf8";
+const ACCENT_BLUE_SOFT = "rgba(56, 189, 248, 0.14)";
+const ACCENT_BLUE_BORDER = "rgba(56, 189, 248, 0.35)";
+const SUCCESS_GREEN = "#10b981";
+const SUCCESS_GREEN_SOFT = "rgba(16, 185, 129, 0.15)";
+const SUCCESS_GREEN_BORDER = "rgba(16, 185, 129, 0.4)";
+
 // --- SVG Icons (Pure Native Paths) ---
-const CheckmarkIcon = () => (
-  <Svg width={14} height={14} viewBox="0 0 24 24" fill="none">
+const CheckmarkIcon = ({ size = 16, color = "#ffffff" }: { size?: number; color?: string }) => (
+  <Svg width={size} height={size} viewBox="0 0 24 24" fill="none">
     <Path
       d="M20 6L9 17L4 12"
-      stroke="#ffffff"
+      stroke={color}
       strokeWidth={3}
       strokeLinecap="round"
       strokeLinejoin="round"
@@ -31,12 +45,12 @@ const LockIcon = () => (
       height={11}
       rx={2}
       ry={2}
-      stroke="#ffffff"
+      stroke="#94a3b8"
       strokeWidth={2}
     />
     <Path
       d="M7 11V7a5 5 0 0 1 10 0v4"
-      stroke="#ffffff"
+      stroke="#94a3b8"
       strokeWidth={2}
       strokeLinecap="round"
     />
@@ -52,12 +66,12 @@ const UnlockedLockIcon = () => (
       height={11}
       rx={2}
       ry={2}
-      stroke="#10b981"
+      stroke={SUCCESS_GREEN}
       strokeWidth={2}
     />
     <Path
       d="M7 11V7a5 5 0 0 1 9.9-1"
-      stroke="#10b981"
+      stroke={SUCCESS_GREEN}
       strokeWidth={2}
       strokeLinecap="round"
     />
@@ -68,14 +82,14 @@ const QnaBubbleIcon = () => (
   <Svg width={18} height={18} viewBox="0 0 24 24" fill="none">
     <Path
       d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"
-      stroke="#2dd4bf"
+      stroke={ACCENT_BLUE}
       strokeWidth={2}
       strokeLinecap="round"
       strokeLinejoin="round"
     />
     <Path
       d="M12 8v4M12 16h.01"
-      stroke="#2dd4bf"
+      stroke={ACCENT_BLUE}
       strokeWidth={2}
       strokeLinecap="round"
       strokeLinejoin="round"
@@ -83,7 +97,7 @@ const QnaBubbleIcon = () => (
   </Svg>
 );
 
-const ChevronRightIcon = ({ color = "#2dd4bf", size = 18 }: { color?: string; size?: number }) => (
+const ChevronRightIcon = ({ color = ACCENT_BLUE, size = 18 }: { color?: string; size?: number }) => (
   <Svg width={size} height={size} viewBox="0 0 24 24" fill="none">
     <Path
       d="M9 18L15 12L9 6"
@@ -95,6 +109,39 @@ const ChevronRightIcon = ({ color = "#2dd4bf", size = 18 }: { color?: string; si
   </Svg>
 );
 
+const TrophyIcon = () => (
+  <Svg width={18} height={18} viewBox="0 0 24 24" fill="none">
+    <Path
+      d="M12 2l2.9 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l7.1-1.01L12 2z"
+      stroke={SUCCESS_GREEN}
+      strokeWidth={2}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  </Svg>
+);
+
+const getSortedChapterItems = (seriesObj: any): any[] => {
+  const rawList =
+    Array.isArray(seriesObj?.items) && seriesObj.items.length > 0
+      ? seriesObj.items
+      : Array.isArray(seriesObj?.chapters)
+      ? seriesObj.chapters
+      : [];
+  if (rawList.length === 0) return [];
+
+  return rawList
+    .filter((item: any) => {
+      if (!item) return false;
+      const model =
+        typeof item.contentModel === "string"
+          ? item.contentModel.trim().toLowerCase()
+          : "";
+      return model !== "question";
+    })
+    .sort((a: any, b: any) => (Number(a?.order) || 0) - (Number(b?.order) || 0));
+};
+
 interface FrameworkLevelProgressProps {
   currentChapter: any;
   seriesData?: ISeries | null;
@@ -102,6 +149,7 @@ interface FrameworkLevelProgressProps {
   onOpenQna?: () => void;
   onOpenNextLevel?: () => void;
   questions?: any[];
+  userAnswersMap?: Record<string, any>;
 }
 
 export default function FrameworkLevelProgress({
@@ -111,12 +159,19 @@ export default function FrameworkLevelProgress({
   onOpenQna,
   onOpenNextLevel,
   questions: propQuestions,
+  userAnswersMap,
 }: FrameworkLevelProgressProps) {
   const { user } = useUser();
-  const [internalSeries, setInternalSeries] = useState<ISeries | null>(propSeriesData || null);
-  const [isCompletedInStorage, setIsCompletedInStorage] = useState(false);
+  const { showToast } = useToast();
+  const [internalSeries, setInternalSeries] = useState<ISeries | null>(
+    propSeriesData || null
+  );
+  const [completedChapterId, setCompletedChapterId] = useState<string>("");
+  const [seriesError, setSeriesError] = useState(false);
 
-  // Safely resolve series ID
+  const currentChapterId = String(currentChapter?._id || currentChapter?.id || "").trim();
+
+  // Safely resolve series ID (never blindly fall back to unrelated user.joinedSeries)
   const cleanSeriesId = useMemo(() => {
     let raw: any = propSeriesId;
     if (!raw || raw === "undefined" || raw === "null") {
@@ -125,15 +180,8 @@ export default function FrameworkLevelProgress({
     if (!raw || raw === "undefined" || raw === "null") {
       const seriesObj = currentChapter?.series;
       if (seriesObj) {
-        if (typeof seriesObj === "object" && seriesObj._id) {
-          raw = seriesObj._id;
-        } else if (typeof seriesObj === "string") {
-          raw = seriesObj;
-        }
+        raw = typeof seriesObj === "object" ? seriesObj._id || seriesObj.id : seriesObj;
       }
-    }
-    if (!raw || raw === "undefined" || raw === "null") {
-      raw = user?.joinedSeries;
     }
 
     const str = String(raw || "").trim();
@@ -147,130 +195,200 @@ export default function FrameworkLevelProgress({
       return str;
     }
     return null;
-  }, [propSeriesId, propSeriesData?._id, currentChapter?.series, user?.joinedSeries]);
+  }, [propSeriesId, propSeriesData?._id, currentChapter?.series]);
 
   // Sync / fetch series details if not provided
   useEffect(() => {
     let cancel = false;
     if (propSeriesData) {
       setInternalSeries(propSeriesData);
+      setSeriesError(false);
       return;
     }
-    if (!cleanSeriesId) return;
+    if (!cleanSeriesId) {
+      setInternalSeries(null);
+      return;
+    }
 
     const fetchSeries = async () => {
       try {
+        setSeriesError(false);
         const res = await api.get(`/series/${cleanSeriesId}`);
         if (res?.data?.data && !cancel) {
           setInternalSeries(res.data.data);
         }
-      } catch (e) {
-        // Silently handle if series lookup fails
+      } catch {
+        if (!cancel) setSeriesError(true);
       }
     };
 
-    fetchSeries();
+    void fetchSeries();
     return () => {
       cancel = true;
     };
   }, [cleanSeriesId, propSeriesData]);
 
-  // Check if current chapter Q&A is completed
-  const currentChapterId = String(currentChapter?._id || currentChapter?.id || "");
+  // Check completion in AsyncStorage (reset strictly when chapter changes) & live event
   useEffect(() => {
-    if (!currentChapterId) return;
+    if (!currentChapterId) {
+      setCompletedChapterId("");
+      return;
+    }
+
+    let active = true;
+    const storageKey = `${COMPLETED_QNA_KEY_PREFIX}${user?._id || user?.userId || "guest"}`;
+
     const checkCompletion = async () => {
       try {
-        const storageKey = `${COMPLETED_QNA_KEY_PREFIX}${user?._id || user?.userId || "guest"}`;
         const raw = await AsyncStorage.getItem(storageKey);
+        if (!active) return;
         if (raw) {
           const list: string[] = JSON.parse(raw);
-          setIsCompletedInStorage(list.includes(currentChapterId));
+          setCompletedChapterId(
+            Array.isArray(list) && list.map(String).includes(currentChapterId)
+              ? currentChapterId
+              : ""
+          );
+        } else {
+          setCompletedChapterId("");
         }
-      } catch {}
+      } catch {
+        if (active) setCompletedChapterId("");
+      }
     };
-    checkCompletion();
+
+    void checkCompletion();
+
+    const sub = DeviceEventEmitter.addListener("CHAPTER_QNA_COMPLETED", (payload: any) => {
+      const doneId = String(payload?.chapterId || "").trim();
+      if (doneId && doneId === currentChapterId) {
+        setCompletedChapterId(currentChapterId);
+      }
+    });
+
+    return () => {
+      active = false;
+      sub.remove();
+    };
   }, [currentChapterId, user?._id, user?.userId]);
 
-  // Chapter levels list
-  const chapterItems = useMemo(() => {
-    return internalSeries?.chapters?.filter((item) => item.contentModel === "Chapter") || [];
-  }, [internalSeries?.chapters]);
+  const isCompletedInStorage = Boolean(
+    currentChapterId && completedChapterId === currentChapterId
+  );
 
-  const totalLevels = Math.max(1, chapterItems.length || 1);
+  // Ordered chapter levels list
+  const chapterItems = useMemo(
+    () => getSortedChapterItems(internalSeries),
+    [internalSeries]
+  );
 
   // Find index of current chapter in the framework
-  const currentIndex = useMemo(() => {
-    if (chapterItems.length === 0) return 0;
-    const idx = chapterItems.findIndex((item) => {
-      const raw = item.content as any;
-      const id = typeof raw === "object" ? String(raw?._id || raw?.id || "") : String(raw || "");
-      return id && currentChapterId && id === currentChapterId;
+  const matchedIndex = useMemo(() => {
+    if (chapterItems.length === 0 || !currentChapterId) return -1;
+    return chapterItems.findIndex((item) => {
+      const raw = item?.content as any;
+      const id =
+        raw && typeof raw === "object"
+          ? String(raw._id || raw.id || "")
+          : String(raw || "");
+      return Boolean(id && id === currentChapterId);
     });
-    return idx >= 0 ? idx : 0;
   }, [chapterItems, currentChapterId]);
 
+  const currentIndex = matchedIndex >= 0 ? matchedIndex : 0;
   const currentLevelNumber = currentIndex + 1;
   const currentLevelTitle =
     (typeof chapterItems[currentIndex]?.content === "object"
       ? (chapterItems[currentIndex]?.content as any)?.title
       : null) ||
     currentChapter?.title ||
-    "Foundation";
+    "Current Level";
 
-  // Next level info
-  const nextItem = chapterItems[currentIndex + 1];
+  // Next level info (only show if matched accurately inside chapterItems)
+  const nextItem = matchedIndex >= 0 ? chapterItems[matchedIndex + 1] : undefined;
   const hasNextLevel = Boolean(nextItem);
   const nextLevelNumber = currentLevelNumber + 1;
   const nextLevelRaw = nextItem?.content;
-  const nextLevelData: any = typeof nextLevelRaw === "object" ? nextLevelRaw : null;
-  const nextLevelTitle = nextLevelData?.title || "Building Strength";
+  const nextLevelData: any =
+    nextLevelRaw && typeof nextLevelRaw === "object" ? nextLevelRaw : null;
+  const nextLevelTitle = nextLevelData?.title || `Level ${nextLevelNumber}`;
   const nextLevelCover = nextLevelData?.cover || null;
 
-  // Questions calculation
+  // Real question count (never fake a hardcoded 5 that traps users on 0-question chapters)
   const totalQuestions = useMemo(() => {
-    if (propQuestions && propQuestions.length > 0) return propQuestions.length;
-    if (typeof currentChapter?.questionsCount === "number" && currentChapter.questionsCount > 0) {
+    if (Array.isArray(propQuestions) && propQuestions.length > 0) {
+      return propQuestions.length;
+    }
+    if (
+      typeof currentChapter?.questionsCount === "number" &&
+      currentChapter.questionsCount > 0
+    ) {
       return currentChapter.questionsCount;
     }
-    if (Array.isArray(currentChapter?.questions) && currentChapter.questions.length > 0) {
+    if (Array.isArray(currentChapter?.questions)) {
       return currentChapter.questions.length;
     }
-    return 5;
+    return 0;
   }, [propQuestions, currentChapter?.questions, currentChapter?.questionsCount]);
 
-  // Attempted questions calculation
+  // Combine live userAnswersMap + persisted user.questionsAttempted
   const answeredQuestions = useMemo(() => {
+    if (totalQuestions === 0) return 0;
     if (isCompletedInStorage) return totalQuestions;
-    const userAttempts = user?.questionsAttempted || [];
-    if (userAttempts.length === 0) return 0;
+
+    const qList =
+      Array.isArray(propQuestions) && propQuestions.length > 0
+        ? propQuestions
+        : Array.isArray(currentChapter?.questions)
+        ? currentChapter.questions
+        : [];
+    const userAttempts = Array.isArray(user?.questionsAttempted)
+      ? user.questionsAttempted
+      : [];
 
     let count = 0;
-    const qList = propQuestions || currentChapter?.questions || [];
-    if (Array.isArray(qList)) {
-      qList.forEach((q: any) => {
-        if (!q || typeof q !== "object") return;
-        const qId = String(q?._id || q?.id || "");
-        const qText = q?.question || q?.title;
-        if (
-          userAttempts.some((att: any) => {
-            const attId = String(
-              att?.questionId ||
-                (typeof att?.question === "object" ? att?.question?._id : att?.question) ||
-                ""
-            );
-            return (qId && attId === qId) || (qText && att?.question === qText);
-          })
-        ) {
-          count++;
-        }
-      });
-    }
+    qList.forEach((q: any, idx: number) => {
+      const qId =
+        q && typeof q === "object" ? String(q._id || q.id || idx) : String(q || idx);
+      const qText = q && typeof q === "object" ? q.question || q.title : "";
+
+      const answeredInLiveMap = Boolean(
+        userAnswersMap && (userAnswersMap[qId] || userAnswersMap[String(idx)])
+      );
+      if (answeredInLiveMap) {
+        count++;
+        return;
+      }
+
+      if (
+        userAttempts.some((att: any) => {
+          const attId = String(
+            att?.questionId ||
+              (typeof att?.question === "object" ? att?.question?._id : att?.question) ||
+              ""
+          );
+          return (qId && attId === qId) || (qText && att?.question === qText);
+        })
+      ) {
+        count++;
+      }
+    });
 
     return Math.min(totalQuestions, count);
-  }, [isCompletedInStorage, totalQuestions, user?.questionsAttempted, propQuestions, currentChapter?.questions]);
+  }, [
+    totalQuestions,
+    isCompletedInStorage,
+    propQuestions,
+    currentChapter?.questions,
+    user?.questionsAttempted,
+    userAnswersMap,
+  ]);
 
-  const isCurrentLevelDone = isCompletedInStorage || (totalQuestions > 0 && answeredQuestions >= totalQuestions);
+  const remainingQuestions = Math.max(0, totalQuestions - answeredQuestions);
+  const isCurrentLevelDone =
+    totalQuestions === 0 ||
+    isCompletedInStorage ||
+    (totalQuestions > 0 && answeredQuestions >= totalQuestions);
 
   // Circular progress math (Safe, integer-rounded values)
   const size = 66;
@@ -284,16 +402,65 @@ export default function FrameworkLevelProgress({
     : 0;
   const strokeDashoffset = Math.round(circumference * (1 - progressRatio));
 
+  const ringColor = isCurrentLevelDone ? SUCCESS_GREEN : ACCENT_BLUE;
+
+  const handleNextLevelPress = useCallback(() => {
+    if (isCurrentLevelDone) {
+      // Persist 0-question completed levels so SeriesOverview immediately unlocks Level N+1
+      if (totalQuestions === 0 && currentChapterId && !isCompletedInStorage) {
+        const storageKey = `${COMPLETED_QNA_KEY_PREFIX}${user?._id || user?.userId || "guest"}`;
+        AsyncStorage.getItem(storageKey)
+          .then((raw) => {
+            const list: string[] = raw ? JSON.parse(raw) : [];
+            if (!list.map(String).includes(currentChapterId)) {
+              list.push(currentChapterId);
+              return AsyncStorage.setItem(storageKey, JSON.stringify(list));
+            }
+          })
+          .then(() => {
+            setCompletedChapterId(currentChapterId);
+            DeviceEventEmitter.emit("CHAPTER_QNA_COMPLETED", {
+              chapterId: currentChapterId,
+            });
+          })
+          .catch(() => {});
+      }
+      onOpenNextLevel?.();
+      return;
+    }
+    showToast({
+      title: `Complete ${remainingQuestions} more ${
+        remainingQuestions === 1 ? "question" : "questions"
+      } to unlock Level ${nextLevelNumber}.`,
+    });
+    onOpenQna?.();
+  }, [
+    isCurrentLevelDone,
+    totalQuestions,
+    currentChapterId,
+    isCompletedInStorage,
+    user?._id,
+    user?.userId,
+    onOpenNextLevel,
+    remainingQuestions,
+    nextLevelNumber,
+    showToast,
+    onOpenQna,
+  ]);
+
   return (
     <View style={styles.container}>
-      {/* 1. CURRENT LEVEL PROGRESS CARD (Matches Image 2) */}
-      <View style={styles.currentLevelCard}>
+      {/* 1. CURRENT LEVEL PROGRESS CARD */}
+      <View
+        style={[
+          styles.currentLevelCard,
+          isCurrentLevelDone && styles.currentLevelCardDone,
+        ]}
+      >
         <View style={styles.cardTopRow}>
-          {/* Circular Progress Indicator with Safe Transform */}
           <View style={styles.circleWrap}>
             <View style={styles.svgRotator}>
               <Svg width={size} height={size}>
-                {/* Background Track */}
                 <Circle
                   cx={size / 2}
                   cy={size / 2}
@@ -302,12 +469,11 @@ export default function FrameworkLevelProgress({
                   strokeWidth={strokeWidth}
                   fill="none"
                 />
-                {/* Colored Progress Arc */}
                 <Circle
                   cx={size / 2}
                   cy={size / 2}
                   r={radius}
-                  stroke="#10b981"
+                  stroke={ringColor}
                   strokeWidth={strokeWidth}
                   strokeDasharray={[circumference, circumference]}
                   strokeDashoffset={strokeDashoffset}
@@ -318,55 +484,74 @@ export default function FrameworkLevelProgress({
             </View>
 
             <View style={styles.circleInnerContent}>
-              <Text style={styles.ratioText}>
-                {answeredQuestions}/{totalQuestions}
-              </Text>
+              {isCurrentLevelDone ? (
+                <View style={styles.checkBadge}>
+                  <CheckmarkIcon size={16} color="#ffffff" />
+                </View>
+              ) : (
+                <Text style={styles.ratioText}>
+                  {answeredQuestions}/{totalQuestions}
+                </Text>
+              )}
             </View>
           </View>
 
-          {/* Level Header Texts */}
           <View style={styles.levelInfoCol}>
-            <Text style={styles.levelSmallTag}>LEVEL {currentLevelNumber}</Text>
+            <Text style={styles.levelSmallTag}>
+              {matchedIndex >= 0 ? `LEVEL ${currentLevelNumber}` : "FRAMEWORK LEVEL"}
+            </Text>
             <Text style={styles.levelHeadingTitle} numberOfLines={1}>
               {currentLevelTitle}
             </Text>
             <Text style={styles.levelUnlockSub}>
-              {hasNextLevel
+              {totalQuestions === 0
+                ? hasNextLevel
+                  ? `No quiz required — Level ${nextLevelNumber} is ready.`
+                  : "You've reached the final level of this framework."
+                : hasNextLevel
                 ? isCurrentLevelDone
-                  ? `Level ${nextLevelNumber} is unlocked! You can continue now.`
-                  : `Complete all questions to unlock Level ${nextLevelNumber}.`
-                : "Complete all questions to master this framework."}
+                  ? `Level ${nextLevelNumber} is unlocked! Continue whenever you're ready.`
+                  : `${remainingQuestions} ${
+                      remainingQuestions === 1 ? "question" : "questions"
+                    } left to unlock Level ${nextLevelNumber}.`
+                : isCurrentLevelDone
+                ? "All questions completed — framework mastered!"
+                : `${remainingQuestions} ${
+                    remainingQuestions === 1 ? "question" : "questions"
+                  } left to finish this framework.`}
             </Text>
           </View>
         </View>
 
-        {/* Divider Line */}
-        <View style={styles.cardDivider} />
+        {totalQuestions > 0 && (
+          <>
+            <View style={styles.cardDivider} />
 
-        {/* Bottom Q&A Progress Row with Chevron */}
-        <TouchableOpacity
-          style={styles.qnaProgressRow}
-          activeOpacity={0.7}
-          onPress={onOpenQna}
-        >
-          <View style={styles.qnaLeft}>
-            <View style={styles.qnaIconCircle}>
-              <QnaBubbleIcon />
-            </View>
-            <View style={styles.qnaTextCol}>
-              <Text style={styles.qnaTitle}>Q&A Progress</Text>
-              <Text style={styles.qnaCountSub}>
-                {answeredQuestions} / {totalQuestions} completed
-              </Text>
-            </View>
-          </View>
+            <TouchableOpacity
+              style={styles.qnaProgressRow}
+              activeOpacity={0.7}
+              onPress={onOpenQna}
+            >
+              <View style={styles.qnaLeft}>
+                <View style={styles.qnaIconCircle}>
+                  <QnaBubbleIcon />
+                </View>
+                <View style={styles.qnaTextCol}>
+                  <Text style={styles.qnaTitle}>Q&A Progress</Text>
+                  <Text style={styles.qnaCountSub}>
+                    {answeredQuestions} / {totalQuestions} completed
+                  </Text>
+                </View>
+              </View>
 
-          <ChevronRightIcon color="#2dd4bf" size={18} />
-        </TouchableOpacity>
+              <ChevronRightIcon color={ACCENT_BLUE} size={18} />
+            </TouchableOpacity>
+          </>
+        )}
       </View>
 
-      {/* 2. NEXT LEVEL DYNAMIC STATUS CARD (Matches Image 2) */}
-      {hasNextLevel && (
+      {/* 2. NEXT LEVEL DYNAMIC STATUS CARD */}
+      {hasNextLevel ? (
         <View style={styles.nextLevelSection}>
           <Text style={styles.nextLevelHeading}>Next Level</Text>
 
@@ -375,19 +560,13 @@ export default function FrameworkLevelProgress({
               styles.nextLevelCard,
               isCurrentLevelDone && styles.nextLevelCardUnlocked,
             ]}
-            activeOpacity={isCurrentLevelDone ? 0.7 : 0.9}
-            onPress={() => {
-              if (isCurrentLevelDone) {
-                onOpenNextLevel?.();
-              }
-            }}
+            activeOpacity={0.78}
+            onPress={handleNextLevelPress}
           >
-            {/* Blended subtle blurred cover backdrop */}
             {nextLevelCover ? (
               <CachedImage
                 uri={nextLevelCover}
                 style={styles.nextLevelCoverBackdrop}
-                blurRadius={10}
                 transition={0}
                 showInitial={false}
               />
@@ -415,18 +594,38 @@ export default function FrameworkLevelProgress({
                 ]}
               >
                 {isCurrentLevelDone
-                  ? "Unlocked • Ready to start"
-                  : `Complete Level ${currentLevelNumber} to unlock`}
+                  ? "Unlocked • Tap to start"
+                  : `${remainingQuestions} ${
+                      remainingQuestions === 1 ? "question" : "questions"
+                    } left • Tap to answer Q&A`}
               </Text>
             </View>
 
             <ChevronRightIcon
-              color={isCurrentLevelDone ? "#10b981" : "#475569"}
+              color={isCurrentLevelDone ? SUCCESS_GREEN : "#64748b"}
               size={18}
             />
           </TouchableOpacity>
         </View>
-      )}
+      ) : isCurrentLevelDone && matchedIndex >= 0 && chapterItems.length > 0 ? (
+        <View style={styles.nextLevelSection}>
+          <View style={styles.masteredCard}>
+            <View style={styles.unlockedIconCircle}>
+              <TrophyIcon />
+            </View>
+            <View style={styles.nextLevelInfo}>
+              <Text style={styles.nextLevelName}>Framework Complete</Text>
+              <Text style={styles.nextLevelRequirementUnlocked}>
+                You've finished all {chapterItems.length} levels.
+              </Text>
+            </View>
+          </View>
+        </View>
+      ) : seriesError ? (
+        <Text style={styles.errorHint}>
+          Couldn't load the next level right now. Please check your connection.
+        </Text>
+      ) : null}
     </View>
   );
 }
@@ -437,13 +636,15 @@ const styles = StyleSheet.create({
     marginTop: 18,
     marginBottom: 24,
   },
-  // Card 1: Current Level
   currentLevelCard: {
     backgroundColor: "#0d1720",
     borderRadius: 16,
     padding: 18,
     borderWidth: 1.5,
-    borderColor: "rgba(16, 185, 129, 0.35)",
+    borderColor: ACCENT_BLUE_BORDER,
+  },
+  currentLevelCardDone: {
+    borderColor: SUCCESS_GREEN_BORDER,
   },
   cardTopRow: {
     flexDirection: "row",
@@ -469,13 +670,12 @@ const styles = StyleSheet.create({
     justifyContent: "center",
   },
   checkBadge: {
-    width: 20,
-    height: 20,
-    borderRadius: 10,
-    backgroundColor: "#10b981",
+    width: 30,
+    height: 30,
+    borderRadius: 15,
+    backgroundColor: SUCCESS_GREEN,
     alignItems: "center",
     justifyContent: "center",
-    marginBottom: 2,
   },
   ratioText: {
     fontSize: 15,
@@ -525,7 +725,7 @@ const styles = StyleSheet.create({
     width: 38,
     height: 38,
     borderRadius: 19,
-    backgroundColor: "rgba(45, 212, 191, 0.12)",
+    backgroundColor: ACCENT_BLUE_SOFT,
     alignItems: "center",
     justifyContent: "center",
   },
@@ -543,7 +743,6 @@ const styles = StyleSheet.create({
     marginTop: 2,
   },
 
-  // Card 2: Next Level Locked
   nextLevelSection: {
     marginTop: 22,
   },
@@ -557,7 +756,7 @@ const styles = StyleSheet.create({
     backgroundColor: "rgba(255, 255, 255, 0.03)",
     borderRadius: 14,
     borderWidth: 1,
-    borderColor: "rgba(255, 255, 255, 0.06)",
+    borderColor: "rgba(255, 255, 255, 0.08)",
     padding: 14,
     flexDirection: "row",
     alignItems: "center",
@@ -569,18 +768,18 @@ const styles = StyleSheet.create({
     ...StyleSheet.absoluteFillObject,
     width: "100%",
     height: "100%",
-    opacity: 0.28,
+    opacity: 0.16,
     resizeMode: "cover",
   },
   nextLevelBackdropOverlay: {
     ...StyleSheet.absoluteFillObject,
-    backgroundColor: "rgba(10, 16, 24, 0.76)",
+    backgroundColor: "rgba(10, 16, 24, 0.78)",
   },
   lockIconCircle: {
     width: 44,
     height: 44,
     borderRadius: 22,
-    backgroundColor: "rgba(255, 255, 255, 0.05)",
+    backgroundColor: "rgba(255, 255, 255, 0.06)",
     alignItems: "center",
     justifyContent: "center",
   },
@@ -596,26 +795,45 @@ const styles = StyleSheet.create({
   },
   nextLevelSubtitle: {
     fontSize: 13,
-    color: "#94a3b8",
+    color: "#cbd5e1",
     marginTop: 2,
   },
   nextLevelRequirement: {
     fontSize: 12,
-    color: "#64748b",
+    color: "#94a3b8",
     marginTop: 2,
   },
   nextLevelCardUnlocked: {
-    borderColor: "rgba(16, 185, 129, 0.4)",
-    backgroundColor: "rgba(16, 185, 129, 0.05)",
+    borderColor: SUCCESS_GREEN_BORDER,
+    backgroundColor: "rgba(16, 185, 129, 0.06)",
   },
   unlockedIconCircle: {
-    backgroundColor: "rgba(16, 185, 129, 0.15)",
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    backgroundColor: SUCCESS_GREEN_SOFT,
+    alignItems: "center",
+    justifyContent: "center",
   },
   nextLevelRequirementUnlocked: {
-    color: "#10b981",
+    color: SUCCESS_GREEN,
     fontWeight: "600",
+    fontSize: 12,
+    marginTop: 2,
   },
-  checkBadgeDone: {
-    backgroundColor: "#10b981",
+  masteredCard: {
+    backgroundColor: "rgba(16, 185, 129, 0.06)",
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: SUCCESS_GREEN_BORDER,
+    padding: 14,
+    flexDirection: "row",
+    alignItems: "center",
+  },
+  errorHint: {
+    color: "#94a3b8",
+    fontSize: 12,
+    marginTop: 12,
+    textAlign: "center",
   },
 });

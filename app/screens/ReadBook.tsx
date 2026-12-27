@@ -65,6 +65,7 @@ import {
 } from "../../lib/questionUtils";
 import ChapterDetailsPanel from "../../components/props/ChapterDetailsPanel";
 import { IS_EARLY_ACCESS_FREE, canUserAccessChapter, getEntitlementState } from "../../lib/entitlements";
+import { saveChapterResultLocal } from "../../lib/chapterResultCache";
 import { PdfCacheManager } from "../../lib/pdfCacheManager";
 
 import { usePdfDocumentLoader, getCachedBookMeta } from "../../hooks/reader/usePdfDocumentLoader";
@@ -1325,10 +1326,19 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
       (resolvedSeriesBook as any)?.seriesType === "framework"
   );
 
-  const frameworkChapterList = useMemo(
-    () => seriesData?.chapters?.filter((c: any) => c.contentModel === "Chapter") || [],
-    [seriesData?.chapters]
-  );
+  const frameworkChapterList = useMemo(() => {
+    const raw =
+      Array.isArray((seriesData as any)?.items) && (seriesData as any).items.length > 0
+        ? (seriesData as any).items
+        : seriesData?.chapters || [];
+    return raw
+      .filter((c: any) => {
+        const model =
+          typeof c?.contentModel === "string" ? c.contentModel.trim().toLowerCase() : "";
+        return model !== "question";
+      })
+      .sort((a: any, b: any) => (Number(a?.order) || 0) - (Number(b?.order) || 0));
+  }, [seriesData?.chapters, (seriesData as any)?.items]);
 
   const currentChapterIdx = useMemo(() => {
     if (frameworkChapterList.length === 0) return 0;
@@ -1376,30 +1386,31 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
     if (!rawId) return;
     const nextId = String(rawId);
 
+    const accessCheck = canUserAccessChapter(user, nextData?.for ?? 0, Date.now());
+    if (!IS_EARLY_ACCESS_FREE && !accessCheck.allowed) {
+      showToast({
+        title:
+          accessCheck.reason ||
+          "Upgrade your subscription to access this content.",
+      });
+      return;
+    }
+
     const mediaType = nextData?.type || "pdf";
-    if (mediaType === "audio") {
-      safeNavigate(
-        navigation,
-        "AudioRdr",
-        {
-          bookId: nextId,
-          initialBookData: nextData,
-          isFramework: true,
-          seriesType: "framework",
-          seriesId: seriesData?._id || route.params?.seriesId,
-        },
-        { replaceIfInReader: true }
-      );
-    } else {
-      navigation.replace("ReadBook", {
+    const targetRoute = mediaType === "audio" ? "AudioRdr" : "ReadBook";
+    safeNavigate(
+      navigation,
+      targetRoute,
+      {
         bookId: nextId,
         initialBookData: nextData,
         isFramework: true,
         seriesType: "framework",
         seriesId: seriesData?._id || route.params?.seriesId,
-      });
-    }
-  }, [nextChapterItem, navigation, seriesData?._id, route.params?.seriesId]);
+      },
+      { replaceIfInReader: true }
+    );
+  }, [nextChapterItem, user, showToast, navigation, seriesData?._id, route.params?.seriesId]);
 
   const handleOpenRelatedOrNext = useCallback(
     (targetBook: any) => {
@@ -1600,6 +1611,7 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
               showStandaloneRelated={showStandaloneRelated}
               isRelatedLoading={isRelatedLoading}
               relatedStandaloneBooks={relatedStandaloneBooks}
+              userAnswersMap={userAnswersMap}
               onOpenNextLevel={handleOpenNextLevel}
               onOpenRelatedOrNext={handleOpenRelatedOrNext}
             />
@@ -1781,6 +1793,20 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
                 });
               }}
               onOpenCompletionModal={(reviewOnly) => {
+                const targetId = String(book?._id || activeChapterId || "").trim();
+                if (targetId && Array.isArray(questions) && questions.length > 0) {
+                  let correct = 0;
+                  questions.forEach((q: any, idx: number) => {
+                    const qId = String(q?._id ?? idx);
+                    if (userAnswersMap[qId]?.isCorrect === true) correct++;
+                  });
+                  void saveChapterResultLocal(
+                    resolvedUserId,
+                    targetId,
+                    questions.length,
+                    correct
+                  );
+                }
                 setCompletionReviewOnly(Boolean(reviewOnly));
                 setShowCompletionModal(true);
               }}

@@ -1,4 +1,4 @@
-import React, { memo, useEffect, useRef, useState } from "react";
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AppState, StyleSheet, Text, View, type StyleProp, type ViewStyle } from "react-native";
 import { Image as ExpoImage, type ImageContentFit } from "expo-image";
 import { LinearGradient } from "expo-linear-gradient";
@@ -92,24 +92,41 @@ const MAX_WARM_ENTRIES = 400;
 export const prefetchImages = async (
   urls: Array<string | undefined | null>
 ): Promise<void> => {
-  const pending = urls.filter(isRenderableUrl).filter((url) => {
+  const uniquePending = new Map<string, string>();
+  for (const url of urls) {
+    if (!isRenderableUrl(url)) continue;
     const key = getStableImageCacheKey(url);
-    return !warmed.has(key);
-  });
-  if (pending.length === 0) return;
-
-  pending.forEach((url) => warmed.add(getStableImageCacheKey(url)));
-  if (warmed.size > MAX_WARM_ENTRIES) warmed.clear();
-
-  for (let i = 0; i < pending.length; i += 4) {
-    try {
-      await ExpoImage.prefetch(
-        pending.slice(i, i + 4),
-        IMAGE_CACHE_POLICY
-      );
-    } catch {
-      // Best effort — the image view still loads it if this fails.
+    if (!warmed.has(key) && !uniquePending.has(key)) {
+      uniquePending.set(key, url.trim());
     }
+  }
+  if (uniquePending.size === 0) return;
+
+  const entries = Array.from(uniquePending.entries());
+  for (let i = 0; i < entries.length; i += 4) {
+    const batch = entries.slice(i, i + 4);
+    await Promise.allSettled(
+      batch.map(async ([stableKey, url]) => {
+        try {
+          // Skip network prefetch when the asset is already on disk under our stable cacheKey.
+          const cachedPath = await ExpoImage.getCachePathAsync(stableKey).catch(() => null);
+          if (cachedPath) {
+            if (warmed.size >= MAX_WARM_ENTRIES) warmed.clear();
+            warmed.add(stableKey);
+            return;
+          }
+          // expo-image v3 prefetch() accepts URL strings only (not { uri, cacheKey }).
+          // Only mark warmed when native prefetch actually resolves true so failures can retry.
+          const ok = await ExpoImage.prefetch(url, IMAGE_CACHE_POLICY);
+          if (ok) {
+            if (warmed.size >= MAX_WARM_ENTRIES) warmed.clear();
+            warmed.add(stableKey);
+          }
+        } catch {
+          // Best effort — do not mark as warmed so future attempts can retry.
+        }
+      })
+    );
   }
 };
 
@@ -165,6 +182,44 @@ const CachedImage = ({
 
   const stableKey = getStableImageCacheKey(uri);
   const prevStableKeyRef = useRef<string>(stableKey);
+  const onLoadRef = useRef(onLoad);
+  onLoadRef.current = onLoad;
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
+
+  const source = useMemo(() => {
+    if (!isRenderableUrl(uri)) return undefined;
+    const trimmed = uri.trim();
+    if (headers) {
+      return stableKey
+        ? { uri: trimmed, headers, cacheKey: stableKey }
+        : { uri: trimmed, headers };
+    }
+    return stableKey ? { uri: trimmed, cacheKey: stableKey } : { uri: trimmed };
+  }, [uri, headers, stableKey]);
+
+  const handleLoad = useCallback(() => {
+    setLoaded(true);
+    onLoadRef.current?.();
+  }, []);
+
+  const handleError = useCallback(() => {
+    setRetryCount((prev) => {
+      if (prev < 3) {
+        const delays = [800, 2000, 4500];
+        const delay = delays[prev] ?? 3000;
+        if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = setTimeout(() => {
+          setFailed(false);
+          setRetryCount((c) => c + 1);
+        }, delay);
+        return prev;
+      }
+      setFailed(true);
+      onErrorRef.current?.();
+      return prev;
+    });
+  }, []);
 
   // A new source deserves a fresh attempt, but ignore rotating CDN signature refreshes for the same asset.
   useEffect(() => {
@@ -223,40 +278,20 @@ const CachedImage = ({
         </View>
       ) : null}
 
-      {showImage ? (
+      {showImage && source ? (
         <ExpoImage
-          key={`${stableKey || uri}-${retryCount}`}
-          source={
-            headers
-              ? { uri: uri as string, headers, ...(stableKey ? { cacheKey: stableKey } : {}) }
-              : { uri: uri as string, ...(stableKey ? { cacheKey: stableKey } : {}) }
-          }
+          key={retryCount > 0 ? `${stableKey || uri}-r${retryCount}` : stableKey || uri}
+          source={source}
           style={StyleSheet.absoluteFillObject}
           contentFit={contentFit}
           cachePolicy={IMAGE_CACHE_POLICY}
           transition={transition}
           priority={priority}
-          recyclingKey={`${stableKey || uri}-${retryCount}`}
+          recyclingKey={stableKey || uri}
           allowDownscaling
           blurRadius={blurRadius}
-          onLoad={() => {
-            setLoaded(true);
-            onLoad?.();
-          }}
-          onError={() => {
-            if (retryCount < 3) {
-              const delays = [800, 2000, 4500];
-              const delay = delays[retryCount] ?? 3000;
-              if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
-              retryTimerRef.current = setTimeout(() => {
-                setRetryCount((c) => c + 1);
-                setFailed(false);
-              }, delay);
-            } else {
-              setFailed(true);
-              onError?.();
-            }
-          }}
+          onLoad={handleLoad}
+          onError={handleError}
         />
       ) : null}
 

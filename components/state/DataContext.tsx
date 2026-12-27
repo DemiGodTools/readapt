@@ -149,6 +149,8 @@ export const DataProvider = ({ children }: { children: ReactNode }) => {
 
   const authEpochRef = useRef(0);
   const skipNextAuthEventRef = useRef(false);
+  const selfAbortRef = useRef<AbortController | null>(null);
+  const lastSelfFetchRef = useRef(0);
 
   const getUser = useCallback(
     async (tokenOverride?: string) => {
@@ -191,10 +193,18 @@ export const DataProvider = ({ children }: { children: ReactNode }) => {
           await flushOfflineProgressQueue();
         }
 
+        if (selfAbortRef.current) {
+          selfAbortRef.current.abort();
+        }
+        const controller = new AbortController();
+        selfAbortRef.current = controller;
+        lastSelfFetchRef.current = Date.now();
+
         const { data } = await api.get(`/get-self`, {
           headers: { Authorization: `Bearer ${activeToken}` },
+          signal: controller.signal,
         });
-        if (requestEpoch !== authEpochRef.current) return;
+        if (controller.signal.aborted || requestEpoch !== authEpochRef.current) return;
 
         if (data?.data) {
           setUser(data.data);
@@ -215,8 +225,8 @@ export const DataProvider = ({ children }: { children: ReactNode }) => {
             })
           ).catch(() => {});
         }
-      } catch {
-        if (requestEpoch !== authEpochRef.current) return;
+      } catch (err: any) {
+        if (err?.name === "CanceledError" || err?.code === "ERR_CANCELED" || requestEpoch !== authEpochRef.current) return;
         try {
           const cached = await AsyncStorage.getItem(USER_CACHE_KEY);
           if (cached && requestEpoch === authEpochRef.current) {
@@ -278,6 +288,11 @@ export const DataProvider = ({ children }: { children: ReactNode }) => {
 
   const logout = useCallback(async () => {
     authEpochRef.current += 1;
+    if (selfAbortRef.current) {
+      selfAbortRef.current.abort();
+      selfAbortRef.current = null;
+    }
+    lastSelfFetchRef.current = 0;
     resetUserStorageCache();
     resetDownloadsMemoryCache();
     try {
@@ -376,9 +391,10 @@ export const DataProvider = ({ children }: { children: ReactNode }) => {
         .catch(() => {});
     }, HEARTBEAT_INTERVAL_MS);
 
-    // 2. Refresh on app foreground
+    // 2. Refresh on app foreground with 60s cooldown to avoid /get-self storms
+    const FOREGROUND_COOLDOWN_MS = 60_000;
     const sub = AppState.addEventListener("change", (state) => {
-      if (state === "active") {
+      if (state === "active" && Date.now() - lastSelfFetchRef.current > FOREGROUND_COOLDOWN_MS) {
         getUser();
       }
     });
@@ -386,6 +402,10 @@ export const DataProvider = ({ children }: { children: ReactNode }) => {
     return () => {
       clearInterval(interval);
       sub.remove();
+      if (selfAbortRef.current) {
+        selfAbortRef.current.abort();
+        selfAbortRef.current = null;
+      }
     };
   }, [token, getUser]);
 

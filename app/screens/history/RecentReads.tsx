@@ -159,7 +159,7 @@ const RecentReads = ({ route, navigation }: Props) => {
         data={recentReads}
         keyExtractor={keyExtractor}
         renderItem={renderContentCard}
-        removeClippedSubviews={true}
+        removeClippedSubviews={false}
         initialNumToRender={10}
         maxToRenderPerBatch={10}
         windowSize={7}

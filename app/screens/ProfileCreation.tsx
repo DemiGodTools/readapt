@@ -38,6 +38,7 @@ import { useUser } from "../../hooks/useUser";
 import { useToast } from "../../hooks/useToast";
 import { api } from "../../lib/api";
 import { createAvatarVariants, uploadAvatarVariants } from "../../lib/imageUpload";
+import CachedImage from "../../components/props/CachedImage";
 
 const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get("window");
 
@@ -1252,7 +1253,14 @@ const ProfileCreation = () => {
           ]}
         >
           {profilePhoto ? (
-            <Image source={{ uri: profilePhoto }} style={styles.photoImage} />
+            <CachedImage
+              uri={profilePhoto}
+              style={styles.photoImage}
+              contentFit="cover"
+              transition={0}
+              priority="high"
+              showInitial={false}
+            />
           ) : (
             <View style={styles.photoPlaceholder}>
               <Svg

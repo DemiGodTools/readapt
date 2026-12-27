@@ -1,6 +1,6 @@
 // File: components/props/ContentCard.tsx
 import React, { memo, useState, useEffect, useMemo } from "react";
-import { View, Text, StyleSheet, Dimensions, DeviceEventEmitter } from "react-native";
+import { View, Text, StyleSheet, Dimensions } from "react-native";
 import Svg, { Path, Polyline, Line, Rect, Circle } from "react-native-svg";
 import pallete from "../../lib/Colors";
 import { IChapter } from "../../types/Chapter";
@@ -15,7 +15,7 @@ import { canUserAccessChapter } from "../../lib/entitlements";
 import { checkAndOpenSeriesGateIfBlocked } from "../../lib/seriesAccessGuard";
 import CachedImage from "./CachedImage";
 import { LikeManager } from "../../lib/likeManager";
-import { getChapterStats } from "../../lib/chapterStats";
+import { getChapterStats, subscribeChapterStats } from "../../lib/chapterStats";
 import { safeNavigate } from "../../lib/safeNav";
 
 const { width } = Dimensions.get("window");
@@ -193,20 +193,18 @@ const ContentCard = memo(
     }, [cardChapterId]);
 
     useEffect(() => {
-      const likeSub = DeviceEventEmitter.addListener("like-updated", (event: any) => {
-        if (!cardChapterId || String(event?.chapterId) !== cardChapterId) return;
-        if (typeof event?.count !== "number") return;
+      if (!cardChapterId) return;
+      const unsubLike = LikeManager.subscribe(cardChapterId, (event) => {
         setLikeOverride({
           liked: Boolean(event.liked),
           count: Number(event.count),
         });
       });
-      const statsSub = DeviceEventEmitter.addListener("chapter-stats-updated", (event: any) => {
-        if (!cardChapterId || String(event?.chapterId) !== cardChapterId) return;
-        if (typeof event?.commentsCount === "number") {
+      const unsubStats = subscribeChapterStats(cardChapterId, (event) => {
+        if (typeof event.commentsCount === "number") {
           setCommentOverride(Math.max(0, event.commentsCount));
         }
-        if (typeof event?.likes === "number" || typeof event?.liked === "boolean") {
+        if (typeof event.likes === "number" || typeof event.liked === "boolean") {
           setLikeOverride((prev) => ({
             liked: typeof event.liked === "boolean" ? event.liked : (prev?.liked ?? false),
             count: typeof event.likes === "number" ? Math.max(0, event.likes) : (prev?.count ?? 0),
@@ -214,8 +212,8 @@ const ContentCard = memo(
         }
       });
       return () => {
-        likeSub.remove();
-        statsSub.remove();
+        unsubLike();
+        unsubStats();
       };
     }, [cardChapterId]);
 
@@ -469,7 +467,6 @@ const styles = StyleSheet.create({
     justifyContent: "flex-start",
   },
   bookTitle: {
-    fontFamily: "Playfair Display",
     fontSize: 15,
     fontWeight: "600",
     color: pallete.textwhite,
@@ -531,7 +528,6 @@ const styles = StyleSheet.create({
     justifyContent: "flex-start",
   },
   bookTitleCompact: {
-    fontFamily: "Playfair Display",
     fontSize: 11,
     fontWeight: "600",
     color: pallete.textwhite,

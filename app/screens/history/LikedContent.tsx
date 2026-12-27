@@ -416,7 +416,7 @@ const LikedContent = ({ route, navigation }: Props) => {
   }, [reload]);
 
   const keyExtractor = useCallback(
-    (item: any, index: number) => String(item?._id || item?.id || index),
+    (item: any) => String(item?._id || item?.id || item?.slug || "unknown"),
     []
   );
 
@@ -474,7 +474,7 @@ const LikedContent = ({ route, navigation }: Props) => {
           maxToRenderPerBatch={9}
           windowSize={5}
           updateCellsBatchingPeriod={50}
-          removeClippedSubviews={Platform.OS === "android"}
+          removeClippedSubviews={false}
           refreshControl={
             <RefreshControl
               refreshing={refreshing}

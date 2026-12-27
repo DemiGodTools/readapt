@@ -1,79 +1,159 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 
-export const THOUGHT_REACTIONS = ["🔥", "❤️", "💡", "👏"] as const;
+export const THOUGHT_REACTIONS = [
+  "🔥",
+  "💡",
+  "❤️",
+  "👏",
+  "🤯",
+  "✨",
+  "🤔",
+] as const;
 export type ThoughtReaction = (typeof THOUGHT_REACTIONS)[number];
 
-// Temporarily disabled for UI testing — set to true to enable permanent local locking
-export const PERSIST_THOUGHT_REACTION = false;
+export const PERSIST_THOUGHT_REACTION = true;
 
-const REACTION_KEY_PREFIX = "thought_reaction_";
+const ACTIVE_REACTION_KEY = "@active_thought_reaction_v1";
 const VALID_REACTIONS = new Set<string>(THOUGHT_REACTIONS);
 
-// O(1) in-memory cache so repeated renders & tab switches never re-hit disk
-const memoryCache = new Map<string, ThoughtReaction | null>();
+interface StoredThoughtReaction {
+  thoughtKey: string;
+  emoji: string;
+  updatedAt: number;
+}
 
-export function getThoughtReactionKey(thoughtId: string): string {
-  return `${REACTION_KEY_PREFIX}${thoughtId}`;
+// Single O(1) RAM slot: 0ms reads, zero disk hammering, zero flicker
+let memoryEntry: StoredThoughtReaction | null | undefined = undefined;
+let hydratePromise: Promise<StoredThoughtReaction | null> | null = null;
+
+/**
+ * Builds a stable key representing the current thought.
+ * Changes whenever the thought _id, updatedAt, or text changes,
+ * so a new thought automatically wipes out the previous reaction.
+ */
+export function buildThoughtKey(thought: any): string {
+  if (!thought) return "";
+  if (typeof thought === "string") {
+    return thought.trim().slice(0, 120);
+  }
+  const id = String(thought._id || thought.id || "").trim();
+  const text = String(thought.text || thought.quote || thought.content || "").trim();
+  const updated = String(thought.updatedAt || thought.date || "").trim();
+  if (!id && !text) return "";
+  if (id && updated) return `${id}|${updated}`;
+  if (id && text) return `${id}|${text.slice(0, 60)}`;
+  return id || text.slice(0, 120);
 }
 
 /**
- * Synchronously reads from the in-memory cache if already hydrated.
- * Returns undefined if not yet loaded from AsyncStorage.
+ * Synchronously reads the saved reaction if already hydrated in RAM.
+ * Returns `undefined` when AsyncStorage hasn't loaded yet,
+ * `null` when no reaction exists or the stored reaction is for a different thought.
  */
 export function getCachedThoughtReaction(
-  thoughtId: string
-): ThoughtReaction | null | undefined {
+  thoughtKey: string
+): string | null | undefined {
   if (!PERSIST_THOUGHT_REACTION) return null;
-  if (!thoughtId) return null;
-  return memoryCache.get(thoughtId);
+  if (!thoughtKey) return null;
+  if (memoryEntry === undefined) return undefined;
+  if (!memoryEntry) return null;
+  return memoryEntry.thoughtKey === thoughtKey ? memoryEntry.emoji : null;
 }
 
 /**
- * Loads the persisted reaction for a thought from AsyncStorage and caches it in RAM.
+ * Hydrates the single stored reaction entry from AsyncStorage (deduplicated).
+ * If a new `thoughtKey` is provided and differs from storage, automatically
+ * wipes the old reaction from RAM and disk.
  */
 export async function hydrateThoughtReaction(
-  thoughtId: string
-): Promise<ThoughtReaction | null> {
-  if (!PERSIST_THOUGHT_REACTION) return null;
-  if (!thoughtId) return null;
+  thoughtKey: string
+): Promise<string | null> {
+  if (!PERSIST_THOUGHT_REACTION || !thoughtKey) return null;
 
-  if (memoryCache.has(thoughtId)) {
-    return memoryCache.get(thoughtId) ?? null;
-  }
-
-  try {
-    const stored = await AsyncStorage.getItem(getThoughtReactionKey(thoughtId));
-    if (stored && VALID_REACTIONS.has(stored)) {
-      const reaction = stored as ThoughtReaction;
-      memoryCache.set(thoughtId, reaction);
-      return reaction;
+  if (memoryEntry === undefined) {
+    if (!hydratePromise) {
+      hydratePromise = AsyncStorage.getItem(ACTIVE_REACTION_KEY)
+        .then((raw) => {
+          if (!raw) {
+            memoryEntry = null;
+            return null;
+          }
+          try {
+            const parsed = JSON.parse(raw) as Partial<StoredThoughtReaction>;
+            if (
+              parsed &&
+              typeof parsed.thoughtKey === "string" &&
+              typeof parsed.emoji === "string" &&
+              VALID_REACTIONS.has(parsed.emoji)
+            ) {
+              memoryEntry = {
+                thoughtKey: parsed.thoughtKey,
+                emoji: parsed.emoji,
+                updatedAt: Number(parsed.updatedAt) || Date.now(),
+              };
+              return memoryEntry;
+            }
+          } catch {}
+          memoryEntry = null;
+          return null;
+        })
+        .catch(() => {
+          memoryEntry = null;
+          return null;
+        })
+        .finally(() => {
+          hydratePromise = null;
+        });
     }
-    memoryCache.set(thoughtId, null);
-    return null;
-  } catch {
+    await hydratePromise;
+  }
+
+  if (!memoryEntry) return null;
+
+  // New thought arrived -> automatically wipe out the old reaction
+  if (memoryEntry.thoughtKey !== thoughtKey) {
+    memoryEntry = null;
+    AsyncStorage.removeItem(ACTIVE_REACTION_KEY).catch(() => {});
     return null;
   }
+
+  return memoryEntry.emoji;
 }
 
 /**
- * Locks a one-time reaction in RAM immediately and persists it to AsyncStorage.
- * Existing locked reactions are never overwritten.
+ * Saves or updates the user's reaction for the current thought.
+ * Updates RAM synchronously (0ms UI, no flicker) and writes a single compact
+ * key to AsyncStorage. Users can change their reaction freely anytime.
  */
-export function lockThoughtReaction(
-  thoughtId: string,
-  reaction: ThoughtReaction
-): ThoughtReaction {
-  if (!PERSIST_THOUGHT_REACTION) return reaction;
-  if (!thoughtId) return reaction;
+export function saveThoughtReaction(
+  thoughtKey: string,
+  emoji: string
+): string {
+  if (!PERSIST_THOUGHT_REACTION || !thoughtKey || !emoji) return emoji;
+  if (!VALID_REACTIONS.has(emoji)) return emoji;
 
-  const existing = memoryCache.get(thoughtId);
-  if (existing) return existing;
+  // Skip redundant disk write if already identical
+  if (
+    memoryEntry &&
+    memoryEntry.thoughtKey === thoughtKey &&
+    memoryEntry.emoji === emoji
+  ) {
+    return emoji;
+  }
 
-  memoryCache.set(thoughtId, reaction);
+  const entry: StoredThoughtReaction = {
+    thoughtKey,
+    emoji,
+    updatedAt: Date.now(),
+  };
+  memoryEntry = entry;
 
-  AsyncStorage.setItem(getThoughtReactionKey(thoughtId), reaction).catch(() => {
-    // RAM cache stays consistent even if disk write fails
+  AsyncStorage.setItem(ACTIVE_REACTION_KEY, JSON.stringify(entry)).catch(() => {
+    // RAM stays consistent even if disk write fails
   });
 
-  return reaction;
+  return emoji;
 }
+
+// Backward-compatible alias (no longer locks out updates)
+export const lockThoughtReaction = saveThoughtReaction;

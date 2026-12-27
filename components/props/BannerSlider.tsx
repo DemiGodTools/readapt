@@ -53,7 +53,7 @@ const SCREEN_DESTINATIONS = new Set([
 
 const PRESS_IN_TIMING = { duration: 90, easing: Easing.out(Easing.cubic) };
 const PRESS_OUT_TIMING = { duration: 140, easing: Easing.out(Easing.cubic) };
-const SNAP_TIMING_CONFIG = { duration: 280, easing: Easing.out(Easing.cubic) };
+const SNAP_TIMING_CONFIG = { duration: 420, easing: Easing.bezier(0.22, 1, 0.36, 1) };
 
 // --- Shared Banner Classification (Single Source of Truth for UI & Routing) ---
 function classifyBanner(item: any) {
@@ -232,11 +232,10 @@ const NativePaginationDot = memo(
 
 interface BannerCardProps {
   item: any;
-  isActive: boolean;
   onPress: (item: any) => void;
 }
 
-const BannerCard = memo(({ item, isActive, onPress }: BannerCardProps) => {
+const BannerCard = memo(({ item, onPress }: BannerCardProps) => {
   const pressScale = useSharedValue(1);
 
   const animatedCardContainerStyle = useAnimatedStyle(() => ({
@@ -264,7 +263,7 @@ const BannerCard = memo(({ item, isActive, onPress }: BannerCardProps) => {
     isAudio,
     targetScreen,
     redirectionType,
-  } = classifyBanner(item);
+  } = useMemo(() => classifyBanner(item), [item]);
 
   const isNoTarget =
     isAnnouncement &&
@@ -330,7 +329,7 @@ const BannerCard = memo(({ item, isActive, onPress }: BannerCardProps) => {
           style={StyleSheet.absoluteFillObject}
           letterSize={64}
           transition={0}
-          priority={isActive ? "high" : "normal"}
+          priority="high"
         />
       </View>
 
@@ -411,7 +410,6 @@ export default function BannerSlider({
   const { user } = useUser();
   const { showToast } = useToast();
 
-  const [activeSlideIndex, setActiveSlideIndex] = useState(0);
   const [isAppActive, setIsAppActive] = useState(
     AppState.currentState === "active"
   );
@@ -534,7 +532,6 @@ export default function BannerSlider({
     if (data.length === 0) return;
     prefetchImages(
       data
-        .slice(0, 3)
         .map((b) => b?.cover || b?.image)
         .filter(Boolean)
     );
@@ -559,11 +556,18 @@ export default function BannerSlider({
         value,
         [-1, 0, 1, 2],
         [
-          -windowWidth * 0.92,
+          -windowWidth * 0.96,
           0,
-          BANNER_STACK_INTERVAL,
-          BANNER_STACK_INTERVAL * 2,
+          Math.max(24, BANNER_STACK_INTERVAL * 1.45),
+          Math.max(42, BANNER_STACK_INTERVAL * 2.5),
         ],
+        Extrapolation.CLAMP
+      );
+
+      const translateY = interpolate(
+        value,
+        [-1, 0, 1, 2],
+        [-8, 0, 6, 12],
         Extrapolation.CLAMP
       );
 
@@ -571,25 +575,25 @@ export default function BannerSlider({
         value,
         [-1, 0, 1, 2],
         [
-          0.95,
+          0.94,
           1,
-          Math.max(0.84, 1 - BANNER_STACK_SCALE_INTERVAL),
-          Math.max(0.76, 1 - BANNER_STACK_SCALE_INTERVAL * 2),
+          Math.max(0.86, 1 - BANNER_STACK_SCALE_INTERVAL * 1.15),
+          Math.max(0.76, 1 - BANNER_STACK_SCALE_INTERVAL * 2.3),
         ],
         Extrapolation.CLAMP
       );
 
       const opacity = interpolate(
         value,
-        [-1.1, -1, 0, 1, 2, 2.2],
-        [0, 0.92, 1, 0.86, 0.58, 0],
+        [-1.1, -1, 0, 1, 2, 2.25],
+        [0, 0.92, 1, 0.92, 0.72, 0],
         Extrapolation.CLAMP
       );
 
       const rotateZ = interpolate(
         value,
         [-1, 0, 1, 2],
-        [-1.6, 0, 1.2, 2.2],
+        [-6, 0, 4, 7.5],
         Extrapolation.CLAMP
       );
 
@@ -598,6 +602,7 @@ export default function BannerSlider({
         opacity,
         transform: [
           { translateX },
+          { translateY },
           { scale },
           { rotateZ: `${rotateZ}deg` },
         ],
@@ -622,21 +627,21 @@ export default function BannerSlider({
     []
   );
 
-  const handleSnapToItem = useCallback((index: number) => {
-    setActiveSlideIndex((prev) => (prev === index ? prev : index));
-  }, []);
+  const slideItemWrapStyle = useMemo(
+    () => [styles.slideItemWrap, { width: windowWidth }],
+    [windowWidth]
+  );
 
   const renderItem = useCallback(
-    ({ item, index }: { item: any; index: number }) => (
-      <View style={[styles.slideItemWrap, { width: windowWidth }]}>
+    ({ item }: { item: any }) => (
+      <View style={slideItemWrapStyle}>
         <BannerCard
           item={item}
-          isActive={index === activeSlideIndex}
           onPress={handlePress}
         />
       </View>
     ),
-    [windowWidth, activeSlideIndex, handlePress]
+    [slideItemWrapStyle, handlePress]
   );
 
   if (loading) {
@@ -654,11 +659,11 @@ export default function BannerSlider({
       <Carousel
         loop={data.length > 1}
         autoPlay={shouldAutoPlay}
-        autoPlayInterval={4800}
-        scrollAnimationDuration={280}
+        autoPlayInterval={4000}
+        scrollAnimationDuration={420}
         withAnimation={withAnimation}
         width={windowWidth}
-        height={BANNER_CARD_HEIGHT + 16}
+        height={BANNER_CARD_HEIGHT + 34}
         windowSize={Math.min(5, data.length)}
         style={{ width: windowWidth, alignSelf: "center" }}
         data={data}
@@ -667,7 +672,6 @@ export default function BannerSlider({
         overscrollEnabled={false}
         customAnimation={customAnimation}
         onProgressChange={progressValue}
-        onSnapToItem={handleSnapToItem}
         onConfigurePanGesture={handleConfigurePanGesture}
         renderItem={renderItem}
       />
@@ -696,7 +700,7 @@ const styles = StyleSheet.create({
     alignItems: "center",
   },
   slideItemWrap: {
-    height: BANNER_CARD_HEIGHT + 16,
+    height: BANNER_CARD_HEIGHT + 34,
     justifyContent: "center",
     alignItems: "center",
   },

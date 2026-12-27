@@ -9,6 +9,8 @@ import {
   ActivityIndicator,
   Dimensions,
   StyleSheet,
+  Animated,
+  Easing,
 } from "react-native";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -116,6 +118,22 @@ export const ChapterQnaModal = memo(
         questions.every((q) => q?._id && solvedIds.has(String(q._id)))
     );
 
+    const showBottomCta = Boolean(allCompleted && onOpenCompletionModal);
+    const ctaAnim = useRef(new Animated.Value(showBottomCta ? 1 : 0)).current;
+
+    useEffect(() => {
+      if (showBottomCta) {
+        Animated.timing(ctaAnim, {
+          toValue: 1,
+          duration: 280,
+          easing: Easing.out(Easing.cubic),
+          useNativeDriver: true,
+        }).start();
+      } else {
+        ctaAnim.setValue(0);
+      }
+    }, [showBottomCta, ctaAnim]);
+
     if (!visible) return null;
 
     return (
@@ -160,41 +178,6 @@ export const ChapterQnaModal = memo(
                 <Polyline points="6 9 12 15 18 9" />
               </Svg>
             </TouchableOpacity>
-
-            {allCompleted && onOpenCompletionModal ? (
-              <TouchableOpacity
-                onPress={handleFinishOrViewResult}
-                activeOpacity={0.8}
-                style={[
-                  styles.headerActionBtn,
-                  hasFinishedQna ? styles.viewResultBtn : styles.finishBtn,
-                ]}
-              >
-                <MaterialIcons
-                  name={hasFinishedQna ? "insights" : "task-alt"}
-                  size={15}
-                  color={hasFinishedQna ? "#38BDF8" : "#34D399"}
-                />
-                <Text
-                  style={[
-                    styles.headerActionText,
-                    hasFinishedQna
-                      ? styles.viewResultBtnText
-                      : styles.finishBtnText,
-                  ]}
-                >
-                  {hasFinishedQna ? "View Result" : "Finish"}
-                </Text>
-                {hasFinishedQna ? (
-                  <MaterialIcons
-                    name="chevron-right"
-                    size={16}
-                    color="#94A3B8"
-                    style={styles.viewResultChevron}
-                  />
-                ) : null}
-              </TouchableOpacity>
-            ) : null}
           </View>
 
           {questions && questions.length > 0 && (
@@ -329,6 +312,60 @@ export const ChapterQnaModal = memo(
               </View>
             )}
           </View>
+
+          {showBottomCta && (
+            <Animated.View
+              style={[
+                styles.bottomCtaWrap,
+                {
+                  opacity: ctaAnim,
+                  transform: [
+                    {
+                      translateY: ctaAnim.interpolate({
+                        inputRange: [0, 1],
+                        outputRange: [22, 0],
+                      }),
+                    },
+                  ],
+                },
+              ]}
+            >
+              <TouchableOpacity
+                onPress={handleFinishOrViewResult}
+                activeOpacity={0.85}
+                style={[
+                  styles.bottomPillBtn,
+                  hasFinishedQna
+                    ? styles.bottomViewResultBtn
+                    : styles.bottomFinishBtn,
+                ]}
+              >
+                <MaterialIcons
+                  name={hasFinishedQna ? "insights" : "task-alt"}
+                  size={18}
+                  color={hasFinishedQna ? "#38BDF8" : "#04211d"}
+                />
+                <Text
+                  style={[
+                    styles.bottomPillText,
+                    hasFinishedQna
+                      ? styles.bottomViewResultText
+                      : styles.bottomFinishText,
+                  ]}
+                >
+                  {hasFinishedQna ? "View Result" : "Finish"}
+                </Text>
+                {hasFinishedQna ? (
+                  <MaterialIcons
+                    name="chevron-right"
+                    size={18}
+                    color="#38BDF8"
+                    style={styles.viewResultChevron}
+                  />
+                ) : null}
+              </TouchableOpacity>
+            </Animated.View>
+          )}
         </View>
 
         <CommentsDrawer
@@ -367,37 +404,41 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: "rgba(255, 255, 255, 0.08)",
   },
-  headerActionBtn: {
+  bottomCtaWrap: {
+    paddingHorizontal: 20,
+    paddingTop: 10,
+    paddingBottom: 14,
+  },
+  bottomPillBtn: {
+    width: "100%",
+    height: 46,
+    borderRadius: 999,
     flexDirection: "row",
     alignItems: "center",
-    height: 36,
-    paddingHorizontal: 14,
-    borderRadius: 999,
+    justifyContent: "center",
+    gap: 8,
+  },
+  bottomFinishBtn: {
+    backgroundColor: "#10B981",
+  },
+  bottomViewResultBtn: {
+    backgroundColor: "rgba(56, 189, 248, 0.12)",
     borderWidth: 1,
-    gap: 6,
+    borderColor: "rgba(56, 189, 248, 0.35)",
   },
-  finishBtn: {
-    backgroundColor: "rgba(16, 185, 129, 0.14)",
-    borderColor: "rgba(16, 185, 129, 0.35)",
-  },
-  viewResultBtn: {
-    backgroundColor: "rgba(255, 255, 255, 0.07)",
-    borderColor: "rgba(255, 255, 255, 0.14)",
-    paddingRight: 10,
-  },
-  headerActionText: {
-    fontSize: 13,
-    fontWeight: "600",
+  bottomPillText: {
+    fontSize: 15,
+    fontWeight: "700",
     letterSpacing: 0.2,
   },
-  finishBtnText: {
-    color: "#34D399",
+  bottomFinishText: {
+    color: "#04211d",
   },
-  viewResultBtnText: {
+  bottomViewResultText: {
     color: "#F8FAFC",
   },
   viewResultChevron: {
-    marginLeft: -2,
+    marginLeft: -4,
   },
   segmentedProgressContainer: {
     paddingHorizontal: 20,

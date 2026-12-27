@@ -343,6 +343,7 @@ const FallingConfettiPiece = ({
 export interface LevelCompletionModalProps {
   visible: boolean;
   reviewOnly?: boolean;
+  levelsOnly?: boolean;
   onClose: () => void;
   onNextLevel?: () => void;
   contentType?: "framework" | "series" | "standalone";
@@ -375,6 +376,7 @@ const OPTION_LETTERS = ["A", "B", "C", "D", "E", "F"];
 export default function LevelCompletionModal({
   visible,
   reviewOnly = false,
+  levelsOnly = false,
   onClose,
   onNextLevel,
   contentType = "framework",
@@ -391,10 +393,13 @@ export default function LevelCompletionModal({
 }: LevelCompletionModalProps) {
   const insets = useSafeAreaInsets();
   const [isReviewOpen, setIsReviewOpen] = useState(false);
+  const [reviewTab, setReviewTab] = useState<"answers" | "levels">("answers");
+  const [tabBarWidth, setTabBarWidth] = useState(0);
 
   const reviewSheetY = useSharedValue(SCREEN_HEIGHT);
   const reviewDragStartY = useSharedValue(0);
   const scrollOffset = useSharedValue(0);
+  const tabProgress = useSharedValue(0);
   const badgeScale = useSharedValue(0.65);
   const badgeOpacity = useSharedValue(0);
   const haloPulse = useSharedValue(1);
@@ -405,12 +410,16 @@ export default function LevelCompletionModal({
   useEffect(() => {
     if (!visible) {
       setIsReviewOpen(false);
+      setReviewTab("answers");
+      tabProgress.value = 0;
       reviewSheetY.value = SCREEN_HEIGHT;
       return;
     }
 
     if (reviewOnly) {
       scrollOffset.value = 0;
+      setReviewTab("answers");
+      tabProgress.value = 0;
       setIsReviewOpen(true);
       reviewSheetY.value = SCREEN_HEIGHT;
       reviewSheetY.value = withTiming(0, {
@@ -518,6 +527,49 @@ export default function LevelCompletionModal({
     });
   }
 
+  const showReviewTabs = Boolean(
+    !levelsOnly &&
+      isAllLevelsCompleted &&
+      Array.isArray(levelsSummary) &&
+      levelsSummary.length > 0
+  );
+  const showingLevelsOnly = Boolean(
+    levelsOnly &&
+      Array.isArray(levelsSummary) &&
+      levelsSummary.length > 0
+  );
+
+  const switchReviewTab = useCallback(
+    (next: "answers" | "levels") => {
+      setReviewTab(next);
+      tabProgress.value = withTiming(next === "levels" ? 1 : 0, {
+        duration: 240,
+        easing: Easing.out(Easing.cubic),
+      });
+    },
+    [tabProgress]
+  );
+
+  const tabIndicatorStyle = useAnimatedStyle(() => {
+    const half = tabBarWidth > 0 ? tabBarWidth / 2 : 0;
+    return {
+      width: half,
+      transform: [{ translateX: tabProgress.value * half }],
+    };
+  });
+
+  const levelOnlyAccuracy = useMemo(
+    () => (hasQuestions ? Math.round((correctCount / totalQuestions) * 100) : 0),
+    [hasQuestions, correctCount, totalQuestions]
+  );
+
+  const levelOnlyAccuracyColor =
+    levelOnlyAccuracy < 50
+      ? THEME.dangerRed
+      : levelOnlyAccuracy < 80
+      ? THEME.warningAmber
+      : THEME.successGreen;
+
   const accuracyRate = useMemo(() => {
     if (isAllLevelsCompleted && Array.isArray(levelsSummary) && levelsSummary.length > 0) {
       const sumQ = levelsSummary.reduce((acc, l) => acc + (l.totalQuestions || 0), 0);
@@ -562,6 +614,8 @@ export default function LevelCompletionModal({
 
   const openReviewSheet = () => {
     scrollOffset.value = 0;
+    setReviewTab("answers");
+    tabProgress.value = 0;
     setIsReviewOpen(true);
     reviewSheetY.value = withTiming(0, {
       duration: 260,
@@ -844,7 +898,7 @@ export default function LevelCompletionModal({
               onPress={openReviewSheet}
             >
               <Text style={styles.reviewAnswersBtnText}>
-                {isAllLevelsCompleted ? "Review Levels" : "Review Your Answers"}
+                {showReviewTabs ? "Review Answers" : "Review Your Answers"}
               </Text>
             </TouchableOpacity>
           </Animated.View>
@@ -861,16 +915,18 @@ export default function LevelCompletionModal({
                 onPress={closeReviewSheet}
               />
             </Animated.View>
-            <GestureDetector gesture={reviewGesture}>
-              <Animated.View style={[styles.reviewSheetPanel, reviewSheetStyle]}>
+            <Animated.View style={[styles.reviewSheetPanel, reviewSheetStyle]}>
+              <GestureDetector gesture={reviewGesture}>
                 <View style={styles.sheetTopArea}>
                   <View style={styles.sheetDragHandle} />
 
                   <View style={styles.reviewSheetHeader}>
                     <View style={styles.reviewHeaderLeft}>
                       <Text style={styles.reviewSheetTitle}>
-                        {isAllLevelsCompleted
-                          ? "Review Levels"
+                        {showingLevelsOnly || (showReviewTabs && reviewTab === "levels")
+                          ? contentType === "framework"
+                            ? "Levels Review"
+                            : "Chapters Review"
                           : "Review Answers"}
                       </Text>
                     </View>
@@ -888,71 +944,119 @@ export default function LevelCompletionModal({
                     </TouchableOpacity>
                   </View>
 
-                  <View style={styles.scoreSummaryStrip}>
-                    <View style={styles.scoreStatChip}>
-                      <MaterialIcons
-                        name="task-alt"
-                        size={14}
-                        color={THEME.primaryBlue}
-                      />
-                      <Text style={styles.scoreStatText}>
-                        {isAllLevelsCompleted
-                          ? `${totalLevels}/${totalLevels} Levels`
-                          : `${correctCount}/${totalQuestions} Correct`}
-                      </Text>
-                    </View>
-
+                  {showReviewTabs && (
                     <View
-                      style={[
-                        styles.scoreStatChip,
-                        {
-                          backgroundColor:
-                            accuracyRate < 50
-                              ? "rgba(239, 68, 68, 0.12)"
-                              : accuracyRate < 80
-                              ? "rgba(245, 158, 11, 0.12)"
-                              : "rgba(16, 185, 129, 0.12)",
-                          borderColor:
-                            accuracyRate < 50
-                              ? "rgba(239, 68, 68, 0.28)"
-                              : accuracyRate < 80
-                              ? "rgba(245, 158, 11, 0.28)"
-                              : "rgba(16, 185, 129, 0.28)",
-                        },
-                      ]}
+                      style={styles.reviewTabBar}
+                      onLayout={(e) => setTabBarWidth(e.nativeEvent.layout.width)}
                     >
-                      <MaterialIcons
-                        name="insights"
-                        size={14}
-                        color={accuracyColor}
-                      />
-                      <Text
-                        style={[
-                          styles.scoreStatText,
-                          { color: accuracyColor },
-                        ]}
+                      <TouchableOpacity
+                        style={styles.reviewTabBtn}
+                        activeOpacity={0.75}
+                        onPress={() => switchReviewTab("answers")}
                       >
-                        {accuracyRate}% Accuracy
-                      </Text>
-                    </View>
-                  </View>
-                </View>
+                        <Text
+                          style={[
+                            styles.reviewTabText,
+                            reviewTab === "answers" && styles.reviewTabTextActive,
+                          ]}
+                        >
+                          Answers
+                        </Text>
+                      </TouchableOpacity>
 
-                <GestureDetector gesture={nativeScrollGesture}>
-                  <ScrollView
-                    showsVerticalScrollIndicator={true}
-                    nestedScrollEnabled={true}
-                    bounces={true}
-                    scrollEventThrottle={16}
-                    onScroll={(e) => {
-                      scrollOffset.value = e.nativeEvent.contentOffset.y;
-                    }}
-                    style={{ flex: 1 }}
-                    contentContainerStyle={styles.questionsReviewScroll}
-                  >
-                {isAllLevelsCompleted &&
-                levelsSummary &&
-                levelsSummary.length > 0 ? (
+                      <TouchableOpacity
+                        style={styles.reviewTabBtn}
+                        activeOpacity={0.75}
+                        onPress={() => switchReviewTab("levels")}
+                      >
+                        <Text
+                          style={[
+                            styles.reviewTabText,
+                            reviewTab === "levels" && styles.reviewTabTextActive,
+                          ]}
+                        >
+                          Levels
+                        </Text>
+                      </TouchableOpacity>
+
+                      <Animated.View
+                        pointerEvents="none"
+                        style={[styles.reviewTabIndicator, tabIndicatorStyle]}
+                      />
+                    </View>
+                  )}
+
+                  {(() => {
+                    const showingLevels =
+                      showingLevelsOnly || (showReviewTabs && reviewTab === "levels");
+                    const chipAccuracy = showingLevels ? accuracyRate : levelOnlyAccuracy;
+                    const chipAccColor = showingLevels ? accuracyColor : levelOnlyAccuracyColor;
+                    return (
+                      <View style={styles.scoreSummaryStrip}>
+                        <View style={styles.scoreStatChip}>
+                          <MaterialIcons
+                            name="task-alt"
+                            size={14}
+                            color={THEME.primaryBlue}
+                          />
+                          <Text style={styles.scoreStatText}>
+                            {showingLevels
+                              ? `${totalLevels}/${totalLevels} Levels`
+                              : `${correctCount}/${totalQuestions} Correct`}
+                          </Text>
+                        </View>
+
+                        <View
+                          style={[
+                            styles.scoreStatChip,
+                            {
+                              backgroundColor:
+                                chipAccuracy < 50
+                                  ? "rgba(239, 68, 68, 0.12)"
+                                  : chipAccuracy < 80
+                                  ? "rgba(245, 158, 11, 0.12)"
+                                  : "rgba(16, 185, 129, 0.12)",
+                              borderColor:
+                                chipAccuracy < 50
+                                  ? "rgba(239, 68, 68, 0.28)"
+                                  : chipAccuracy < 80
+                                  ? "rgba(245, 158, 11, 0.28)"
+                                  : "rgba(16, 185, 129, 0.28)",
+                            },
+                          ]}
+                        >
+                          <MaterialIcons
+                            name="insights"
+                            size={14}
+                            color={chipAccColor}
+                          />
+                          <Text
+                            style={[
+                              styles.scoreStatText,
+                              { color: chipAccColor },
+                            ]}
+                          >
+                            {chipAccuracy}% Accuracy
+                          </Text>
+                        </View>
+                      </View>
+                    );
+                  })()}
+                </View>
+              </GestureDetector>
+
+              <ScrollView
+                showsVerticalScrollIndicator={true}
+                nestedScrollEnabled={true}
+                bounces={true}
+                scrollEventThrottle={16}
+                onScroll={(e) => {
+                  scrollOffset.value = e.nativeEvent.contentOffset.y;
+                }}
+                style={{ flex: 1 }}
+                contentContainerStyle={styles.questionsReviewScroll}
+              >
+                {showingLevelsOnly || (showReviewTabs && reviewTab === "levels") ? (
                   levelsSummary.map((lvl) => {
                     const lvlAccColor =
                       lvl.accuracy < 50
@@ -1183,10 +1287,8 @@ export default function LevelCompletionModal({
                     );
                   })
                 )}
-                  </ScrollView>
-                </GestureDetector>
-              </Animated.View>
-            </GestureDetector>
+              </ScrollView>
+            </Animated.View>
           </View>
         )}
       </GestureHandlerRootView>
@@ -1464,6 +1566,37 @@ const styles = StyleSheet.create({
     fontWeight: "700",
     color: THEME.textPrimary,
     letterSpacing: -0.2,
+  },
+  reviewTabBar: {
+    flexDirection: "row",
+    position: "relative",
+    borderBottomWidth: 1,
+    borderBottomColor: "rgba(255, 255, 255, 0.08)",
+    marginBottom: 14,
+  },
+  reviewTabBtn: {
+    flex: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingVertical: 10,
+  },
+  reviewTabText: {
+    fontSize: 13.5,
+    fontWeight: "600",
+    color: THEME.textSecondary,
+    letterSpacing: 0.2,
+  },
+  reviewTabTextActive: {
+    color: "#FFFFFF",
+    fontWeight: "700",
+  },
+  reviewTabIndicator: {
+    position: "absolute",
+    left: 0,
+    bottom: -1,
+    height: 2.5,
+    borderRadius: 2,
+    backgroundColor: THEME.primaryBlue,
   },
   scoreSummaryStrip: {
     flexDirection: "row",

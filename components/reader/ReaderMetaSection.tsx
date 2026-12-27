@@ -101,6 +101,7 @@ interface ReaderMetaSectionProps {
   relatedStandaloneBooks: any[];
   onOpenNextLevel: () => void;
   onOpenRelatedOrNext: (targetBook: any) => void;
+  userAnswersMap?: Record<string, any>;
 }
 
 export const ReaderMetaSection = memo(
@@ -132,6 +133,7 @@ export const ReaderMetaSection = memo(
     relatedStandaloneBooks,
     onOpenNextLevel,
     onOpenRelatedOrNext,
+    userAnswersMap,
   }: ReaderMetaSectionProps) => {
     const displayAuthor =
       book?.author && book.author.trim() !== ""
@@ -272,6 +274,7 @@ export const ReaderMetaSection = memo(
                   : routeSeriesId || undefined
             }
             questions={questions || undefined}
+            userAnswersMap={userAnswersMap}
             onOpenQna={onOpenQna}
             onOpenNextLevel={onOpenNextLevel}
           />

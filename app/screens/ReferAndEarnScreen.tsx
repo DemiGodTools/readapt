@@ -321,6 +321,44 @@ const ReferredFriendsSheet = ({
     ),
   }));
 
+  const friendKeyExtractor = useCallback(
+    (item: any) => String(item?.id || item?.userId || item?.joinedAt || ""),
+    []
+  );
+
+  const handleFriendsScroll = useCallback(
+    (e: any) => {
+      scrollOffset.value = e.nativeEvent.contentOffset.y;
+    },
+    [scrollOffset]
+  );
+
+  const renderFriendItem = useCallback(
+    ({ item }: { item: any }) => (
+      <View style={sheetStyles.friendRow}>
+        <View style={sheetStyles.userIconBadge}>
+          <SingleUserIcon size={18} color={THEME.tealPrimary} />
+        </View>
+
+        <View style={sheetStyles.friendInfo}>
+          <Text style={sheetStyles.friendName} numberOfLines={1}>
+            {item.name || "Reader"}
+          </Text>
+          {item.userId ? (
+            <Text style={sheetStyles.friendHandle}>
+              @{item.userId}
+            </Text>
+          ) : null}
+        </View>
+
+        <Text style={sheetStyles.joinedDate}>
+          {formatJoinedDate(item.joinedAt)}
+        </Text>
+      </View>
+    ),
+    []
+  );
+
   if (!sheetOpen && !visible) return null;
 
   return (
@@ -382,39 +420,16 @@ const ReferredFriendsSheet = ({
             <GestureDetector gesture={nativeScrollGesture}>
               <FlatList
                 data={friends}
-                keyExtractor={(item, index) => item.id || String(index)}
+                keyExtractor={friendKeyExtractor}
                 showsVerticalScrollIndicator={false}
                 contentContainerStyle={sheetStyles.listContent}
                 initialNumToRender={15}
                 maxToRenderPerBatch={20}
                 windowSize={5}
                 scrollEventThrottle={16}
-                onScroll={(e) => {
-                  scrollOffset.value = e.nativeEvent.contentOffset.y;
-                }}
-                renderItem={({ item }) => (
-                <View style={sheetStyles.friendRow}>
-                  <View style={sheetStyles.userIconBadge}>
-                    <SingleUserIcon size={18} color={THEME.tealPrimary} />
-                  </View>
-
-                  <View style={sheetStyles.friendInfo}>
-                    <Text style={sheetStyles.friendName} numberOfLines={1}>
-                      {item.name || "Reader"}
-                    </Text>
-                    {item.userId ? (
-                      <Text style={sheetStyles.friendHandle}>
-                        @{item.userId}
-                      </Text>
-                    ) : null}
-                  </View>
-
-                  <Text style={sheetStyles.joinedDate}>
-                    {formatJoinedDate(item.joinedAt)}
-                  </Text>
-                </View>
-              )}
-            />
+                onScroll={handleFriendsScroll}
+                renderItem={renderFriendItem}
+              />
             </GestureDetector>
           )}
           </Animated.View>

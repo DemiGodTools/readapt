@@ -26,6 +26,18 @@ import Svg, { Path, Circle, Polyline, Line, Rect } from "react-native-svg";
 import { LinearGradient } from "expo-linear-gradient";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import CachedImage, { isRenderableUrl, prefetchImages } from "../../components/props/CachedImage";
+import UserProfileSheet from "../../components/props/UserProfileSheet";
+import LevelCompletionModal from "../../components/props/LevelCompletionModal";
+import {
+  buildFrameworkLevelsSummary,
+  extractValidQuestions,
+  hydrateChapterAnswersFromUser,
+} from "../../lib/questionUtils";
+import {
+  getCachedChapterResultsSync,
+  loadChapterResultsLocal,
+  type CachedChapterResult,
+} from "../../lib/chapterResultCache";
 import { useNavigation, useRoute } from "@react-navigation/native";
 import { useGlobalAudio } from "../../hooks/useGlobalAudio";
 import { canAccessChapter } from "../../lib/seriesAccessGuard";
@@ -291,10 +303,25 @@ interface MemberListItem {
 }
 
 const MemberRow = memo(
-  ({ item, accentColor }: { item: MemberListItem; accentColor: string }) => {
+  ({
+    item,
+    accentColor,
+    onPress,
+  }: {
+    item: MemberListItem;
+    accentColor: string;
+    onPress?: (member: MemberListItem) => void;
+  }) => {
     const cleanUsername = item.username.replace(/^@/, "");
     return (
-      <View style={styles.memberRowItem}>
+      <Pressable
+        onPress={() => onPress?.(item)}
+        style={({ pressed }) => [
+          styles.memberRowItem,
+          pressed && { opacity: 0.72 },
+        ]}
+        android_ripple={{ color: "rgba(255,255,255,0.06)" }}
+      >
         <View
           style={[
             styles.avatarWrap,
@@ -364,7 +391,7 @@ const MemberRow = memo(
             @{cleanUsername}
           </Text>
         </View>
-      </View>
+      </Pressable>
     );
   }
 );
@@ -496,6 +523,33 @@ export default function SeriesOverview() {
   const [membersTotalCount, setMembersTotalCount] = useState<number | null>(null);
   const [membersLoading, setMembersLoading] = useState(false);
   const [membersExpanded, setMembersExpanded] = useState(false);
+  const [selectedMember, setSelectedMember] = useState<MemberListItem | null>(null);
+  const [showSeriesResultSheet, setShowSeriesResultSheet] = useState(false);
+  const [resultQuestions, setResultQuestions] = useState<any[]>([]);
+  const [resultAnswersMap, setResultAnswersMap] = useState<
+    Record<string, { selectedIndex: number; isCorrect: boolean }>
+  >({});
+  const [cachedResultsMap, setCachedResultsMap] = useState<
+    Record<string, CachedChapterResult>
+  >(() => getCachedChapterResultsSync(user?._id || user?.userId));
+
+  // Hydrate pre-computed exact marks from AsyncStorage in background (0 DB calls!)
+  useEffect(() => {
+    let active = true;
+    const uid = user?._id || user?.userId;
+    loadChapterResultsLocal(uid).then((map) => {
+      if (active) setCachedResultsMap(map);
+    });
+    const sub = DeviceEventEmitter.addListener("CHAPTER_QNA_COMPLETED", () => {
+      loadChapterResultsLocal(uid).then((map) => {
+        if (active) setCachedResultsMap(map);
+      });
+    });
+    return () => {
+      active = false;
+      sub.remove();
+    };
+  }, [user?._id, user?.userId]);
   const membersInFlightRef = useRef(false);
   const membersFetchedAtRef = useRef<{ seriesId: string; ts: number } | null>(null);
 
@@ -716,10 +770,43 @@ export default function SeriesOverview() {
     return ids;
   }, [chapterItems]);
 
-  const completedChapterIdsSet = useMemo(
-    () => new Set(completedChapterIds.map(String)),
-    [completedChapterIds]
-  );
+  const completedChapterIdsSet = useMemo(() => {
+    const merged = new Set(completedChapterIds.map(String));
+    // Also mark any chapter as completed if ALL its questions exist in user.questionsAttempted
+    const userAttempts = Array.isArray(user?.questionsAttempted)
+      ? user.questionsAttempted
+      : [];
+    if (userAttempts.length > 0 && chapterItems.length > 0) {
+      const attemptedQIds = new Set(
+        userAttempts
+          .map((att: any) =>
+            String(
+              att?.questionId ||
+                (typeof att?.question === "object"
+                  ? att?.question?._id
+                  : att?.question) ||
+                ""
+            ).trim()
+          )
+          .filter(Boolean)
+      );
+      chapterItems.forEach((item: any) => {
+        const ch = typeof item?.content === "object" ? item.content : null;
+        const chId = String(ch?._id || ch?.id || "").trim();
+        const qs = Array.isArray(ch?.questions) ? ch.questions : [];
+        if (chId && qs.length > 0) {
+          const allAnswered = qs.every((q: any) => {
+            const qId = String(
+              typeof q === "object" ? q?._id || q?.id || "" : q || ""
+            ).trim();
+            return Boolean(qId && attemptedQIds.has(qId));
+          });
+          if (allAnswered) merged.add(chId);
+        }
+      });
+    }
+    return merged;
+  }, [completedChapterIds, user?.questionsAttempted, chapterItems]);
 
   // Pre-memoized chapter cards data so ContentCard React.memo is never busted on re-renders
   const preparedChapters = useMemo(() => {
@@ -735,11 +822,13 @@ export default function SeriesOverview() {
           ? (prevRaw as any)?._id || (prevRaw as any)?.id
           : prevRaw) || ""
       );
+      const isCompleted = Boolean(chapterId && completedChapterIdsSet.has(chapterId));
+      // A completed chapter must NEVER appear locked or become unclickable
       const isLocked =
         isFramework &&
+        !isCompleted &&
         index > 0 &&
         (!prevId || !completedChapterIdsSet.has(prevId));
-      const isCompleted = Boolean(chapterId && completedChapterIdsSet.has(chapterId));
 
       return {
         key: chapterId || String(index),
@@ -820,9 +909,19 @@ export default function SeriesOverview() {
     return () => sub.remove();
   }, []);
 
+  // Keep completed count strictly in sync with merged completedChapterIdsSet
+  const effectiveCompletedCount = useMemo(() => {
+    if (chapterIdsSet.size === 0) return 0;
+    let count = 0;
+    completedChapterIdsSet.forEach((id) => {
+      if (chapterIdsSet.has(String(id))) count++;
+    });
+    return count;
+  }, [completedChapterIdsSet, chapterIdsSet]);
+
   const isSeriesFullyCompleted = useMemo(() => {
-    return completeChapters >= totalChapters && totalChapters > 0;
-  }, [completeChapters, totalChapters]);
+    return effectiveCompletedCount >= totalChapters && totalChapters > 0;
+  }, [effectiveCompletedCount, totalChapters]);
 
   // Only fetch recommendation when user has actually completed all levels/chapters
   useEffect(() => {
@@ -916,10 +1015,18 @@ export default function SeriesOverview() {
     return raw && typeof raw === "object" ? raw : null;
   }, [chapterItems]);
 
-  // Current active level/chapter for expanded progress state
+  // Current active level/chapter = FIRST uncompleted chapter (never use count as array index!)
   const currentActiveIdx = useMemo(() => {
-    return Math.min(completeChapters, Math.max(0, totalChapters - 1));
-  }, [completeChapters, totalChapters]);
+    if (chapterItems.length === 0) return 0;
+    const firstIncomplete = chapterItems.findIndex((item: any) => {
+      const raw = item?.content;
+      const cId = String(
+        raw && typeof raw === "object" ? raw?._id || raw?.id || "" : raw || ""
+      ).trim();
+      return !cId || !completedChapterIdsSet.has(cId);
+    });
+    return firstIncomplete >= 0 ? firstIncomplete : Math.max(0, totalChapters - 1);
+  }, [chapterItems, completedChapterIdsSet, totalChapters]);
 
   const currentActiveChapter = useMemo<any>(() => {
     if (!chapterItems || chapterItems.length === 0) return null;
@@ -1563,6 +1670,43 @@ export default function SeriesOverview() {
     removeAllTracks,
   ]);
 
+  const handleOpenSeriesResult = useCallback(() => {
+    // Open the levels-only review sheet at 0ms — zero awaits before showing UI.
+    setShowSeriesResultSheet(true);
+  }, []);
+
+  const seriesLevelsSummary = useMemo(() => {
+    const fallback = buildFrameworkLevelsSummary(
+      chapterItems,
+      Math.max(0, chapterItems.length - 1),
+      resultQuestions,
+      resultAnswersMap,
+      user?.questionsAttempted
+    );
+    return fallback.map((item, idx) => {
+      const chRaw = chapterItems[idx]?.content as any;
+      const chId = String(
+        chRaw && typeof chRaw === "object" ? chRaw?._id || chRaw?.id || "" : chRaw || ""
+      ).trim();
+      const cached = chId ? cachedResultsMap[chId] : undefined;
+      if (cached && cached.totalQuestions > 0) {
+        return {
+          ...item,
+          totalQuestions: cached.totalQuestions,
+          correctCount: cached.correctCount,
+          accuracy: cached.accuracy,
+        };
+      }
+      return item;
+    });
+  }, [
+    chapterItems,
+    resultQuestions,
+    resultAnswersMap,
+    user?.questionsAttempted,
+    cachedResultsMap,
+  ]);
+
   // Start Chapter Handler (with rapid-tap cooldown guard)
   const handleStartChapter = useCallback(
     (targetChapter: any) => {
@@ -1681,11 +1825,19 @@ export default function SeriesOverview() {
     return others.slice(0, 10);
   }, [membersSheetData, seriesData?.joinedBy, isJoined, user]);
 
+  const handleOpenMemberProfile = useCallback((member: MemberListItem) => {
+    setSelectedMember(member);
+  }, []);
+
   const renderMemberItem = useCallback(
     ({ item }: { item: MemberListItem }) => (
-      <MemberRow item={item} accentColor={accentColor} />
+      <MemberRow
+        item={item}
+        accentColor={accentColor}
+        onPress={handleOpenMemberProfile}
+      />
     ),
-    [accentColor]
+    [accentColor, handleOpenMemberProfile]
   );
 
   const memberKeyExtractor = useCallback((item: MemberListItem) => item.id, []);
@@ -1820,7 +1972,7 @@ export default function SeriesOverview() {
   }
 
   const progressPercent = Math.round(
-    (completeChapters / Math.max(1, totalChapters)) * 100
+    (effectiveCompletedCount / Math.max(1, totalChapters)) * 100
   );
 
   const topHeaderHeight = Math.max(insets.top + 8, 22) + 46;
@@ -2002,7 +2154,7 @@ export default function SeriesOverview() {
               </View>
             )}
 
-            {isJoined && completeChapters > 0 && (
+            {isJoined && effectiveCompletedCount > 0 && (
               <>
                 <View style={styles.statDivider} />
                 <View style={styles.statItem}>
@@ -2042,7 +2194,7 @@ export default function SeriesOverview() {
         {/* 4. IF JOINED: PROGRESS CARD & TABS */}
         {isJoined && (
           <>
-            {completeChapters === 0 ? (
+            {effectiveCompletedCount === 0 ? (
               <TouchableOpacity
                 style={[
                   styles.freshStartCard,
@@ -2070,7 +2222,7 @@ export default function SeriesOverview() {
               >
                 <View style={styles.progressTextRow}>
                   <Text style={styles.progressRatioText}>
-                    {completeChapters} of {totalChapters}{" "}
+                    {effectiveCompletedCount} of {totalChapters}{" "}
                     <Text style={{ color: accentColor, fontWeight: "700" }}>
                       {isFramework ? "levels" : "chapters"}
                     </Text>{" "}
@@ -2096,15 +2248,21 @@ export default function SeriesOverview() {
                 <TouchableOpacity
                   style={styles.progressExpandedBottom}
                   activeOpacity={0.72}
-                  onPress={() => handleStartChapter(currentActiveChapter)}
+                  onPress={() => {
+                    if (isSeriesFullyCompleted) {
+                      void handleOpenSeriesResult();
+                    } else {
+                      handleStartChapter(currentActiveChapter);
+                    }
+                  }}
                 >
                   <View style={styles.expandedBottomLeft}>
                     <View style={styles.progressTagRow}>
                       <Text style={[styles.expandedLevelTag, { color: accentColor }]}>
                         {isSeriesFullyCompleted
                           ? isFramework
-                            ? `Level ${totalChapters}`
-                            : `Chapter ${totalChapters}`
+                            ? "All Levels Complete"
+                            : "All Chapters Complete"
                           : isFramework
                           ? `Level ${currentActiveIdx + 1}`
                           : `Chapter ${currentActiveIdx + 1}`}
@@ -2126,17 +2284,43 @@ export default function SeriesOverview() {
                       )}
                     </View>
                     <Text style={styles.expandedLevelTitle} numberOfLines={1}>
-                      {currentActiveChapter?.title || "Continue journey"}
+                      {isSeriesFullyCompleted
+                        ? seriesData?.title || "Journey Completed"
+                        : currentActiveChapter?.title || "Continue journey"}
                     </Text>
                     <Text style={styles.expandedQnaText}>
                       {isSeriesFullyCompleted
-                        ? "All levels completed"
+                        ? isFramework
+                          ? "Review answers & level-by-level accuracy"
+                          : "Review answers & chapter-by-chapter accuracy"
                         : isCurrentActiveCompleted
                         ? `Q&A ${totalActiveQuestions}/${totalActiveQuestions} completed`
                         : `Q&A ${currentChapterAttemptedCount}/${totalActiveQuestions || 3} attempted`}
                     </Text>
                   </View>
-                  <ChevronRightIcon color={accentColor} size={18} />
+                  {isSeriesFullyCompleted ? (
+                    <View
+                      style={[
+                        styles.viewResultPillBtn,
+                        {
+                          backgroundColor: `${accentColor}1E`,
+                          borderColor: `${accentColor}55`,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.viewResultPillBtnText,
+                          { color: accentColor },
+                        ]}
+                      >
+                        View Result
+                      </Text>
+                      <ChevronRightIcon color={accentColor} size={14} />
+                    </View>
+                  ) : (
+                    <ChevronRightIcon color={accentColor} size={18} />
+                  )}
                 </TouchableOpacity>
               </View>
             )}
@@ -2507,7 +2691,7 @@ export default function SeriesOverview() {
                 initialNumToRender={10}
                 maxToRenderPerBatch={10}
                 windowSize={3}
-                removeClippedSubviews={Platform.OS === "android"}
+                removeClippedSubviews={false}
                 contentContainerStyle={[
                   styles.membersVerticalListContent,
                   { paddingBottom: Math.max(insets.bottom + 24, 36) },
@@ -2576,6 +2760,42 @@ export default function SeriesOverview() {
             </GestureDetector>
           </Animated.View>
         </View>
+      )}
+
+      {/* Lazy-Mounted Member Public Profile Preview Sheet (same component as Comments) */}
+      {selectedMember && (
+        <UserProfileSheet
+          visible={Boolean(selectedMember)}
+          onClose={() => setSelectedMember(null)}
+          userIdentifier={
+            selectedMember.username.replace(/^@/, "") || selectedMember.id
+          }
+          initialUser={{
+            _id: selectedMember.id,
+            name: selectedMember.name,
+            userId: selectedMember.username.replace(/^@/, ""),
+            handle: selectedMember.username.replace(/^@/, ""),
+            image: selectedMember.image,
+          }}
+        />
+      )}
+      {/* Lazy-Mounted Series/Framework Completed Review Result Sheet */}
+      {showSeriesResultSheet && (
+        <LevelCompletionModal
+          visible={showSeriesResultSheet}
+          reviewOnly={true}
+          levelsOnly={true}
+          onClose={() => setShowSeriesResultSheet(false)}
+          contentType={isFramework ? "framework" : "series"}
+          levelNumber={totalChapters}
+          levelTitle={seriesData?.title || "Completed Journey"}
+          hasNextLevel={false}
+          isAllLevelsCompleted={true}
+          totalLevels={totalChapters}
+          levelsSummary={seriesLevelsSummary}
+          questions={resultQuestions}
+          userAnswers={resultAnswersMap}
+        />
       )}
     </GestureHandlerRootView>
   );
@@ -2998,6 +3218,20 @@ const styles = StyleSheet.create({
     fontWeight: "600",
     color: "#ffffff",
     marginTop: 1,
+  },
+  viewResultPillBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: 999,
+    borderWidth: 1,
+    marginLeft: 10,
+  },
+  viewResultPillBtnText: {
+    fontSize: 12.5,
+    fontWeight: "700",
   },
   expandedQnaText: {
     fontSize: 12,

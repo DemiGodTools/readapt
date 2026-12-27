@@ -500,7 +500,7 @@ const SubCategoryOverview: React.FC<any> = () => {
         showsVerticalScrollIndicator={false}
         overScrollMode="never"
         scrollEventThrottle={16}
-        removeClippedSubviews={Platform.OS === "android"}
+        removeClippedSubviews={false}
         contentContainerStyle={[
           styles.scrollContent,
           { paddingTop: 70 + insets.top, paddingBottom: 100 + insets.bottom },
@@ -622,7 +622,7 @@ const SubCategoryOverview: React.FC<any> = () => {
             initialNumToRender={4}
             maxToRenderPerBatch={4}
             windowSize={5}
-            removeClippedSubviews={Platform.OS === "android"}
+            removeClippedSubviews={false}
           />
         ) : (
           <View style={styles.emptySectionCard}>

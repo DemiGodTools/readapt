@@ -38,6 +38,7 @@ import Svg, {
 import pallete from "../../lib/Colors";
 import useAuth from "../../hooks/useAuth";
 import { api } from "../../lib/api";
+import { getCompletedSeriesChapterCount } from "../../lib/questionUtils";
 import { fetchFeedShared } from "../../lib/feedClient";
 import { prefetchImages } from "../../components/props/CachedImage";
 import ContentCard from "../../components/props/ContentCard";
@@ -47,6 +48,12 @@ import {
   ThoughtReactionOverlay,
   ThoughtSelectedBadge,
 } from "../../components/props/ThoughtReactionDock";
+import {
+  buildThoughtKey,
+  getCachedThoughtReaction,
+  hydrateThoughtReaction,
+  saveThoughtReaction,
+} from "../../lib/thoughtStorage";
 import ChapterCardSkelly from "../../components/props/ChapterCardSkelly";
 import SeriesCardSkelly from "../../components/props/SeriesCardSkelly";
 import { safeNavigate } from "../../lib/safeNav";
@@ -187,7 +194,77 @@ const FeaturedIcon = () => (
   </Svg>
 );
 
-function ContentSlider({ data }: { data: any[] }) {
+const SLIDER_MODE_CONFIG = {
+  parallaxScrollingScale: 0.95,
+  parallaxScrollingOffset: 0,
+};
+
+const SERIES_MODE_CONFIG = {
+  parallaxScrollingScale: 0.96,
+  parallaxScrollingOffset: 0,
+};
+
+const SKELLY_DATA = [1, 2, 3, 4];
+
+const SLIDER_ITEM_OUTER_STYLE = {
+  width: CARD_WIDTH + CARD_GAP,
+  height: "100%" as const,
+  justifyContent: "center" as const,
+  alignItems: "center" as const,
+};
+
+const SLIDER_ITEM_INNER_STYLE = {
+  width: CARD_WIDTH,
+  height: "100%" as const,
+};
+
+const SLIDER_SKELLY_ITEM_STYLE = {
+  width: CARD_WIDTH,
+  marginLeft: SIDE_PADDING,
+};
+
+const SERIES_SKELLY_ITEM_STYLE = {
+  width: 280,
+  marginLeft: SIDE_PADDING,
+};
+
+const SERIES_ITEM_WRAP_STYLE = {
+  width: "100%" as const,
+  marginHorizontal: 0,
+};
+
+const configureHorizontalPanGesture = (gestureChain: any) =>
+  gestureChain.activeOffsetX([-10, 10]).failOffsetY([-10, 10]);
+
+const renderContentSliderItem = ({ item, index }: { item: any; index: number }) => {
+  if (!item) return <View style={{ width: CARD_WIDTH }} />;
+  return (
+    <View style={SLIDER_ITEM_OUTER_STYLE}>
+      <View style={SLIDER_ITEM_INNER_STYLE}>
+        <ContentCard
+          book={item}
+          index={index}
+          seriesType="standalone"
+          isLiked={Boolean(item.isLiked)}
+        />
+      </View>
+    </View>
+  );
+};
+
+const renderSkellyItem = () => (
+  <View style={SLIDER_SKELLY_ITEM_STYLE}>
+    <ChapterCardSkelly />
+  </View>
+);
+
+const renderSeriesSkellyItem = () => (
+  <View style={SERIES_SKELLY_ITEM_STYLE}>
+    <SeriesCardSkelly />
+  </View>
+);
+
+const ContentSlider = React.memo(({ data }: { data: any[] }) => {
   if (!data || data.length === 0) return null;
 
   return (
@@ -200,65 +277,30 @@ function ContentSlider({ data }: { data: any[] }) {
       pagingEnabled
       snapEnabled
       mode="parallax"
-      onConfigurePanGesture={(gestureChain: any) =>
-        gestureChain.activeOffsetX([-10, 10]).failOffsetY([-10, 10])
-      }
-      modeConfig={{
-        parallaxScrollingScale: 0.95,
-        parallaxScrollingOffset: 0,
-      }}
-      renderItem={({ item, index }) => {
-        if (!item) return <View style={{ width: CARD_WIDTH }} />;
-        return (
-          <View
-            style={{
-              width: CARD_WIDTH + CARD_GAP,
-              height: "100%",
-              justifyContent: "center",
-              alignItems: "center",
-            }}
-          >
-            <View style={{ width: CARD_WIDTH, height: "100%" }}>
-              <ContentCard
-                book={item}
-                index={index}
-                seriesType="standalone"
-                isLiked={Boolean(item.isLiked)}
-              />
-            </View>
-          </View>
-        );
-      }}
+      onConfigurePanGesture={configureHorizontalPanGesture}
+      modeConfig={SLIDER_MODE_CONFIG}
+      renderItem={renderContentSliderItem}
     />
   );
-}
+});
 
-function SkellyCrousel() {
+const SkellyCrousel = React.memo(() => {
   return (
     <Carousel
       loop={false}
       width={CARD_WIDTH + CARD_GAP}
       height={260}
       style={{ width }}
-      data={[1, 2, 3, 4]}
+      data={SKELLY_DATA}
       pagingEnabled
       snapEnabled
-      onConfigurePanGesture={(gestureChain: any) =>
-        gestureChain.activeOffsetX([-10, 10]).failOffsetY([-10, 10])
-      }
+      onConfigurePanGesture={configureHorizontalPanGesture}
       mode="parallax"
-      modeConfig={{
-        parallaxScrollingScale: 0.96,
-        parallaxScrollingOffset: 0,
-      }}
-      renderItem={() => (
-        <View style={{ width: CARD_WIDTH, marginLeft: SIDE_PADDING }}>
-          <ChapterCardSkelly />
-        </View>
-      )}
+      modeConfig={SERIES_MODE_CONFIG}
+      renderItem={renderSkellyItem}
     />
   );
-}
+});
 
 const HeroGradientTitle = ({
   text,
@@ -399,16 +441,52 @@ const HomeScreen = () => {
   });
   const lastFeedFetchRef = useRef(0);
   const lastThoughtTapRef = useRef(0);
+  const pdfPrefetchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const feedDataRef = useRef<any>(null);
+  feedDataRef.current = feedData;
+  const streakRef = useRef(streak);
+  streakRef.current = streak;
+
+  useEffect(() => {
+    return () => {
+      if (pdfPrefetchTimerRef.current) {
+        clearTimeout(pdfPrefetchTimerRef.current);
+        pdfPrefetchTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const navigation =
     useNavigation<NativeStackNavigationProp<RootStackParamList>>();
   const { isConnected } = useNetworkStatus();
 
-  const currentThoughtId = feedData?.thought?._id || "daily_thought_default";
+  const currentThoughtKey = useMemo(
+    () => buildThoughtKey(feedData?.thought),
+    [feedData?.thought]
+  );
+
+  // Hydrate persisted reaction for the active thought without wiping on loading/flicker.
+  // Automatically clears ONLY when a real new thought arrives.
   useEffect(() => {
-    setSelectedThoughtEmoji(null);
-    setThoughtDockOpen(false);
-  }, [currentThoughtId]);
+    if (!currentThoughtKey) return;
+
+    const cached = getCachedThoughtReaction(currentThoughtKey);
+    if (cached !== undefined) {
+      setSelectedThoughtEmoji(cached);
+      if (cached === null) setThoughtDockOpen(false);
+      return;
+    }
+
+    let active = true;
+    hydrateThoughtReaction(currentThoughtKey).then((saved) => {
+      if (!active) return;
+      setSelectedThoughtEmoji(saved);
+      if (saved === null) setThoughtDockOpen(false);
+    });
+    return () => {
+      active = false;
+    };
+  }, [currentThoughtKey]);
 
   const handleRootLayout = useCallback(() => {
     rootContainerRef.current?.measureInWindow((x, y) => {
@@ -434,10 +512,16 @@ const HomeScreen = () => {
     setThoughtDockOpen(false);
   }, []);
 
-  const handleSelectThoughtEmoji = useCallback((emoji: string) => {
-    setSelectedThoughtEmoji(emoji);
-    setThoughtBurstKey((k) => k + 1);
-  }, []);
+  const handleSelectThoughtEmoji = useCallback(
+    (emoji: string) => {
+      setSelectedThoughtEmoji(emoji);
+      setThoughtBurstKey((k) => k + 1);
+      if (currentThoughtKey) {
+        saveThoughtReaction(currentThoughtKey, emoji);
+      }
+    },
+    [currentThoughtKey]
+  );
 
   const handleThoughtPress = useCallback(() => {
     if (thoughtDockOpen) {
@@ -587,10 +671,16 @@ const HomeScreen = () => {
         const expMatch = topUrl.match(/[?&]exp=(\d+)/);
         const isExpired = expMatch ? Date.now() + 60_000 >= Number(expMatch[1]) : false;
         if (!isExpired) {
-          setTimeout(() => {
-            void import("../../lib/pdfCacheManager").then(({ PdfCacheManager }) =>
-              PdfCacheManager.cacheRemotePdf(topId, topUrl)
-            ).catch(() => {});
+          if (pdfPrefetchTimerRef.current) {
+            clearTimeout(pdfPrefetchTimerRef.current);
+          }
+          pdfPrefetchTimerRef.current = setTimeout(() => {
+            pdfPrefetchTimerRef.current = null;
+            void import("../../lib/pdfCacheManager")
+              .then(({ PdfCacheManager }) =>
+                PdfCacheManager.cacheRemotePdf(topId, topUrl)
+              )
+              .catch(() => {});
           }, 1200);
         }
       }
@@ -619,31 +709,28 @@ const HomeScreen = () => {
 
   const syncSeriesProgress = useCallback(async () => {
     const userId = user?._id || user?.userId || "guest";
-    if (seriesChapterIds.size === 0) {
+    if (!seriesData || seriesChapterIds.size === 0) {
       setCompleteChapters(0);
       return;
     }
     try {
       const storageKey = `@completed_qna_chapters_${userId}`;
       const raw = await AsyncStorage.getItem(storageKey);
-      if (raw) {
-        const completedIds: string[] = JSON.parse(raw);
-        let count = 0;
-        if (Array.isArray(completedIds)) {
-          for (let i = 0; i < completedIds.length; i++) {
-            if (seriesChapterIds.has(String(completedIds[i]))) {
-              count++;
-            }
-          }
-        }
-        setCompleteChapters(count);
-      } else {
-        setCompleteChapters(0);
-      }
+      const parsed = raw ? JSON.parse(raw) : [];
+      const completedIds: string[] = Array.isArray(parsed) ? parsed : [];
+      setCompleteChapters(
+        getCompletedSeriesChapterCount(
+          seriesData,
+          completedIds,
+          user?.questionsAttempted
+        )
+      );
     } catch {
-      setCompleteChapters(0);
+      setCompleteChapters(
+        getCompletedSeriesChapterCount(seriesData, [], user?.questionsAttempted)
+      );
     }
-  }, [seriesChapterIds, user?._id, user?.userId]);
+  }, [seriesData, seriesChapterIds, user?._id, user?.userId, user?.questionsAttempted]);
 
   useEffect(() => {
     syncSeriesProgress();
@@ -701,14 +788,14 @@ const HomeScreen = () => {
       loadRecentReads();
       syncSeriesProgress();
       refreshStreak();
-      if (!feedData || Date.now() - lastFeedFetchRef.current > 15000) {
+      if (!feedDataRef.current || Date.now() - lastFeedFetchRef.current > 15000) {
         fetchFeed();
       }
       let isMounted = true;
       consumePendingStreakCelebration(true).then((res) => {
         if (isMounted && res.shouldShow) {
           const count =
-            res.streak > 0 ? res.streak : streak > 0 ? streak : 1;
+            res.streak > 0 ? res.streak : streakRef.current > 0 ? streakRef.current : 1;
           setCelebrationStreak(count);
           setCelebrationModalVisible(true);
         }
@@ -717,7 +804,7 @@ const HomeScreen = () => {
         isMounted = false;
         isHomeFocusedRef.current = false;
       };
-    }, [loadRecentReads, refreshStreak, streak, feedData, fetchFeed])
+    }, [loadRecentReads, syncSeriesProgress, refreshStreak, fetchFeed])
   );
 
   useEffect(() => {
@@ -819,16 +906,12 @@ const HomeScreen = () => {
       .then((raw) => {
         if (raw) {
           const parsed = JSON.parse(raw);
-          setFeedData(parsed);
+          setFeedData((prev: any) => prev ?? parsed);
           setLoading(false);
         }
       })
       .catch(() => {});
   }, []);
-
-  useEffect(() => {
-    fetchFeed();
-  }, [fetchFeed]);
 
   useEffect(() => {
     if (!joinedSeriesId) {
@@ -1086,31 +1169,41 @@ const HomeScreen = () => {
     }
   };
 
-  const renderSeries = ({ item }: { item: ISeries }) => {
-    if (!item) return null;
-    const firstChapter = item.chapters?.find(
-      (ch) => ch?.contentModel === "Chapter"
-    );
-    const seriesAuthor =
-      item.author || (firstChapter?.content as IChapter)?.author || "READAPT";
+  const renderSeries = useCallback(
+    ({ item }: { item: ISeries }) => {
+      if (!item) return <View />;
+      const firstChapter = item.chapters?.find(
+        (ch) => ch?.contentModel === "Chapter"
+      );
+      const seriesAuthor =
+        item.author || (firstChapter?.content as IChapter)?.author || "READAPT";
 
-    return (
-      <SeriesCard
-        id={item._id}
-        title={item.title}
-        author={seriesAuthor}
-        cover={item.cover}
-        type={item.type}
-        isMostJoined={Boolean(
-          mostJoinedSeriesId && String(item._id) === mostJoinedSeriesId
-        )}
-        chapterCount={
-          item.chapters?.filter((ch) => ch?.contentModel === "Chapter").length ||
-          0
-        }
-      />
-    );
-  };
+      return (
+        <View style={SERIES_ITEM_WRAP_STYLE}>
+          <SeriesCard
+            id={item._id}
+            title={item.title}
+            author={seriesAuthor}
+            cover={item.cover}
+            type={item.type}
+            isMostJoined={Boolean(
+              mostJoinedSeriesId && String(item._id) === mostJoinedSeriesId
+            )}
+            chapterCount={
+              item.chapters?.filter((ch) => ch?.contentModel === "Chapter").length ||
+              0
+            }
+          />
+        </View>
+      );
+    },
+    [mostJoinedSeriesId]
+  );
+
+  const seriesCarouselStyle = useMemo(
+    () => [styles.horizontalList, { width }],
+    []
+  );
 
   const handleViewAllTrending = () => {
     safeNavigate(navigation, "TrendingBooks");
@@ -1346,46 +1439,28 @@ const HomeScreen = () => {
             loop={false}
             width={280 + 16}
             height={260}
-            style={{ ...styles.horizontalList, width }}
-            data={[1, 2, 3, 4]}
+            style={seriesCarouselStyle}
+            data={SKELLY_DATA}
             pagingEnabled
             snapEnabled
-            onConfigurePanGesture={(gestureChain: any) =>
-              gestureChain.activeOffsetX([-10, 10]).failOffsetY([-10, 10])
-            }
+            onConfigurePanGesture={configureHorizontalPanGesture}
             mode="parallax"
-            modeConfig={{
-              parallaxScrollingScale: 0.96,
-              parallaxScrollingOffset: 0,
-            }}
-            renderItem={() => (
-              <View style={{ width: 280, marginLeft: SIDE_PADDING }}>
-                <SeriesCardSkelly />
-              </View>
-            )}
+            modeConfig={SERIES_MODE_CONFIG}
+            renderItem={renderSeriesSkellyItem}
           />
         ) : (
           <Carousel
             loop={false}
             width={280 + 16}
             height={260}
-            style={{ ...styles.horizontalList, width }}
+            style={seriesCarouselStyle}
             data={prioritizedSeriesFive}
             pagingEnabled
             snapEnabled
-            onConfigurePanGesture={(gestureChain: any) =>
-              gestureChain.activeOffsetX([-10, 10]).failOffsetY([-10, 10])
-            }
+            onConfigurePanGesture={configureHorizontalPanGesture}
             mode="parallax"
-            modeConfig={{
-              parallaxScrollingScale: 0.96,
-              parallaxScrollingOffset: 0,
-            }}
-            renderItem={({ item }: { item: any }) => (
-              <View style={{ width: "100%", marginHorizontal: 0 }}>
-                {renderSeries({ item: item as ISeries })}
-              </View>
-            )}
+            modeConfig={SERIES_MODE_CONFIG}
+            renderItem={renderSeries}
           />
         )}
 

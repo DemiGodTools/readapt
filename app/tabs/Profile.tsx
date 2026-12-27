@@ -53,6 +53,7 @@ import pallete from "../../lib/Colors";
 import useAuth from "../../hooks/useAuth";
 import { useUser } from "../../hooks/useUser";
 import { api } from "../../lib/api";
+import { getCompletedSeriesChapterCount } from "../../lib/questionUtils";
 import { ISeries } from "../../types/Series";
 import CachedImage, { isRenderableUrl, prefetchImages } from "../../components/props/CachedImage";
 import ProfileSkeleton from "../../components/props/ProfileSkeleton";
@@ -1352,10 +1353,10 @@ const ProfileScreen = () => {
       ? Math.min(100, Math.round((completeChapters / totalChapters) * 100))
       : 0;
 
-  // Strict Q&A completion progress (100% consistent with SeriesOverview)
+  // Strict Q&A completion progress (100% consistent with SeriesOverview & Home)
   const syncSeriesProgress = useCallback(async () => {
     const userId = user?._id || user?.userId || "guest";
-    if (seriesChapterIds.size === 0) {
+    if (!seriesData || seriesChapterIds.size === 0) {
       if (isMountedRef.current) setCompleteChapters(0);
       return;
     }
@@ -1365,24 +1366,23 @@ const ProfileScreen = () => {
       const raw = await AsyncStorage.getItem(storageKey);
       if (!isMountedRef.current) return;
 
-      if (raw) {
-        const completedIds: string[] = JSON.parse(raw);
-        let count = 0;
-        if (Array.isArray(completedIds)) {
-          for (let i = 0; i < completedIds.length; i++) {
-            if (seriesChapterIds.has(String(completedIds[i]))) {
-              count++;
-            }
-          }
-        }
-        setCompleteChapters(count);
-      } else {
-        setCompleteChapters(0);
-      }
+      const parsed = raw ? JSON.parse(raw) : [];
+      const completedIds: string[] = Array.isArray(parsed) ? parsed : [];
+      setCompleteChapters(
+        getCompletedSeriesChapterCount(
+          seriesData,
+          completedIds,
+          user?.questionsAttempted
+        )
+      );
     } catch {
-      if (isMountedRef.current) setCompleteChapters(0);
+      if (isMountedRef.current) {
+        setCompleteChapters(
+          getCompletedSeriesChapterCount(seriesData, [], user?.questionsAttempted)
+        );
+      }
     }
-  }, [seriesChapterIds, user?._id, user?.userId]);
+  }, [seriesData, seriesChapterIds, user?._id, user?.userId, user?.questionsAttempted]);
 
   useEffect(() => {
     syncSeriesProgress();

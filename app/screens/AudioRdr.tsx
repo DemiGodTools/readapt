@@ -34,7 +34,6 @@ import { IS_EARLY_ACCESS_FREE, canUserAccessChapter } from "../../lib/entitlemen
 import { checkAndOpenSeriesGateIfBlocked } from "../../lib/seriesAccessGuard";
 import ContentCard from "../../components/props/ContentCard";
 import CachedImage from "../../components/props/CachedImage";
-import { Image as ExpoImage } from "expo-image";
 import { IChapter } from "../../types/Chapter";
 import {
   buildFrameworkLevelsSummary,
@@ -80,6 +79,7 @@ import {
 } from "../../lib/seriesLookup";
 import RelatedContentSkelly from "../../components/props/RelatedContentSkelly";
 import { getRecentReads, saveRecentReads, getChapterProgressLocal } from "../../lib/userStorage";
+import { saveChapterResultLocal } from "../../lib/chapterResultCache";
 import { useToast } from "../../hooks/useToast";
 import { useUser } from "../../hooks/useUser";
 import { LikeManager } from "../../lib/likeManager";
@@ -1217,8 +1217,18 @@ const {
   );
 
   const frameworkChapterList = useMemo(() => {
-    return seriesData?.chapters?.filter((c: any) => c.contentModel === "Chapter") || [];
-  }, [seriesData?.chapters]);
+    const raw =
+      Array.isArray((seriesData as any)?.items) && (seriesData as any).items.length > 0
+        ? (seriesData as any).items
+        : seriesData?.chapters || [];
+    return raw
+      .filter((c: any) => {
+        const model =
+          typeof c?.contentModel === "string" ? c.contentModel.trim().toLowerCase() : "";
+        return model !== "question";
+      })
+      .sort((a: any, b: any) => (Number(a?.order) || 0) - (Number(b?.order) || 0));
+  }, [seriesData?.chapters, (seriesData as any)?.items]);
 
   const currentChapterIdx = useMemo(() => {
     if (frameworkChapterList.length === 0) return 0;
@@ -1264,28 +1274,63 @@ const {
     if (!rawId) return;
     const nextId = String(rawId);
 
+    const accessCheck = canUserAccessChapter(user, nextData?.for ?? 0, Date.now());
+    if (!IS_EARLY_ACCESS_FREE && !accessCheck.allowed) {
+      showToast({
+        title:
+          accessCheck.reason ||
+          "Upgrade your subscription to access this content.",
+      });
+      return;
+    }
+
+    const enrichedNext = {
+      ...(nextData || {}),
+      _id: nextId,
+      series:
+        typeof nextData?.series === "object" && nextData?.series
+          ? nextData.series
+          : effectiveSeries,
+    };
+
     const mediaType = nextData?.type || "audio";
     if (mediaType === "pdf") {
-      safeNavigate(navigation, "ReadBook", {
-        bookId: nextId,
-        initialBookData: nextData,
-        isFramework: true,
-        seriesType: "framework",
-        seriesId: seriesData?._id || (route?.params as any)?.seriesId,
-      }, { replaceIfInReader: true });
+      safeNavigate(
+        navigation,
+        "ReadBook",
+        {
+          bookId: nextId,
+          initialBookData: enrichedNext,
+          isFramework: true,
+          seriesType: "framework",
+          seriesId: seriesData?._id || (route?.params as any)?.seriesId,
+        },
+        { replaceIfInReader: true }
+      );
     } else {
       updateRecentReads();
-      (navigation as any).setParams({ bookId: nextId, initialBookData: nextData });
+      (navigation as any).setParams({
+        bookId: nextId,
+        initialBookData: enrichedNext,
+      });
       resetInfo();
-      setBook(nextData);
-      const targetTrack = {
-        ...nextData,
-        _id: nextId,
-        media: nextData?.media || "",
-      };
-      if (targetTrack.media) void playTrack(targetTrack, 0);
+      setBook(enrichedNext);
+      const playableUrl = enrichedNext.streamUrl || enrichedNext.media || "";
+      if (playableUrl) {
+        void playTrack({ ...enrichedNext, media: playableUrl }, 0);
+      }
     }
-  }, [nextChapterItem, navigation, seriesData?._id, route?.params, updateRecentReads, playTrack]);
+  }, [
+    nextChapterItem,
+    user,
+    showToast,
+    effectiveSeries,
+    navigation,
+    seriesData?._id,
+    route?.params,
+    updateRecentReads,
+    playTrack,
+  ]);
 
   const like = async () => {
     triggerTactileHaptic("medium");
@@ -1514,11 +1559,11 @@ const {
               style={styles.coverGestureTarget}
             >
               {book?.cover ? (
-                <ExpoImage
-                  source={{ uri: book.cover }}
+                <CachedImage
+                  uri={book.cover}
+                  label={book?.title || ""}
                   style={styles.coverImage}
                   contentFit="cover"
-                  cachePolicy="memory-disk"
                   transition={0}
                   priority="high"
                 />
@@ -1651,13 +1696,14 @@ const {
             currentChapter={book}
             seriesData={seriesData}
             seriesId={
-              typeof (book as any)?.series === "object"
-                ? (book as any)?.series?._id
-                : typeof (book as any)?.series === "string"
-                ? (book as any).series
+              typeof effectiveSeries === "object"
+                ? effectiveSeries?._id
+                : typeof effectiveSeries === "string"
+                ? effectiveSeries
                 : (route?.params as any)?.seriesId || undefined
             }
             questions={questions || undefined}
+            userAnswersMap={userAnswersMap}
             onOpenQna={() => {
               setShowQnaModal(true);
               if ((!questions || questions.length === 0) && !isQnaLoading) {
@@ -1867,6 +1913,20 @@ const {
           });
         }}
         onOpenCompletionModal={(reviewOnly) => {
+          const targetId = String((book as any)?._id || chapterId || "").trim();
+          if (targetId && Array.isArray(questions) && questions.length > 0) {
+            let correct = 0;
+            questions.forEach((q: any, idx: number) => {
+              const qId = String(q?._id ?? idx);
+              if (userAnswersMap[qId]?.isCorrect === true) correct++;
+            });
+            void saveChapterResultLocal(
+              (user as any)?._id || (user as any)?.userId,
+              targetId,
+              questions.length,
+              correct
+            );
+          }
           setCompletionReviewOnly(Boolean(reviewOnly));
           setShowCompletionModal(true);
         }}

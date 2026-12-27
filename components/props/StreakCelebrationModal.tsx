@@ -198,8 +198,7 @@ export const preloadStreakCelebrationAssets = () => {
   try {
     const resolved = RNImage.resolveAssetSource(ANIFLAME_ASSET);
     if (resolved?.uri) {
-      ExpoImage.prefetch(resolved.uri, "memory-disk");
-      RNImage.prefetch(resolved.uri);
+      ExpoImage.prefetch(resolved.uri, "memory-disk").catch(() => {});
     }
   } catch (_) {}
 };

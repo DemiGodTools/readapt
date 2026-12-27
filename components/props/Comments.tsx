@@ -1653,8 +1653,7 @@ const CommentsDrawer = ({
   const panGesture = useMemo(
     () =>
       Gesture.Pan()
-        .activeOffsetY(10)
-        .simultaneousWithExternalGesture(nativeScrollGesture)
+        .activeOffsetY(6)
         .onStart(() => {
           "worklet";
           if (hasActiveMenuSV.value === 1) {
@@ -1664,7 +1663,7 @@ const CommentsDrawer = ({
         })
         .onUpdate((event) => {
           "worklet";
-          if (scrollOffset.value <= 0 && event.translationY > 0) {
+          if (event.translationY > 0) {
             translateY.value = Math.max(0, context.value.y + event.translationY);
           }
         })
@@ -1672,9 +1671,7 @@ const CommentsDrawer = ({
           "worklet";
           if (
             translateY.value > CLOSE_THRESHOLD ||
-            (scrollOffset.value <= 0 &&
-              event.velocityY > 650 &&
-              event.translationY > 15)
+            (event.velocityY > 650 && event.translationY > 15)
           ) {
             translateY.value = withTiming(
               drawerHeightSV.value,
@@ -1695,9 +1692,7 @@ const CommentsDrawer = ({
       closeDeleteMenu,
       context,
       drawerHeightSV,
-      nativeScrollGesture,
       onClose,
-      scrollOffset,
       translateY,
     ]
   );
@@ -2143,7 +2138,8 @@ const CommentsDrawer = ({
   );
 
   const commentKeyExtractor = useCallback(
-    (item: any, index: number) => String(item?._id ?? index),
+    (item: any) =>
+      String(item?._id || item?.id || `${item?.userId || "u"}-${item?.createdAt || ""}`),
     []
   );
 
@@ -2185,14 +2181,14 @@ const CommentsDrawer = ({
         <Pressable style={StyleSheet.absoluteFill} onPress={closeDrawer} />
       </Animated.View>
 
-      <GestureDetector gesture={panGesture}>
-        <Animated.View
-          style={[
-            styles.drawer,
-            { height: effectiveDrawerHeight },
-            animatedStyle,
-          ]}
-        >
+      <Animated.View
+        style={[
+          styles.drawer,
+          { height: effectiveDrawerHeight },
+          animatedStyle,
+        ]}
+      >
+        <GestureDetector gesture={panGesture}>
           <View>
             <View style={styles.dragHandleArea}>
               <View style={styles.dragHandle} />
@@ -2209,30 +2205,32 @@ const CommentsDrawer = ({
               </View>
             </View>
           </View>
+        </GestureDetector>
 
-          <GestureDetector gesture={nativeScrollGesture}>
-            <FlashList
-              data={comments}
-              extraData={`${selectedId ?? ""}|${loading ? 1 : 0}|${fetchError ?? ""}`}
-              keyExtractor={commentKeyExtractor}
-              renderItem={renderComment}
-              scrollEnabled={true}
-              keyboardShouldPersistTaps="handled"
-              keyboardDismissMode="on-drag"
-              contentContainerStyle={styles.listContent}
-              showsVerticalScrollIndicator={false}
-              scrollEventThrottle={32}
-              onScroll={handleListScroll}
-              onEndReachedThreshold={0.4}
-              onEndReached={handleEndReached}
-              onScrollBeginDrag={handleScrollBeginDrag}
-              ListFooterComponent={
-                loadingMore ? (
-                  <View style={styles.footerLoader}>
-                    <ActivityIndicator size="small" color={ACCENT} />
-                  </View>
-                ) : null
-              }
+        <View style={styles.listFlexWrap}>
+          <FlashList
+            data={comments}
+            extraData={`${selectedId ?? ""}|${loading ? 1 : 0}|${fetchError ?? ""}`}
+            keyExtractor={commentKeyExtractor}
+            renderItem={renderComment}
+            scrollEnabled={true}
+            nestedScrollEnabled={true}
+            keyboardShouldPersistTaps="handled"
+            keyboardDismissMode="on-drag"
+            contentContainerStyle={styles.listContent}
+            showsVerticalScrollIndicator={false}
+            scrollEventThrottle={16}
+            onScroll={handleListScroll}
+            onEndReachedThreshold={0.4}
+            onEndReached={handleEndReached}
+            onScrollBeginDrag={handleScrollBeginDrag}
+            ListFooterComponent={
+              loadingMore ? (
+                <View style={styles.footerLoader}>
+                  <ActivityIndicator size="small" color={ACCENT} />
+                </View>
+              ) : null
+            }
               ListEmptyComponent={
                 loading ? (
                   <CommentSkeleton />
@@ -2265,17 +2263,16 @@ const CommentsDrawer = ({
                   </View>
                 )
               }
-            />
-          </GestureDetector>
-
-          <CommentInputBar
-            visible={visible}
-            inputAnimatedStyle={inputAnimatedStyle}
-            restoreDraftSignal={restoreDraftSignal}
-            onSend={handleSend}
           />
-        </Animated.View>
-      </GestureDetector>
+        </View>
+
+        <CommentInputBar
+          visible={visible}
+          inputAnimatedStyle={inputAnimatedStyle}
+          restoreDraftSignal={restoreDraftSignal}
+          onSend={handleSend}
+        />
+      </Animated.View>
 
       {/* Adaptive floating delete button overlay */}
       {activeMenu && (
@@ -2456,6 +2453,10 @@ const styles = StyleSheet.create({
     fontSize: 12.5,
     fontWeight: "700",
     color: ACCENT,
+  },
+  listFlexWrap: {
+    flex: 1,
+    minHeight: 0,
   },
   listContent: {
     paddingHorizontal: 16,

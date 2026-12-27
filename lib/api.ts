@@ -51,6 +51,7 @@ export const publicApi = axios.create({
 let isConnected = true;
 let showToast: ((message: string) => void) | null = null;
 let cachedUserEmail: string | null = null;
+let hasCheckedEmailCache = false;
 let inMemoryAccessToken: string | null = null;
 
 export const setApiAccessToken = (token?: string | null) => {
@@ -66,8 +67,10 @@ export const getApiAccessToken = () => inMemoryAccessToken;
 export const setApiUserEmail = (email?: string | null) => {
   if (email && typeof email === "string" && email.trim()) {
     cachedUserEmail = email.trim();
+    hasCheckedEmailCache = true;
   } else {
     cachedUserEmail = null;
+    hasCheckedEmailCache = false;
   }
 };
 
@@ -181,7 +184,8 @@ api.interceptors.request.use(async (config) => {
         } catch {}
       }
 
-      if (!cachedUserEmail) {
+      if (!cachedUserEmail && !hasCheckedEmailCache) {
+        hasCheckedEmailCache = true;
         try {
           const rawUser = await AsyncStorage.getItem("cached_user_profile");
           if (rawUser) {
