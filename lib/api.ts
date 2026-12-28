@@ -245,24 +245,30 @@ api.interceptors.response.use(
     }
 
     // Auto-retry once for GET requests and idempotent /auth/login on transient network drops
-    // Never retry canceled/aborted requests, offline requests, or timeouts (prevents retry storms)
+    // Never retry canceled/aborted requests, offline requests, /check-username, or explicit x-skip-retry
     const reqMethod = originalRequest?.method?.toLowerCase();
-    const skipRetry = Boolean(
+    const skipRetryHeader =
       (originalRequest?.headers as any)?.["x-skip-retry"] ||
-        (originalRequest?.headers?.get && originalRequest.headers.get("x-skip-retry"))
-    );
+      (originalRequest?.headers as any)?.["X-Skip-Retry"] ||
+      (originalRequest?.headers?.get &&
+        (originalRequest.headers.get("x-skip-retry") ||
+          originalRequest.headers.get("X-Skip-Retry")));
     const reqUrlStr = String(originalRequest?.url || "");
+    const isCheckUsernameReq = reqUrlStr.includes("/check-username");
+    const skipRetry = Boolean(skipRetryHeader) || isCheckUsernameReq;
     const isRetryableEndpoint =
-      reqMethod === "get" ||
-      reqMethod === "delete" ||
-      (reqMethod === "post" &&
-        (reqUrlStr.includes("/auth/login") ||
-          reqUrlStr.includes("/chapter/comment/remove")));
+      !isCheckUsernameReq &&
+      (reqMethod === "get" ||
+        reqMethod === "delete" ||
+        (reqMethod === "post" &&
+          (reqUrlStr.includes("/auth/login") ||
+            reqUrlStr.includes("/chapter/comment/remove"))));
 
     const isTransientFailure =
-      error.message === "Network Error" ||
-      error.code === "ERR_NETWORK" ||
-      (reqMethod === "get" && error.code === "ECONNABORTED");
+      !skipRetry &&
+      (error.message === "Network Error" ||
+        error.code === "ERR_NETWORK" ||
+        (reqMethod === "get" && error.code === "ECONNABORTED"));
 
     if (
       originalRequest &&

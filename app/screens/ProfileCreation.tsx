@@ -8,6 +8,7 @@ import {
   Pressable,
   Image,
   Dimensions,
+  useWindowDimensions,
   KeyboardAvoidingView,
   Platform,
   ScrollView,
@@ -34,8 +35,10 @@ import Svg, {
 } from "react-native-svg";
 import { useNavigation } from "@react-navigation/native";
 import * as ImagePicker from "expo-image-picker";
+import axios from "axios";
 import { useUser } from "../../hooks/useUser";
 import { useToast } from "../../hooks/useToast";
+import { useNetworkStatus } from "../../hooks/useNetwork";
 import { api } from "../../lib/api";
 import { createAvatarVariants, uploadAvatarVariants } from "../../lib/imageUpload";
 import CachedImage from "../../components/props/CachedImage";
@@ -85,6 +88,57 @@ type Visibility = "Public" | "Private";
 
 const TOTAL_STEPS = 6;
 const NAME_MAX_LENGTH = 40;
+const USERNAME_CHECK_TIMEOUT_MS = 4500;
+const USERNAME_CACHE_TTL_MS = 60_000;
+const USERNAME_CACHE_MAX = 60;
+const RESERVED_USERNAMES = new Set([
+  "admin",
+  "administrator",
+  "readapt",
+  "root",
+  "support",
+  "help",
+  "official",
+  "moderator",
+  "system",
+  "api",
+  "dev",
+  "developer",
+  "guest",
+  "null",
+  "undefined",
+]);
+
+const usernameAvailabilityCache = new Map<
+  string,
+  { available: boolean; message: string; ts: number }
+>();
+
+const getCachedUsernameResult = (username: string) => {
+  const entry = usernameAvailabilityCache.get(username);
+  if (!entry) return null;
+  if (Date.now() - entry.ts > USERNAME_CACHE_TTL_MS) {
+    usernameAvailabilityCache.delete(username);
+    return null;
+  }
+  return entry;
+};
+
+const setCachedUsernameResult = (
+  username: string,
+  available: boolean,
+  message: string
+) => {
+  if (usernameAvailabilityCache.size >= USERNAME_CACHE_MAX) {
+    const oldest = usernameAvailabilityCache.keys().next().value;
+    if (oldest !== undefined) usernameAvailabilityCache.delete(oldest);
+  }
+  usernameAvailabilityCache.set(username, {
+    available,
+    message,
+    ts: Date.now(),
+  });
+};
 
 /* --------------------------------------------------------------------------
  * Glitch-Free Radial Burst Confetti (Native Driver 60fps)
@@ -695,9 +749,11 @@ const InterestVectorIcon = ({ topic }: { topic: string }) => {
  * ----------------------------------------------------------------------- */
 const ProfileCreation = () => {
   const insets = useSafeAreaInsets();
+  const { width: winWidth, height: winHeight } = useWindowDimensions();
   const navigation = useNavigation<any>();
   const { user, updateUser, reload } = useUser() as any;
   const { showToast } = useToast();
+  const { isConnected } = useNetworkStatus();
 
   const [step, setStep] = useState(0);
 
@@ -739,12 +795,18 @@ const ProfileCreation = () => {
 
   const tickAnchorRef = useRef<View>(null);
   const progressAnim = useRef(new Animated.Value(0)).current;
+  const stepOpacity = useRef(new Animated.Value(1)).current;
+  const stepTranslateX = useRef(new Animated.Value(0)).current;
+  const stepDirectionRef = useRef<1 | -1>(1);
+  const hasMountedStepRef = useRef(false);
   const spinAnim = useRef(new Animated.Value(0)).current;
   const uploadProgressAnim = useRef(new Animated.Value(user?.image || user?.profilePhoto ? 1 : 0)).current;
 
   const finalProgressFill = useRef(new Animated.Value(0)).current;
   const finalCardReveal = useRef(new Animated.Value(0)).current;
 
+  const isMountedRef = useRef(true);
+  const checkReqIdRef = useRef(0);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
 
@@ -774,6 +836,38 @@ const ProfileCreation = () => {
       useNativeDriver: false,
     }).start();
   }, [step, progressAnim]);
+
+  // Smooth GPU-composited SPA step transition (native driver, zero flicker)
+  useEffect(() => {
+    if (!hasMountedStepRef.current) {
+      hasMountedStepRef.current = true;
+      return;
+    }
+
+    const dir = stepDirectionRef.current;
+    stepOpacity.stopAnimation();
+    stepTranslateX.stopAnimation();
+    stepOpacity.setValue(0.08);
+    stepTranslateX.setValue(dir * 24);
+
+    const transition = Animated.parallel([
+      Animated.timing(stepOpacity, {
+        toValue: 1,
+        duration: 210,
+        easing: Easing.out(Easing.cubic),
+        useNativeDriver: true,
+      }),
+      Animated.timing(stepTranslateX, {
+        toValue: 0,
+        duration: 240,
+        easing: Easing.out(Easing.cubic),
+        useNativeDriver: true,
+      }),
+    ]);
+
+    transition.start();
+    return () => transition.stop();
+  }, [step, stepOpacity, stepTranslateX]);
 
   useEffect(() => {
     if (step === 7) {
@@ -818,9 +912,18 @@ const ProfileCreation = () => {
   }, [step, finalCardReveal, finalProgressFill]);
 
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
-      if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
-      if (abortControllerRef.current) abortControllerRef.current.abort();
+      isMountedRef.current = false;
+      checkReqIdRef.current += 1;
+      if (debounceTimerRef.current) {
+        clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+        abortControllerRef.current = null;
+      }
     };
   }, []);
 
@@ -953,8 +1056,15 @@ const ProfileCreation = () => {
     (val: string) => {
       const trimmed = val.trim().toLowerCase();
 
-      if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
-      if (abortControllerRef.current) abortControllerRef.current.abort();
+      checkReqIdRef.current += 1;
+      if (debounceTimerRef.current) {
+        clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+        abortControllerRef.current = null;
+      }
 
       if (!trimmed) {
         setIsCheckingUsername(false);
@@ -985,6 +1095,13 @@ const ProfileCreation = () => {
         return;
       }
 
+      if (RESERVED_USERNAMES.has(trimmed)) {
+        setIsCheckingUsername(false);
+        setIsUsernameAvailable(false);
+        setUsernameFeedback("This username is reserved and cannot be used");
+        return;
+      }
+
       if (user?.userId && trimmed === user.userId.toLowerCase()) {
         setIsCheckingUsername(false);
         setIsUsernameAvailable(true);
@@ -992,51 +1109,112 @@ const ProfileCreation = () => {
         return;
       }
 
+      const cached = getCachedUsernameResult(trimmed);
+      if (cached) {
+        setIsCheckingUsername(false);
+        setIsUsernameAvailable(cached.available);
+        setUsernameFeedback(cached.message);
+        return;
+      }
+
+      if (!isConnected) {
+        setIsCheckingUsername(false);
+        setIsUsernameAvailable(null);
+        setUsernameFeedback("Offline — check your connection and try again");
+        return;
+      }
+
+      const reqId = ++checkReqIdRef.current;
       setIsCheckingUsername(true);
       setIsUsernameAvailable(null);
       setUsernameFeedback("Checking availability...");
 
       debounceTimerRef.current = setTimeout(async () => {
+        if (reqId !== checkReqIdRef.current || !isMountedRef.current) return;
+
         const controller = new AbortController();
         abortControllerRef.current = controller;
 
-        try {
-          const res = await api.get(`/check-username?username=${encodeURIComponent(trimmed)}`, {
-            signal: controller.signal,
-          });
+        let timedOut = false;
+        const safetyTimer = setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, USERNAME_CHECK_TIMEOUT_MS);
 
-          if (res.data?.available) {
-            setIsUsernameAvailable(true);
-            setUsernameFeedback(res.data?.message || "Username is available!");
-          } else {
-            setIsUsernameAvailable(false);
-            setUsernameFeedback(res.data?.message || "Username is already taken");
-          }
+        try {
+          const res = await api.get(
+            `/check-username?username=${encodeURIComponent(trimmed)}`,
+            {
+              signal: controller.signal,
+              timeout: USERNAME_CHECK_TIMEOUT_MS,
+              headers: { "x-skip-retry": "1" },
+            }
+          );
+
+          if (reqId !== checkReqIdRef.current || !isMountedRef.current) return;
+
+          const isAvail = Boolean(res.data?.available);
+          const msg =
+            res.data?.message ||
+            (isAvail ? "Username is available!" : "Username is already taken");
+
+          setCachedUsernameResult(trimmed, isAvail, msg);
+          setIsUsernameAvailable(isAvail);
+          setUsernameFeedback(msg);
         } catch (err: any) {
-          if (err?.name === "CanceledError" || err?.message === "canceled") return;
+          if (reqId !== checkReqIdRef.current || !isMountedRef.current) return;
+
+          const isCanceled =
+            !timedOut &&
+            (axios.isCancel(err) ||
+              err?.name === "AbortError" ||
+              err?.name === "CanceledError" ||
+              err?.code === "ERR_CANCELED" ||
+              err?.message === "canceled");
+
+          if (isCanceled) return;
+
+          const status = err?.response?.status;
           setIsUsernameAvailable(null);
-          setUsernameFeedback("Could not verify username right now");
+          setUsernameFeedback(
+            status === 429
+              ? "Too many checks — please wait a moment"
+              : timedOut || err?.code === "ECONNABORTED"
+                ? "Verification timed out — please try again"
+                : "Could not verify username right now"
+          );
         } finally {
-          setIsCheckingUsername(false);
+          clearTimeout(safetyTimer);
+          if (abortControllerRef.current === controller) {
+            abortControllerRef.current = null;
+          }
+          if (reqId === checkReqIdRef.current && isMountedRef.current) {
+            setIsCheckingUsername(false);
+          }
         }
       }, 320);
     },
-    [user?.userId]
+    [user?.userId, isConnected]
   );
 
-  const handleUsernameChange = (text: string) => {
-    setUsername(text);
-    checkUsernameAvailability(text);
-  };
+  const handleUsernameChange = useCallback(
+    (text: string) => {
+      setUsername(text);
+      checkUsernameAvailability(text);
+    },
+    [checkUsernameAvailability]
+  );
 
   const handleNext = useCallback(() => {
     Keyboard.dismiss();
+    stepDirectionRef.current = 1;
     setStep((prev) => Math.min(prev + 1, 7));
   }, []);
 
   const handleBack = useCallback(() => {
     if (step > 0 && step < 7) {
       Keyboard.dismiss();
+      stepDirectionRef.current = -1;
       setStep((prev) => prev - 1);
     }
   }, [step]);
@@ -1085,6 +1263,7 @@ const ProfileCreation = () => {
           );
         }
         if (reload) reload().catch(() => {});
+        stepDirectionRef.current = 1;
         setStep(7);
       } else {
         showToast({ title: res.data?.message || "Failed to update profile" });
@@ -1192,49 +1371,262 @@ const ProfileCreation = () => {
   };
 
   /* ------------------------------------------------------------------------
-   * Step 0: Intro Screen
+   * Step 0: Intro Screen (Matches Reference UI — Non-Scrolling, Full-Bleed)
    * --------------------------------------------------------------------- */
-  const renderIntro = () => (
-    <View style={styles.introWrapper}>
-      <View style={styles.introHeader}>
-        <Image
-          source={require("../../assets/text.png")}
-          style={styles.textLogo}
-          resizeMode="contain"
-        />
-      </View>
+  const renderIntro = () => {
+    const hasReferralApplied = Boolean(
+      user?.hasRedeemedReferral || user?.referredBy
+    );
+    const isShortScreen = winHeight < 700;
+    const isVeryShortScreen = winHeight < 620;
+    const heroFontSize = Math.min(
+      50,
+      Math.max(
+        34,
+        Math.round(
+          Math.min(winWidth * 0.128, winHeight * (isVeryShortScreen ? 0.062 : 0.068))
+        )
+      )
+    );
+    const heroLineHeight = Math.round(heroFontSize * 1.12);
 
-      <View style={styles.introContent}>
-        <Text style={styles.introTitle}>Let's make it yours.</Text>
-        <Text style={styles.introSubtitle}>
-          A few details will help us personalize your READAPT experience.
-        </Text>
-        <Image
-          source={require("../../assets/glowpage.png")}
-          style={styles.introImage}
-          resizeMode="contain"
-        />
-      </View>
-
-      <View style={styles.introFooter}>
-        <TouchableOpacity
-          style={styles.primaryPillBtn}
-          activeOpacity={0.88}
-          onPress={handleNext}
+    return (
+      <View style={styles.introWrapper}>
+        {/* Isolated clipped SVG backdrop so Android never clips foreground content */}
+        <View
+          style={[StyleSheet.absoluteFillObject, styles.introBackdropClip]}
+          pointerEvents="none"
         >
-          <LinearGradient
-            colors={[THEME.tealLight, THEME.tealPrimary, THEME.tealDeep]}
-            start={{ x: 0.08, y: 0 }}
-            end={{ x: 0.92, y: 1 }}
-            style={styles.btnGradientFill}
+          <Svg
+            width="100%"
+            height="100%"
+            viewBox="0 0 400 840"
+            preserveAspectRatio="none"
           >
-            <Text style={styles.primaryBtnText}>Get Started</Text>
-          </LinearGradient>
-        </TouchableOpacity>
-        <Text style={styles.introHint}>Takes less than a minute</Text>
+            <Defs>
+              <SvgLinearGradient id="introBg" x1="0" y1="0" x2="0" y2="1">
+                <Stop offset="0%" stopColor="#020808" />
+                <Stop offset="55%" stopColor="#030909" />
+                <Stop offset="100%" stopColor="#020707" />
+              </SvgLinearGradient>
+
+              <RadialGradient id="introTopGlow" cx="92%" cy="10%" r="58%">
+                <Stop offset="0%" stopColor="#0D6E64" stopOpacity="0.62" />
+                <Stop offset="50%" stopColor="#073D38" stopOpacity="0.28" />
+                <Stop offset="100%" stopColor="#020808" stopOpacity="0" />
+              </RadialGradient>
+
+              <SvgLinearGradient id="introTopRibbon" x1="0" y1="0" x2="1" y2="1">
+                <Stop offset="0%" stopColor="#148F82" stopOpacity="0.42" />
+                <Stop offset="55%" stopColor="#094A43" stopOpacity="0.26" />
+                <Stop offset="100%" stopColor="#031413" stopOpacity="0.05" />
+              </SvgLinearGradient>
+
+              <RadialGradient id="introBottomGlow" cx="12%" cy="88%" r="52%">
+                <Stop offset="0%" stopColor="#10786D" stopOpacity="0.52" />
+                <Stop offset="52%" stopColor="#063530" stopOpacity="0.2" />
+                <Stop offset="100%" stopColor="#020808" stopOpacity="0" />
+              </RadialGradient>
+
+              <SvgLinearGradient id="introBottomRibbon" x1="0" y1="0" x2="1" y2="1">
+                <Stop offset="0%" stopColor="#26C4B5" stopOpacity="0.34" />
+                <Stop offset="48%" stopColor="#0B4F48" stopOpacity="0.22" />
+                <Stop offset="100%" stopColor="#020909" stopOpacity="0.04" />
+              </SvgLinearGradient>
+            </Defs>
+
+            <Rect x="0" y="0" width="400" height="840" fill="url(#introBg)" />
+            <Rect x="0" y="0" width="400" height="840" fill="url(#introTopGlow)" />
+            <Rect x="0" y="0" width="400" height="840" fill="url(#introBottomGlow)" />
+
+            {/* Top-right sweeping teal ribbons */}
+            <Path
+              d="M150 -20 C215 70, 290 120, 420 55 L420 265 C315 270, 240 190, 120 135 C55 105, 18 45, -10 -20 Z"
+              fill="url(#introTopRibbon)"
+              opacity="0.7"
+            />
+            <Path
+              d="M250 -10 C295 45, 345 65, 420 25 L420 195 C330 225, 255 155, 195 105 C140 60, 105 20, 90 -10 Z"
+              fill="#0A4E47"
+              opacity="0.35"
+            />
+
+            {/* Bottom-left sweeping teal ribbons */}
+            <Path
+              d="M-20 650 C35 675, 95 730, 165 785 C205 815, 245 835, 295 855 L-20 855 Z"
+              fill="url(#introBottomRibbon)"
+              opacity="0.78"
+            />
+            <Path
+              d="M-20 715 C28 730, 82 775, 138 845 L-20 845 Z"
+              fill="#0E6960"
+              opacity="0.34"
+            />
+          </Svg>
+        </View>
+
+        {/* Inner Safe-Area Content (Flex Column, Zero Overflow across all screen heights) */}
+        <View
+          style={[
+            styles.introInner,
+            {
+              paddingTop: Math.max(insets.top + (isShortScreen ? 6 : 12), 20),
+              paddingBottom: Math.max(insets.bottom + 18, 28),
+            },
+          ]}
+        >
+          {/* Top-Left Brand Logo */}
+          <View style={styles.introHeader}>
+            <View style={styles.introLogoCrop}>
+              <Image
+                source={require("../../assets/text.png")}
+                style={styles.textLogo}
+                resizeMode="contain"
+              />
+            </View>
+          </View>
+
+          {/* Hero Copy */}
+          <View
+            style={[
+              styles.introContent,
+              isShortScreen && { paddingBottom: 12 },
+            ]}
+          >
+            <Text
+              maxFontSizeMultiplier={1.15}
+              style={[
+                styles.introTitle,
+                {
+                  fontSize: heroFontSize,
+                  lineHeight: heroLineHeight,
+                  marginBottom: isShortScreen ? 12 : 18,
+                },
+              ]}
+            >
+              {"Let's make\nit "}
+              <Text style={styles.introTitleAccent}>yours.</Text>
+            </Text>
+            <Text
+              maxFontSizeMultiplier={1.12}
+              style={[
+                styles.introSubtitle,
+                isShortScreen && { fontSize: 15, lineHeight: 22 },
+              ]}
+            >
+              A few details will help us personalize{"\n"}your READAPT experience.
+            </Text>
+          </View>
+
+          {/* Bottom Actions */}
+          <View style={styles.introFooter}>
+            {hasReferralApplied ? (
+              <View style={styles.inviteAppliedPill}>
+                <Svg
+                  width={18}
+                  height={18}
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="#29E6D6"
+                  strokeWidth={2.5}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <Polyline points="20 6 9 17 4 12" />
+                </Svg>
+                <Text style={styles.inviteAppliedText}>Invite code applied</Text>
+              </View>
+            ) : (
+              <TouchableOpacity
+                style={styles.inviteCodeBtn}
+                activeOpacity={0.8}
+                onPress={() =>
+                  navigation.navigate("ReferralCodeScreen", { isModal: true })
+                }
+              >
+                {/* Compact Two-person Invite Icon */}
+                <Svg
+                  width={15}
+                  height={15}
+                  viewBox="0 0 24 24"
+                  fill="none"
+                >
+                  <Circle cx="9" cy="8.5" r="3.4" fill="#29E6D6" />
+                  <Path
+                    d="M3 18.5C3 15.6 5.7 13.5 9 13.5C12.3 13.5 15 15.6 15 18.5V19.2H3V18.5Z"
+                    fill="#29E6D6"
+                  />
+                  <Circle cx="16.5" cy="9.4" r="2.7" fill="#1BB4A7" />
+                  <Path
+                    d="M15.8 14.1C18.6 14.2 21 16 21 18.4V19.2H16.6V18.3C16.6 16.7 16.3 15.3 15.8 14.1Z"
+                    fill="#1BB4A7"
+                  />
+                </Svg>
+
+                <View style={styles.inviteDivider} />
+
+                <Text style={styles.inviteCodeBtnText}>
+                  Have an Invite Code?
+                </Text>
+
+                <Svg
+                  width={13}
+                  height={13}
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="#9DB0B0"
+                  strokeWidth={2.2}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <Polyline points="9 6 15 12 9 18" />
+                </Svg>
+              </TouchableOpacity>
+            )}
+
+            <TouchableOpacity
+              style={styles.introPrimaryBtn}
+              activeOpacity={0.88}
+              onPress={handleNext}
+            >
+              <LinearGradient
+                colors={["#5BF5E7", "#29E3D4", "#17CFC0"]}
+                start={{ x: 0, y: 0.5 }}
+                end={{ x: 1, y: 0.5 }}
+                style={styles.introPrimaryBtnFill}
+              >
+                <Text style={styles.introPrimaryBtnText}>Get Started</Text>
+                <Svg
+                  width={20}
+                  height={20}
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="#041A18"
+                  strokeWidth={2.4}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  style={styles.introPrimaryArrow}
+                >
+                  <Line x1="5" y1="12" x2="19" y2="12" />
+                  <Polyline points="13 6 19 12 13 18" />
+                </Svg>
+              </LinearGradient>
+            </TouchableOpacity>
+
+            <Text
+              maxFontSizeMultiplier={1.1}
+              style={[
+                styles.introHint,
+                isShortScreen && { marginTop: 12 },
+              ]}
+            >
+              Takes less than a minute
+            </Text>
+          </View>
+        </View>
       </View>
-    </View>
-  );
+    );
+  };
 
   /* ------------------------------------------------------------------------
    * Step 1: Profile Photo (Blue Progress Ring + Camera Icon) & Name Counter
@@ -1954,7 +2346,7 @@ const ProfileCreation = () => {
   return (
     <KeyboardAvoidingView
       style={styles.container}
-      enabled={step !== 7}
+      enabled={isFormStep}
       behavior={Platform.OS === "ios" ? "padding" : "height"}
     >
       <LinearGradient
@@ -1991,34 +2383,42 @@ const ProfileCreation = () => {
         </View>
       )}
 
-      {/* Non-scrolling fixed layout for Step 7; keyboard-safe scroll for Steps 0-6 */}
-      {step === 7 ? (
-        <View
-          style={[
-            styles.fixedFinalContainer,
-            {
-              paddingTop: insets.top + 14,
-              paddingBottom: Math.max(insets.bottom + 16, 24),
-            },
-          ]}
-        >
-          {renderSuccess()}
-        </View>
-      ) : (
-        <ScrollView
-          contentContainerStyle={[
-            styles.scrollContent,
-            step === 0 && {
-              paddingTop: insets.top + 26,
-              paddingBottom: Math.max(insets.bottom + 20, 28),
-            },
-          ]}
-          showsVerticalScrollIndicator={false}
-          keyboardShouldPersistTaps="handled"
-        >
-          {renderCurrentStep()}
-        </ScrollView>
-      )}
+      {/* Non-scrolling fixed layout for Steps 0 & 7; keyboard-safe scroll for Steps 1-6 */}
+      <Animated.View
+        renderToHardwareTextureAndroid
+        collapsable={false}
+        style={[
+          styles.stepStage,
+          {
+            opacity: stepOpacity,
+            transform: [{ translateX: stepTranslateX }],
+          },
+        ]}
+      >
+        {step === 0 ? (
+          renderIntro()
+        ) : step === 7 ? (
+          <View
+            style={[
+              styles.fixedFinalContainer,
+              {
+                paddingTop: insets.top + 14,
+                paddingBottom: Math.max(insets.bottom + 16, 24),
+              },
+            ]}
+          >
+            {renderSuccess()}
+          </View>
+        ) : (
+          <ScrollView
+            contentContainerStyle={styles.scrollContent}
+            showsVerticalScrollIndicator={false}
+            keyboardShouldPersistTaps="handled"
+          >
+            {renderCurrentStep()}
+          </ScrollView>
+        )}
+      </Animated.View>
 
       {/* Footer Navigation (Steps 1-6) */}
       {isFormStep && (
@@ -2124,6 +2524,9 @@ const styles = StyleSheet.create({
   container: {
     flex: 1,
     backgroundColor: THEME.bgMain,
+  },
+  stepStage: {
+    flex: 1,
   },
   ambientTopGlow: {
     position: "absolute",
@@ -2277,57 +2680,154 @@ const styles = StyleSheet.create({
     marginLeft: 10,
   },
 
-  /* Step 0: Intro */
+  /* Step 0: Intro (Reference UI) */
   introWrapper: {
     flex: 1,
-    justifyContent: "space-between",
-    alignItems: "center",
     width: "100%",
+    backgroundColor: "#020808",
+  },
+  introBackdropClip: {
+    overflow: "hidden",
+  },
+  introInner: {
+    flex: 1,
+    width: "100%",
+    maxWidth: 460,
+    alignSelf: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: 26,
   },
   introHeader: {
-    alignItems: "center",
-    marginBottom: 20,
+    flexShrink: 0,
+    alignItems: "flex-start",
+    width: "100%",
+    marginTop: 17,
+  },
+  introLogoCrop: {
+    width: 146,
+    height: 44,
+    overflow: "hidden",
+    justifyContent: "center",
+    alignItems: "flex-start",
   },
   textLogo: {
-    width: 350,
-    height: 210,
+    width: 184,
+    height: 184,
+    marginLeft: -22,
   },
   introContent: {
     flex: 1,
-    alignItems: "center",
+    flexShrink: 1,
+    minHeight: 0,
     justifyContent: "center",
+    alignItems: "flex-start",
     width: "100%",
+    paddingBottom: 24,
   },
   introTitle: {
-    fontSize: 32,
     fontWeight: "800",
-    color: THEME.textPrimary,
-    textAlign: "center",
-    letterSpacing: -0.5,
-    marginBottom: 12,
+    color: "#FFFFFF",
+    textAlign: "left",
+    letterSpacing: -1.4,
+    marginBottom: 18,
+  },
+  introTitleAccent: {
+    color: "#24E6D6",
   },
   introSubtitle: {
-    fontSize: 15.5,
-    color: THEME.textSecondary,
-    textAlign: "center",
-    lineHeight: 22.5,
-    paddingHorizontal: 10,
-    marginBottom: 26,
+    fontSize: 16.5,
+    fontWeight: "400",
+    color: "#9DB0B0",
+    textAlign: "left",
+    lineHeight: 24.5,
+    letterSpacing: 0.1,
   },
   introImage: {
     width: SCREEN_WIDTH * 0.76,
     height: SCREEN_WIDTH * 0.64,
   },
   introFooter: {
+    flexShrink: 0,
     width: "100%",
-    paddingTop: 12,
+    alignItems: "center",
+  },
+  inviteCodeBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    alignSelf: "center",
+    height: 36,
+    paddingHorizontal: 14,
+    borderRadius: 999,
+    backgroundColor: "rgba(4, 18, 18, 0.42)",
+    borderWidth: 1,
+    borderColor: "rgba(165, 224, 218, 0.2)",
+    marginBottom: 14,
+    gap: 8,
+  },
+  inviteDivider: {
+    width: 1,
+    height: 13,
+    backgroundColor: "rgba(255, 255, 255, 0.18)",
+  },
+  inviteCodeBtnText: {
+    color: "#C7D8D8",
+    fontSize: 12.5,
+    fontWeight: "500",
+    letterSpacing: 0.1,
+  },
+  inviteAppliedPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    alignSelf: "center",
+    height: 34,
+    paddingHorizontal: 14,
+    borderRadius: 999,
+    backgroundColor: "rgba(0, 210, 180, 0.1)",
+    borderWidth: 1,
+    borderColor: "rgba(41, 230, 214, 0.28)",
+    marginBottom: 14,
+    gap: 6,
+  },
+  inviteAppliedText: {
+    color: "#5EEAD4",
+    fontSize: 12.5,
+    fontWeight: "600",
+    letterSpacing: 0.1,
+  },
+  introPrimaryBtn: {
+    width: "100%",
+    height: 58,
+    borderRadius: 999,
+    overflow: "hidden",
+    shadowColor: "#24E6D6",
+    shadowOffset: { width: 0, height: 6 },
+    shadowOpacity: 0.25,
+    shadowRadius: 16,
+    elevation: 8,
+  },
+  introPrimaryBtnFill: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  introPrimaryBtnText: {
+    color: "#041A18",
+    fontSize: 18,
+    fontWeight: "700",
+    letterSpacing: -0.1,
+  },
+  introPrimaryArrow: {
+    marginLeft: 10,
   },
   introHint: {
-    color: THEME.textMuted,
-    fontSize: 13,
-    fontWeight: "500",
+    color: "#98ABAB",
+    fontSize: 13.5,
+    fontWeight: "400",
     textAlign: "center",
-    marginTop: 14,
+    marginTop: 18,
   },
 
   /* Shared Typography */

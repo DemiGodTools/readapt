@@ -38,7 +38,7 @@ const ACCENT = "#00D2B4";
 const DANGER = "#ef4444";
 const NAME_MAX = 40;
 const BIO_MAX = 160;
-const USERNAME_CHECK_TIMEOUT_MS = 8500;
+const USERNAME_CHECK_TIMEOUT_MS = 4500;
 const USERNAME_DEBOUNCE_MS = 600;
 const USERNAME_CACHE_TTL_MS = 60_000;
 const USERNAME_THROTTLE_WINDOW_MS = 15_000;
@@ -216,6 +216,7 @@ function ProfileEditSheetContent({
   const isMountedRef = useRef(true);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const warmupAbortRef = useRef<AbortController | null>(null);
   const checkReqIdRef = useRef(0);
   const isSavingRef = useRef(false);
 
@@ -256,6 +257,10 @@ function ProfileEditSheetContent({
       abortRef.current.abort();
       abortRef.current = null;
     }
+    if (warmupAbortRef.current) {
+      warmupAbortRef.current.abort();
+      warmupAbortRef.current = null;
+    }
   }, []);
 
   useEffect(() => clearPendingUsernameCheck, [clearPendingUsernameCheck]);
@@ -266,12 +271,32 @@ function ProfileEditSheetContent({
     const now = Date.now();
     if (now - lastUsernameWarmupAt < 45_000) return;
     lastUsernameWarmupAt = now;
+
+    const controller = new AbortController();
+    warmupAbortRef.current = controller;
+
     api
       .get(
         `/check-username?username=${encodeURIComponent(String(user.userId).toLowerCase())}`,
-        { timeout: 6000 }
+        {
+          timeout: USERNAME_CHECK_TIMEOUT_MS,
+          signal: controller.signal,
+          headers: { "x-skip-retry": "1" },
+        }
       )
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => {
+        if (warmupAbortRef.current === controller) {
+          warmupAbortRef.current = null;
+        }
+      });
+
+    return () => {
+      controller.abort();
+      if (warmupAbortRef.current === controller) {
+        warmupAbortRef.current = null;
+      }
+    };
   }, [isConnected, user?.userId]);
 
   const handleClose = useCallback(() => {
@@ -375,6 +400,7 @@ function ProfileEditSheetContent({
             api.get(`/check-username?username=${encodeURIComponent(clean)}`, {
               signal: controller.signal,
               timeout: USERNAME_CHECK_TIMEOUT_MS,
+              headers: { "x-skip-retry": "1" },
             }),
             timeoutPromise,
           ]);
