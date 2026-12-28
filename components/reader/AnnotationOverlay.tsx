@@ -85,7 +85,7 @@ export const AnnotationOverlay = memo(
       [isAnnotating, onDrawBegin, onDrawMove, onDrawEnd]
     );
 
-    if (!visible) return null;
+    if (!visible || (!isAnnotating && strokes.length === 0)) return null;
 
     return (
       <GestureDetector gesture={drawGesture}>

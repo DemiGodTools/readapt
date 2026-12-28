@@ -18,6 +18,7 @@ import Reanimated, {
   useAnimatedStyle,
 } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { Image } from "expo-image";
 import pallete from "../../lib/Colors";
 import {
   AnnotationStroke,
@@ -33,6 +34,7 @@ interface MemoizedPdfCanvasProps {
   initialPage: number;
   maxScaleTuned: number;
   antialiasingTuned: boolean;
+  lowMemoryMode: boolean;
   canvasBgColor: string;
   windowWidth: number;
   onPageChanged: (page: number, numberOfPages: number) => void;
@@ -149,7 +151,10 @@ const MemoizedPdfCanvas = memo(
     prevProps.source.uri === nextProps.source.uri &&
     prevProps.initialPage === nextProps.initialPage &&
     prevProps.canvasBgColor === nextProps.canvasBgColor &&
-    prevProps.windowWidth === nextProps.windowWidth
+    prevProps.windowWidth === nextProps.windowWidth &&
+    prevProps.maxScaleTuned === nextProps.maxScaleTuned &&
+    prevProps.antialiasingTuned === nextProps.antialiasingTuned &&
+    prevProps.lowMemoryMode === nextProps.lowMemoryMode
 );
 
 interface PdfViewerStageProps {
@@ -174,7 +179,9 @@ interface PdfViewerStageProps {
   loadError: string | null;
   downloadPercent: number;
   downloadStatusText?: string | null;
+  coverUri?: string | null;
   onRetryLoad: () => void;
+  onDownloadOffline?: () => void;
   onExpandToRead: () => void;
   onCollapseReader: () => void;
   onPageChanged: (page: number, numberOfPages: number) => void;
@@ -224,7 +231,9 @@ export const PdfViewerStage = memo(
     loadError,
     downloadPercent,
     downloadStatusText,
+    coverUri,
     onRetryLoad,
+    onDownloadOffline,
     onExpandToRead,
     onCollapseReader,
     onPageChanged,
@@ -254,14 +263,30 @@ export const PdfViewerStage = memo(
     const antialiasingTuned = !isLowRam && !lowMemoryMode;
     const [isZoomed, setIsZoomed] = useState(false);
     const [isPageReady, setIsPageReady] = useState(false);
+    const [isSlowStream, setIsSlowStream] = useState(false);
     const loadedUriRef = useRef<string | null>(null);
 
     useEffect(() => {
       const nextUri = pdfSource?.uri || null;
       if (nextUri !== loadedUriRef.current) {
         setIsPageReady(false);
+        setIsSlowStream(false);
       }
     }, [pdfSource?.uri]);
+
+    // 8-second watchdog while streaming remote PDFs so users never feel stuck on slow 4G
+    useEffect(() => {
+      const uri = pdfSource?.uri || "";
+      const isRemoteStream = uri.startsWith("http://") || uri.startsWith("https://");
+      if (!isRemoteStream || isPageReady || loadError) {
+        setIsSlowStream(false);
+        return;
+      }
+      const timer = setTimeout(() => {
+        setIsSlowStream(true);
+      }, 8000);
+      return () => clearTimeout(timer);
+    }, [pdfSource?.uri, isPageReady, loadError]);
 
     const handleCanvasLoadComplete = useCallback(
       (numPages: number) => {
@@ -385,6 +410,7 @@ export const PdfViewerStage = memo(
                   initialPage={incomingPage}
                   maxScaleTuned={maxScaleTuned}
                   antialiasingTuned={antialiasingTuned}
+                  lowMemoryMode={lowMemoryMode}
                   canvasBgColor="transparent"
                   windowWidth={windowWidth}
                   onPageChanged={onPageChanged}
@@ -459,13 +485,63 @@ export const PdfViewerStage = memo(
                 </View>
               )}
 
-              {/* Keep a lightweight spinner visible until Page 1 renders */}
+              {/* Perceived-speed cover backdrop + page skeleton + 8s streaming stall watchdog */}
               {!isPageReady && !loadError && (
-                <View style={styles.streamLoadingOverlay} pointerEvents="none">
-                  <ActivityIndicator color={pallete.accent} size="large" />
-                  <Text style={styles.loadingProgressText}>
-                    Loading document...
-                  </Text>
+                <View
+                  style={[
+                    styles.streamLoadingOverlay,
+                    { backgroundColor: currentBgColor },
+                  ]}
+                  pointerEvents={isSlowStream ? "auto" : "none"}
+                >
+                  {coverUri ? (
+                    <Image
+                      source={{ uri: coverUri }}
+                      style={styles.streamCoverBackdrop}
+                      contentFit="cover"
+                      blurRadius={18}
+                      cachePolicy="memory-disk"
+                    />
+                  ) : null}
+                  <View style={styles.streamBackdropDim} pointerEvents="none" />
+
+                  <View style={styles.pageSkeletonCard} pointerEvents="none">
+                    <View style={[styles.skeletonLine, styles.skeletonLineTitle]} />
+                    <View style={styles.skeletonLine} />
+                    <View style={[styles.skeletonLine, styles.skeletonLineMed]} />
+                    <View style={styles.skeletonLine} />
+                    <View style={[styles.skeletonLine, styles.skeletonLineShort]} />
+                  </View>
+
+                  <View style={styles.streamStatusPill}>
+                    <ActivityIndicator color={pallete.accent} size="small" />
+                    <Text style={styles.loadingProgressText}>
+                      {isSlowStream ? "Taking longer than usual" : "Loading document..."}
+                    </Text>
+                  </View>
+
+                  {isSlowStream && (
+                    <View style={styles.slowStreamActions}>
+                      <TouchableOpacity
+                        style={styles.retryButton}
+                        onPress={onRetryLoad}
+                        activeOpacity={0.85}
+                      >
+                        <Feather name="refresh-cw" size={14} color="#ffffff" />
+                        <Text style={styles.retryButtonText}>Retry</Text>
+                      </TouchableOpacity>
+                      {onDownloadOffline && (
+                        <TouchableOpacity
+                          style={styles.downloadOfflineButton}
+                          onPress={onDownloadOffline}
+                          activeOpacity={0.85}
+                        >
+                          <Feather name="download" size={14} color="#ffffff" />
+                          <Text style={styles.retryButtonText}>Download Offline</Text>
+                        </TouchableOpacity>
+                      )}
+                    </View>
+                  )}
                 </View>
               )}
             </>
@@ -648,14 +724,79 @@ const styles = StyleSheet.create({
     ...StyleSheet.absoluteFillObject,
     alignItems: "center",
     justifyContent: "center",
-    gap: 10,
+    gap: 14,
     zIndex: 5,
+    overflow: "hidden",
+  },
+  streamCoverBackdrop: {
+    ...StyleSheet.absoluteFillObject,
+    opacity: 0.32,
+  },
+  streamBackdropDim: {
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: "rgba(9, 11, 16, 0.52)",
+  },
+  pageSkeletonCard: {
+    width: "76%",
+    maxWidth: 280,
+    paddingVertical: 22,
+    paddingHorizontal: 18,
+    borderRadius: 12,
+    backgroundColor: "rgba(255,255,255,0.08)",
+    borderWidth: 1,
+    borderColor: "rgba(255,255,255,0.12)",
+    gap: 10,
+  },
+  skeletonLine: {
+    height: 9,
+    borderRadius: 5,
+    backgroundColor: "rgba(255,255,255,0.18)",
+    width: "100%",
+  },
+  skeletonLineTitle: {
+    height: 14,
+    width: "68%",
+    marginBottom: 4,
+    backgroundColor: "rgba(255,255,255,0.26)",
+  },
+  skeletonLineMed: {
+    width: "84%",
+  },
+  skeletonLineShort: {
+    width: "56%",
+  },
+  streamStatusPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: 20,
+    backgroundColor: "rgba(0,0,0,0.68)",
+    borderWidth: 1,
+    borderColor: "rgba(255,255,255,0.14)",
+  },
+  slowStreamActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+  },
+  downloadOfflineButton: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    backgroundColor: "rgba(255,255,255,0.16)",
+    borderWidth: 1,
+    borderColor: "rgba(255,255,255,0.24)",
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    borderRadius: 10,
+    marginTop: 4,
   },
   loadingProgressText: {
-    color: "#9ca3af",
+    color: "#e5e7eb",
     fontSize: 13,
     fontWeight: "600",
-    marginTop: 4,
   },
   errorText: {
     fontSize: 14,

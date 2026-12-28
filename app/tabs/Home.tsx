@@ -199,6 +199,16 @@ const SLIDER_MODE_CONFIG = {
   parallaxScrollingOffset: 0,
 };
 
+// Hard page-lock snap: one swipe moves one card and springs into place.
+const SNAP_LOCK_ANIMATION = {
+  type: "spring" as const,
+  config: {
+    damping: 38,
+    stiffness: 360,
+    mass: 1,
+  },
+};
+
 const SERIES_MODE_CONFIG = {
   parallaxScrollingScale: 0.96,
   parallaxScrollingOffset: 0,
@@ -275,7 +285,8 @@ const ContentSlider = React.memo(({ data }: { data: any[] }) => {
       style={{ width }}
       data={data}
       pagingEnabled
-      snapEnabled
+      overscrollEnabled={false}
+      withAnimation={SNAP_LOCK_ANIMATION}
       mode="parallax"
       onConfigurePanGesture={configureHorizontalPanGesture}
       modeConfig={SLIDER_MODE_CONFIG}
@@ -293,7 +304,8 @@ const SkellyCrousel = React.memo(() => {
       style={{ width }}
       data={SKELLY_DATA}
       pagingEnabled
-      snapEnabled
+      overscrollEnabled={false}
+      withAnimation={SNAP_LOCK_ANIMATION}
       onConfigurePanGesture={configureHorizontalPanGesture}
       mode="parallax"
       modeConfig={SERIES_MODE_CONFIG}
@@ -1442,7 +1454,8 @@ const HomeScreen = () => {
             style={seriesCarouselStyle}
             data={SKELLY_DATA}
             pagingEnabled
-            snapEnabled
+            overscrollEnabled={false}
+            withAnimation={SNAP_LOCK_ANIMATION}
             onConfigurePanGesture={configureHorizontalPanGesture}
             mode="parallax"
             modeConfig={SERIES_MODE_CONFIG}
@@ -1456,7 +1469,8 @@ const HomeScreen = () => {
             style={seriesCarouselStyle}
             data={prioritizedSeriesFive}
             pagingEnabled
-            snapEnabled
+            overscrollEnabled={false}
+            withAnimation={SNAP_LOCK_ANIMATION}
             onConfigurePanGesture={configureHorizontalPanGesture}
             mode="parallax"
             modeConfig={SERIES_MODE_CONFIG}

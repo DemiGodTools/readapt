@@ -534,6 +534,12 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
     setIsLocked(true);
     setShowDetailsPanel(false);
     setIsTocOpen(false);
+    const cachedOwner = getCachedOwningSeriesForChapter(activeChapterId);
+    setOwnerSeriesLookup({
+      chapterId: String(activeChapterId || ""),
+      series: cachedOwner,
+      done: Boolean(cachedOwner),
+    });
     didInitScrollRef.current = false;
     userHasDraggedRef.current = false;
     currentScrollYRef.current = MORPH_DISTANCE;
@@ -1434,7 +1440,13 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
       safeNavigate(
         navigation,
         targetRoute,
-        { bookId: String(nextId), initialBookData: targetBook },
+        {
+          bookId: String(nextId),
+          initialBookData: targetBook,
+          isFramework: false,
+          seriesType: undefined,
+          seriesId: undefined,
+        },
         { replaceIfInReader: true }
       );
     },
@@ -1545,7 +1557,9 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
             loadError={loadError}
             downloadPercent={downloadPercent}
             downloadStatusText={downloadStatusText}
+            coverUri={book?.cover || initialBookParam?.cover || null}
             onRetryLoad={retryLoad}
+            onDownloadOffline={handleDownload}
             onExpandToRead={handleExpandToRead}
             onCollapseReader={handleCollapseReader}
             onPageChanged={onPageChangedHandler}

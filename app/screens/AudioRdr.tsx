@@ -45,6 +45,7 @@ import {
 import {
   useGlobalAudioActions,
   useAudioIsPlaying,
+  useAudioIsBuffering,
   useAudioDuration,
   useAudioCurrentTrack,
   useAudioCurrentTrackId,
@@ -149,6 +150,7 @@ const AudioPlayerScreen = ({ route }: Props) => {
 
 const {
     playTrack,
+    pause,
     seekTo,
     preloadTrack,
     updateTrackMetadata,
@@ -157,6 +159,7 @@ const {
   const currentTrack = useAudioCurrentTrack();
   const currentTrackId = useAudioCurrentTrackId();
   const isAudioSeeking = useAudioIsSeeking(chapterId);
+  const isAudioBuffering = useAudioIsBuffering(chapterId);
   const bufferedAheadSec = useAudioBufferedAheadSec(chapterId);
 
   // Instant Hydration on frame 0
@@ -278,7 +281,12 @@ const {
           setIsLoading(false);
         } else if (initialData && String(initialData._id) === String(chapterId)) {
           setBook(initialData as IChapter);
-          if (!initialData.media && !(initialData as any).content?.media) {
+          if (
+            !(initialData as any).streamUrl &&
+            !initialData.media &&
+            !(initialData as any).content?.streamUrl &&
+            !(initialData as any).content?.media
+          ) {
             setIsLoading(true);
           }
         } else if (currentTrack && getTrackId(currentTrack) === String(chapterId)) {
@@ -391,6 +399,8 @@ const {
     }
   }, [isScreenSettled, (book as any)?._id, chapterId, accessToken, user?.email]);
   const mainScrollRef = useRef<ScrollView>(null);
+  const isChapterFetchInFlightRef = useRef(false);
+  const chapterQuestionsResolvedForRef = useRef<string | null>(null);
   const lastAutoStartedBookIdRef = useRef<string | null>(
     isAlreadyActiveTrack ? chapterId : null
   );
@@ -406,11 +416,12 @@ const {
     () => resolveAudioControlTheme(book)
   );
 
-  // Extract cover-based contrasting control theme asynchronously off the audio startup path
+  // Extract cover-based contrasting control theme asynchronously AFTER transition settles
+  // so native color sampling never competes with audio startup buffering on mount.
   useEffect(() => {
     const syncTheme = resolveAudioControlTheme(book);
     setAudioControlTheme(syncTheme);
-    if (!book?.cover || syncTheme.isDynamic) return;
+    if (!isScreenSettled || !book?.cover || syncTheme.isDynamic) return;
 
     let cancelled = false;
     extractAudioControlTheme(book).then((theme) => {
@@ -421,7 +432,7 @@ const {
     return () => {
       cancelled = true;
     };
-  }, [book?._id, book?.cover, (book as any)?.accentColor, (book as any)?.dominantColor]);
+  }, [isScreenSettled, book?._id, book?.cover, (book as any)?.accentColor, (book as any)?.dominantColor]);
   const liveTrackDuration = useAudioDuration(activeBookId);
   const audioError = useAudioError(activeBookId);
 
@@ -646,8 +657,14 @@ const {
         } catch (_) {}
       }
 
-      // 2. Network fetch if online
+      // 2. Network fetch if online — skip duplicate request if fetchChapter is in-flight or already resolved questions
       if (isConnected) {
+        if (
+          isChapterFetchInFlightRef.current ||
+          chapterQuestionsResolvedForRef.current === String(chapterId)
+        ) {
+          return;
+        }
         const res = await api.get(`/question/by-chapter/${chapterId}`, { timeout: 12000 }).catch(() => null);
         const rawFresh =
           Array.isArray(res?.data?.data)
@@ -703,8 +720,61 @@ const {
     }
   }, [currentBookDownloadStatus]);
 
+  // Fast-path: when initialBookData lacks a direct streamUrl/media (and isn't locally downloaded),
+  // fire GET /chapter/:id/stream (~150ms) in parallel with the full /chapter/:id fetch so audio
+  // starts immediately without waiting for series/questions/lyrics populates.
+  useEffect(() => {
+    if (!chapterId || !isConnected || isAlreadyActiveTrack) return;
+    if (getSingleDownloadedSync(chapterId)) return;
+
+    const matchingInit =
+      initialData && String(initialData._id) === String(chapterId) ? initialData : null;
+    const initPlayable = String(
+      matchingInit?.streamUrl ||
+        matchingInit?.media ||
+        matchingInit?.content?.streamUrl ||
+        matchingInit?.content?.media ||
+        ""
+    ).trim();
+    if (initPlayable) return;
+
+    const controller = new AbortController();
+    api
+      .get(`/chapter/${chapterId}/stream`, { timeout: 5000, signal: controller.signal })
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        const fastUrl = String(res?.data?.streamUrl || res?.data?.media || "").trim();
+        const fastDuration = Number(res?.data?.duration) || 0;
+        const fastTitle = String(res?.data?.title || "").trim();
+        if (!fastUrl) return;
+        setBook((prev) => {
+          const cleanPrev = prev && String(prev._id) === String(chapterId) ? prev : null;
+          if (cleanPrev && (cleanPrev as any).streamUrl) return cleanPrev;
+          return {
+            ...(cleanPrev || (matchingInit ? matchingInit : {})),
+            _id: String(chapterId),
+            ...(fastTitle && !cleanPrev?.title ? { title: fastTitle } : {}),
+            ...(fastDuration > 0 && !(cleanPrev as any)?.duration
+              ? { duration: fastDuration }
+              : {}),
+            media: (cleanPrev as any)?.media?.startsWith("file://")
+              ? (cleanPrev as any).media
+              : fastUrl,
+            streamUrl: fastUrl,
+          } as IChapter;
+        });
+        setIsLoading(false);
+      })
+      .catch(() => {});
+
+    return () => {
+      controller.abort();
+    };
+  }, [chapterId, isConnected, isAlreadyActiveTrack, initialData]);
+
   const fetchChapter = useCallback(async (signal?: AbortSignal) => {
     if (!chapterId) return;
+    isChapterFetchInFlightRef.current = true;
     if (!isAlreadyActiveTrack) {
       setIsLoading(true);
     }
@@ -820,10 +890,13 @@ const {
             cleanPrev?.series ||
             (route?.params as any)?.seriesId ||
             null;
+          const preservedStreamUrl =
+            (resolvedBook as any)!.streamUrl || (cleanPrev as any)?.streamUrl || "";
           return {
             ...(cleanPrev || {}),
             ...resolvedBook,
             ...(preservedSeries ? { series: preservedSeries } : {}),
+            ...(preservedStreamUrl ? { streamUrl: preservedStreamUrl } : {}),
             media: downloaded?.localUri || resolvedBook!.media,
             likes: finalLikes,
             isLiked: finalIsLiked,
@@ -832,6 +905,14 @@ const {
             qnaCommentsCount: serverQnaCount,
           } as any;
         });
+        const validResolvedQs = extractValidQuestions(resolvedBook.questions);
+        if (validResolvedQs.length > 0) {
+          setQuestions(validResolvedQs);
+          setIsQnaLoading(false);
+          chapterQuestionsResolvedForRef.current = String(chapterId);
+        } else if (Array.isArray(resolvedBook.questions)) {
+          chapterQuestionsResolvedForRef.current = String(chapterId);
+        }
         setResolvedChapterId(String(chapterId));
         setIsLiked(finalIsLiked);
 
@@ -882,7 +963,10 @@ const {
         if (downloaded && !signal?.aborted) setBook(downloaded as any);
       } catch (_) {}
     } finally {
-      if (!signal?.aborted) setIsLoading(false);
+      if (!signal?.aborted) {
+        isChapterFetchInFlightRef.current = false;
+        setIsLoading(false);
+      }
     }
   }, [chapterId, accessToken, isConnected, showToast, isAlreadyActiveTrack]);
 
@@ -998,7 +1082,11 @@ const {
     let isCancelled = false;
 
     const startOrResumeAudio = async () => {
-      const resolvedMedia = book.media || (book as any).content?.media;
+      const resolvedMedia =
+        (book as any).streamUrl ||
+        book.media ||
+        (book as any).content?.streamUrl ||
+        (book as any).content?.media;
       if (!resolvedMedia) {
         if (isLoading) return;
         showToast({ title: "Audio is not available for this chapter." });
@@ -1008,16 +1096,19 @@ const {
       lastHandledSeekKeyRef.current = seekKey;
 
       const rawContent = (book as any)?.content;
+      const resolvedStreamUrl =
+        (book as any).streamUrl || rawContent?.streamUrl || resolvedMedia;
       const targetBook: IChapter = {
         ...(typeof rawContent === "object" ? rawContent : {}),
         ...book,
         _id: targetBookId,
         media: resolvedMedia,
+        ...(resolvedStreamUrl ? { streamUrl: resolvedStreamUrl } : {}),
         title: book.title || rawContent?.title || (book as any).name || "",
         author: book.author || rawContent?.author || (book as any).creator || (book as any).series?.author || "",
         cover: book.cover || rawContent?.cover || (book as any).image || (book as any).series?.cover || "",
         series: book.series || rawContent?.series || seriesData || undefined,
-      };
+      } as IChapter;
 
       // If this exact track is already active: only skip restart if no explicit seekTime was passed
       if (currentTrack && getTrackId(currentTrack) === targetBookId) {
@@ -1057,7 +1148,7 @@ const {
     return () => {
       isCancelled = true;
     };
-  }, [book?._id, book?.media, seekTimeParam, isLoading]);
+  }, [book?._id, (book as any)?.streamUrl, book?.media, seekTimeParam, isLoading]);
 
   // Periodic progress saving is handled centrally by useGlobalAudio.ts (10s + pause + background),
   // and full metadata/recentReads flush runs on screen exit (beforeRemove).
@@ -1082,6 +1173,13 @@ const {
   const resetInfo = () => {
     setIsLiked(false);
     setIsLoading(true);
+    setQuestions(null);
+    setSolvedIds(new Set());
+    setUserAnswersMap({});
+    setResolvedChapterId("");
+    setOwnerSeriesLookup({ chapterId: "", series: null, done: false });
+    setIsDownloadedRecently(false);
+    chapterQuestionsResolvedForRef.current = null;
     currentTimeRef.current = 0;
     lastAutoStartedBookIdRef.current = null;
     lastHandledSeekKeyRef.current = null;
@@ -1318,6 +1416,8 @@ const {
       const playableUrl = enrichedNext.streamUrl || enrichedNext.media || "";
       if (playableUrl) {
         void playTrack({ ...enrichedNext, media: playableUrl }, 0);
+      } else {
+        pause();
       }
     }
   }, [
@@ -1330,6 +1430,7 @@ const {
     route?.params,
     updateRecentReads,
     playTrack,
+    pause,
   ]);
 
   const like = async () => {
@@ -1617,6 +1718,7 @@ const {
                   active={!showFullscreen}
                   toc={book?.toc}
                   seeking={isAudioSeeking}
+                  isBuffering={isAudioBuffering}
                   bufferedSeconds={bufferedAheadSec}
                   onScrubbingChange={lockMainScroll}
                 />
@@ -1768,10 +1870,12 @@ const {
                     resetInfo();
                     setBook(enrichedNextBook);
                     // Only call playTrack immediately if a playable URL is already present;
-                    // otherwise AudioRdr's chapter fetch loads /chapter/:id and starts playback safely.
+                    // otherwise pause the previous track immediately so old audio never plays under the new chapter.
                     const playableUrl = enrichedNextBook.streamUrl || enrichedNextBook.media || "";
                     if (playableUrl) {
                       void playTrack({ ...enrichedNextBook, media: playableUrl }, 0);
+                    } else {
+                      pause();
                     }
                   }
                 }}
@@ -1813,15 +1917,29 @@ const {
                     void updateRecentReads();
                     const isAudio = relBook?.type === "audio";
                     if (isAudio) {
-                      navigation.setParams({ bookId: nextId, initialBookData: relBook } as any);
+                      navigation.setParams({
+                        bookId: nextId,
+                        initialBookData: relBook,
+                        isFramework: false,
+                        seriesType: undefined,
+                        seriesId: undefined,
+                      } as any);
                       resetInfo();
                       setBook(relBook);
-                      const targetTrack = {
-                        ...relBook,
-                        _id: nextId,
-                        media: relBook.media || "",
-                      };
-                      if (targetTrack.media) void playTrack(targetTrack, 0);
+                      const playableUrl = relBook.streamUrl || relBook.media || "";
+                      if (playableUrl) {
+                        void playTrack(
+                          {
+                            ...relBook,
+                            _id: nextId,
+                            media: playableUrl,
+                            ...(relBook.streamUrl ? { streamUrl: relBook.streamUrl } : {}),
+                          },
+                          0
+                        );
+                      } else {
+                        pause();
+                      }
                     } else {
                       safeNavigate(navigation, "ReadBook", {
                         bookId: nextId,

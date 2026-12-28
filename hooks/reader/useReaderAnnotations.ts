@@ -29,6 +29,49 @@ const getLegacyStorageKey = (chapterId: string) => `annot_${chapterId}`;
 const MAX_RAM_ANNOT_PAGES = 40;
 const ramPageStrokesMap = new Map<string, AnnotationStroke[]>();
 
+// Lightweight index of chapters known to have saved annotations (avoids AsyncStorage.getItem on every page turn)
+const chaptersWithAnnotationsSet = new Set<string>();
+const indexedAnnotationUsersSet = new Set<string>();
+const indexingUserPromises = new Map<string, Promise<void>>();
+
+const getChapterAnnotIndexKey = (userId: string, chapterId: string) =>
+  `${userId}::${chapterId}`;
+
+const ensureUserAnnotationIndex = async (uid: string): Promise<void> => {
+  if (indexedAnnotationUsersSet.has(uid)) return;
+  const existing = indexingUserPromises.get(uid);
+  if (existing) return existing;
+
+  const task = (async () => {
+    try {
+      const keys = await AsyncStorage.getAllKeys();
+      const v2Prefix = `annot_v2_${uid}_`;
+      for (const k of keys) {
+        if (k.startsWith(v2Prefix)) {
+          const rest = k.slice(v2Prefix.length);
+          const sep = rest.lastIndexOf("_p");
+          if (sep > 0) {
+            chaptersWithAnnotationsSet.add(
+              getChapterAnnotIndexKey(uid, rest.slice(0, sep))
+            );
+          }
+        } else if (k.startsWith("annot_") && !k.startsWith("annot_v2_")) {
+          const legacyChId = k.slice("annot_".length);
+          if (legacyChId) {
+            chaptersWithAnnotationsSet.add(getChapterAnnotIndexKey(uid, legacyChId));
+          }
+        }
+      }
+      indexedAnnotationUsersSet.add(uid);
+    } catch {}
+  })().finally(() => {
+    indexingUserPromises.delete(uid);
+  });
+
+  indexingUserPromises.set(uid, task);
+  return task;
+};
+
 const setRamPageStrokes = (key: string, strokes: AnnotationStroke[]) => {
   if (ramPageStrokesMap.has(key)) {
     ramPageStrokesMap.delete(key);
@@ -90,6 +133,7 @@ export const useReaderAnnotations = ({
         if (strokes.length === 0) {
           await AsyncStorage.removeItem(key);
         } else {
+          chaptersWithAnnotationsSet.add(getChapterAnnotIndexKey(uid, chapterId));
           await AsyncStorage.setItem(key, JSON.stringify(strokes));
         }
       } catch {}
@@ -136,6 +180,22 @@ export const useReaderAnnotations = ({
       }
 
       try {
+        await ensureUserAnnotationIndex(uid);
+        if (
+          loadedPageMetaRef.current.chapterId !== chapterId ||
+          loadedPageMetaRef.current.page !== pageNum ||
+          loadedPageMetaRef.current.userId !== uid
+        ) {
+          return;
+        }
+        // Fast path: skip AsyncStorage.getItem completely for chapters with zero saved annotations
+        if (!chaptersWithAnnotationsSet.has(getChapterAnnotIndexKey(uid, chapterId))) {
+          setRamPageStrokes(pageKey, []);
+          setCurrentPageStrokes([]);
+          setRedoStack([]);
+          return;
+        }
+
         const rawPage = await AsyncStorage.getItem(pageKey);
         if (
           loadedPageMetaRef.current.chapterId !== chapterId ||

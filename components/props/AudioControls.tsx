@@ -478,6 +478,7 @@ const MiniPlayerBody = memo(function MiniPlayerBody({
           disabled={effectiveDuration <= 0 && !isLoaded}
           toc={currentTrack?.toc}
           seeking={isSeeking}
+          isBuffering={isBuffering}
         />
       </View>
     </Reanimated.View>

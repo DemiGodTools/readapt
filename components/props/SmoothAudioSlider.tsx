@@ -63,6 +63,8 @@ interface SmoothAudioSliderProps {
   toc?: any;
   // True while the player is moving to a new position.
   seeking?: boolean;
+  // True while ExoPlayer is actively buffering (prevents handle snap-back on slow 4G seeks).
+  isBuffering?: boolean;
   // Measured seconds that are already available after currentTime.
   bufferedSeconds?: number;
   onScrubbingChange?: (isScrubbing: boolean) => void;
@@ -86,6 +88,7 @@ export const SmoothAudioSlider = memo(
     active = true,
     toc,
     seeking = false,
+    isBuffering = false,
     bufferedSeconds = 0,
     onScrubbingChange,
   }: SmoothAudioSliderProps) => {
@@ -180,6 +183,7 @@ export const SmoothAudioSlider = memo(
 
     const trackWidth = useSharedValue(DEFAULT_TRACK_WIDTH);
     const ratioAnim = useSharedValue(effDuration > 0 ? safeCurrentTime / effDuration : 0);
+    const bufferRatioAnim = useSharedValue(bufferRatio);
     const isSeekingShared = useSharedValue(false);
     const thumbScaleAnim = useSharedValue(1);
     const rippleScaleAnim = useSharedValue(0.3);
@@ -188,16 +192,24 @@ export const SmoothAudioSlider = memo(
     const lastReportedSec = useSharedValue(-1);
 
     const isSeekingRef = useRef(false);
+    const seekingPropRef = useRef(seeking);
+    const isBufferingPropRef = useRef(isBuffering);
+    seekingPropRef.current = seeking;
+    isBufferingPropRef.current = isBuffering;
     const durationRef = useRef(effDuration);
     const lastLiveTimeRef = useRef(safeCurrentTime);
     const pendingSeekGuardRef = useRef<{ sec: number; until: number } | null>(null);
     const disabledShared = useSharedValue(disabled);
 
     useEffect(() => {
-      if (!seeking) {
+      bufferRatioAnim.value = bufferRatio;
+    }, [bufferRatio, bufferRatioAnim]);
+
+    useEffect(() => {
+      if (!seeking && !isBuffering) {
         pendingSeekGuardRef.current = null;
       }
-    }, [seeking]);
+    }, [seeking, isBuffering]);
 
     useEffect(() => {
       durationRef.current = effDuration;
@@ -247,13 +259,18 @@ export const SmoothAudioSlider = memo(
         if (!isSeekingRef.current && !isSeekingShared.value) {
           const safeLive = Number.isFinite(liveTime) ? liveTime : 0;
 
-          // Prevent stale pre-seek native ticks from flickering the handle back to old time
+          // Prevent stale pre-seek native ticks from flickering the handle back to old time,
+          // including past 1800ms while ExoPlayer is still actively seeking/buffering on slow 4G.
           const guard = pendingSeekGuardRef.current;
           if (guard) {
-            if (Date.now() < guard.until && Math.abs(safeLive - guard.sec) > 1.5) {
+            const activelySeekingOrBuffering = Boolean(
+              seekingPropRef.current || isBufferingPropRef.current
+            );
+            const landed = Math.abs(safeLive - guard.sec) <= 1.5;
+            if (!landed && (Date.now() < guard.until || activelySeekingOrBuffering)) {
               return;
             }
-            if (Math.abs(safeLive - guard.sec) <= 1.5 || Date.now() >= guard.until) {
+            if (landed || (!activelySeekingOrBuffering && Date.now() >= guard.until)) {
               pendingSeekGuardRef.current = null;
             }
           }
@@ -470,6 +487,15 @@ export const SmoothAudioSlider = memo(
       return { width: w, transform: [{ translateX: (ratioAnim.value - 1) * w }] };
     });
 
+    const bufferBarStyle = useAnimatedStyle(() => {
+      const w = trackWidth.value > 0 ? trackWidth.value : 1;
+      return {
+        width: w,
+        opacity: bufferRatioAnim.value > 0.001 ? 1 : 0,
+        transform: [{ translateX: (bufferRatioAnim.value - 1) * w }],
+      };
+    });
+
     const thumbAnchorStyle = useAnimatedStyle(() => ({
       transform: [{ translateX: ratioAnim.value * (trackWidth.value > 0 ? trackWidth.value : 1) }],
     }));
@@ -501,17 +527,13 @@ export const SmoothAudioSlider = memo(
                   },
                 ]}
               >
-                {bufferRatio > 0.001 && (
-                  <View
-                    style={[
-                      styles.bufferBar,
-                      {
-                        height: trackHeight,
-                        width: `${(bufferRatio * 100).toFixed(2)}%` as any,
-                      },
-                    ]}
-                  />
-                )}
+                <Reanimated.View
+                  style={[
+                    styles.bufferBar,
+                    { height: trackHeight },
+                    bufferBarStyle,
+                  ]}
+                />
                 <Reanimated.View
                   style={[
                     styles.fillBar,

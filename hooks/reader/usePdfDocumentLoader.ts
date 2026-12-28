@@ -1,6 +1,7 @@
 import { useState, useRef, useCallback, useEffect } from "react";
 import { InteractionManager, Platform } from "react-native";
 import AsyncStorage from "@react-native-async-storage/async-storage";
+import * as Crypto from "expo-crypto";
 import * as FileSystem from "expo-file-system/legacy";
 import { api, ROOT_API_BASE } from "../../lib/api";
 import { logAnalyticsBreadcrumb, trackEvent } from "../../lib/analytics";
@@ -48,6 +49,59 @@ const decodeSafe = (val: string): string => {
 };
 
 const ramBookMetaMap = new Map<string, any>();
+
+const PDF_STREAM_CACHE_DIR = `${FileSystem.cacheDirectory || ""}pdf_stream/`;
+
+const findOfflineStreamBinForUrl = async (
+  url?: string | null
+): Promise<string | null> => {
+  const stableKey = extractStablePdfKey(url);
+  if (!stableKey || !FileSystem.cacheDirectory) return null;
+  try {
+    const digest = await Crypto.digestStringAsync(
+      Crypto.CryptoDigestAlgorithm.SHA256,
+      stableKey
+    );
+    const shortHash = digest.slice(0, 24);
+    const binUri = `${PDF_STREAM_CACHE_DIR}${shortHash}.bin`;
+    const metaUri = `${PDF_STREAM_CACHE_DIR}${shortHash}.meta`;
+    const [binInfo, metaInfo] = await Promise.all([
+      FileSystem.getInfoAsync(binUri),
+      FileSystem.getInfoAsync(metaUri),
+    ]);
+    if (
+      binInfo.exists &&
+      metaInfo.exists &&
+      "size" in binInfo &&
+      Number(binInfo.size || 0) > 512
+    ) {
+      return binInfo.uri;
+    }
+  } catch {}
+  return null;
+};
+
+const stripStaleCachedMediaUrls = async (chapterId: string): Promise<void> => {
+  if (!chapterId) return;
+  const cachedChKey = `cached_ch_${chapterId}`;
+  const mem = ramBookMetaMap.get(chapterId);
+  if (mem) {
+    const cleaned = { ...mem };
+    delete cleaned.streamUrl;
+    delete cleaned.media;
+    ramBookMetaMap.set(chapterId, cleaned);
+  }
+  try {
+    const raw = await AsyncStorage.getItem(cachedChKey);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object") {
+      delete parsed.streamUrl;
+      delete parsed.media;
+      await AsyncStorage.setItem(cachedChKey, JSON.stringify(parsed));
+    }
+  } catch {}
+};
 
 const isSignedUrlExpired = (url?: string | null): boolean => {
   if (!url || typeof url !== "string") return false;
@@ -411,7 +465,15 @@ export const usePdfDocumentLoader = ({
               });
             }
           } else {
-            setLoadError("You are offline and this chapter is not downloaded.");
+            // Check if a previously streamed binary already exists in cache/pdf_stream/
+            const offlineStreamUri = await findOfflineStreamBinForUrl(targetUrlToFetch);
+            if (offlineStreamUri && !cancelToken.current) {
+              mountedLocalUri = offlineStreamUri;
+              setLoadError(null);
+              setPdfPathSynced(offlineStreamUri);
+            } else {
+              setLoadError("You are offline and this chapter is not downloaded.");
+            }
           }
         } else if (!mountedLocalUri && !targetUrlToFetch && isConnected) {
           // Fast-path signed URL refresh: don't wait for heavy populated /chapter/:id to start downloading bytes
@@ -769,12 +831,42 @@ export const usePdfDocumentLoader = ({
           const isExpiredUrl =
             errStr.includes("403") || errStr.includes("410") || errStr.includes("expired");
           if (isExpiredUrl) {
-            // Signed CDN URL expired -> clear stale path and fetch a fresh signed URL from API
-            void loadChapterAndPdfFast(
-              activeChapterId,
-              sessionCancelledRef.current,
-              sessionAbortRef.current?.signal
-            );
+            // Signed CDN URL expired -> purge stale cached URLs and force a fresh /stream fetch
+            const cancelToken = sessionCancelledRef.current;
+            const signal = sessionAbortRef.current?.signal;
+            void stripStaleCachedMediaUrls(activeChapterId)
+              .then(() => api.get(`/chapter/${activeChapterId}/stream`, { signal }))
+              .then((streamRes) => {
+                if (cancelToken.current || signal?.aborted) return;
+                const freshStreamUrl = pickBestRemotePdfUrl(
+                  streamRes?.data?.streamUrl,
+                  streamRes?.data?.media
+                );
+                if (freshStreamUrl && !freshStreamUrl.startsWith("file://")) {
+                  if (canUseNativeHttpStreaming) {
+                    setLoadError(null);
+                    setPdfPathSynced(freshStreamUrl);
+                  } else {
+                    void downloadAndMountPdf(
+                      activeChapterId,
+                      freshStreamUrl,
+                      cancelToken,
+                      signal
+                    ).then((uri) => {
+                      if (!uri && !cancelToken.current && !signal?.aborted) {
+                        setLoadError("Unable to load this PDF. Tap Retry to try again.");
+                      }
+                    });
+                  }
+                } else {
+                  setLoadError("Unable to refresh document link. Tap Retry to try again.");
+                }
+              })
+              .catch(() => {
+                if (!cancelToken.current && !signal?.aborted) {
+                  setLoadError("Document link expired. Tap Retry to reload.");
+                }
+              });
             return;
           }
           // Streaming failed -> fall back cleanly to full verified cache download

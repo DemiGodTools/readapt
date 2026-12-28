@@ -14,6 +14,7 @@ import { IChapter } from "../../types/Chapter";
 import {
   subscribeToPlaybackTime,
   useAudioIsSeeking,
+  useAudioIsBuffering,
   useAudioBufferedAheadSec,
 } from "../../hooks/useGlobalAudio";
 import SmoothAudioSlider, { triggerTactileHaptic } from "../props/SmoothAudioSlider";
@@ -338,6 +339,7 @@ export const FullscreenAudioOverlay = memo(
     const insets = useSafeAreaInsets();
     const seekTrackId = String((book as any)?._id || "");
     const isAudioSeeking = useAudioIsSeeking(seekTrackId || undefined);
+    const isAudioBuffering = useAudioIsBuffering(seekTrackId || undefined);
     const bufferedAheadSec = useAudioBufferedAheadSec(seekTrackId || undefined);
     const [isFullscreenSettled, setIsFullscreenSettled] = useState(false);
 
@@ -505,6 +507,7 @@ export const FullscreenAudioOverlay = memo(
                 active={showFullscreen}
                 toc={book?.toc}
                 seeking={isAudioSeeking}
+                isBuffering={isAudioBuffering}
                 bufferedSeconds={bufferedAheadSec}
               />
             </View>

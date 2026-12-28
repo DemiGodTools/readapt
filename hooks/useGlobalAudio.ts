@@ -1,15 +1,15 @@
 import { useCallback, useMemo, useSyncExternalStore } from "react";
 import { AppState, Platform } from "react-native";
+import * as Network from "expo-network";
 import {
   createAudioPlayer,
   setAudioModeAsync,
   AudioPlayer,
   AudioStatus as ExpoAudioStatus,
 } from "expo-audio";
-import { AudioCacheManager } from "./AudioCacheManager";
 import { getSingleDownloadedSync } from "../lib/downloadManager";
 import { IChapter } from "../types/Chapter";
-import { WEB_PORTAL_BASE } from "../lib/api";
+import { api, WEB_PORTAL_BASE } from "../lib/api";
 import { savePlaybackProgress } from "../lib/userStorage";
 import { trackEvent, recordCrashlyticsError } from "../lib/analytics";
 
@@ -73,10 +73,12 @@ let lockScreenTrackId = "";
 let lockScreenOwnerPlayer: AudioPlayer | null = null;
 let lockScreenSyncedAt = 0;
 let playIntentLockUntil = 0;
-let backgroundCacheTimer: ReturnType<typeof setTimeout> | null = null;
-let backgroundCacheScheduledToken = 0;
-let fallbackRetriedToken = 0;
+let urlRefreshedToken = 0;
 let stallRetriedToken = 0;
+let waitingForNetworkReconnect = false;
+let isNetworkAvailable = true;
+let networkRecoveryListenerAttached = false;
+let isRefreshingStreamUrl = false;
 let bufferingStartedAt = 0;
 let readinessWatchdogTimer: ReturnType<typeof setInterval> | null = null;
 let audioSessionReadyPromise: Promise<void> | null = null;
@@ -426,6 +428,91 @@ const ensureAudioSession = async () => {
 };
 void ensureAudioSession();
 
+const isMongoChapterId = (id: string): boolean => /^[a-f\d]{24}$/i.test(id);
+
+const isLikelyExpiredOrHttpStreamError = (errMsg: string): boolean =>
+  /\b(403|401|forbidden|expired|unauthorized|response code:\s*40[13]|http\s*40[13]|bad http status|source error)\b/i.test(
+    errMsg
+  );
+
+const ensureNetworkRecoveryListener = () => {
+  if (networkRecoveryListenerAttached) return;
+  networkRecoveryListenerAttached = true;
+  try {
+    void Network.getNetworkStateAsync()
+      .then((state) => {
+        isNetworkAvailable =
+          state.isConnected !== false && state.isInternetReachable !== false;
+      })
+      .catch(() => {});
+
+    Network.addNetworkStateListener((state) => {
+      const online =
+        state.isConnected !== false && state.isInternetReachable !== false;
+      const cameBackOnline = !isNetworkAvailable && online;
+      isNetworkAvailable = online;
+
+      if (
+        (cameBackOnline || online) &&
+        waitingForNetworkReconnect &&
+        globalCurrentTrack &&
+        globalCurrentTrackId
+      ) {
+        waitingForNetworkReconnect = false;
+        const resumeAt =
+          targetSeekPosition ??
+          (lastValidPlaybackSec > 0
+            ? lastValidPlaybackSec
+            : globalStatus.currentTime || 0);
+        const trackToResume = globalCurrentTrack;
+        destroyActivePlayer(false);
+        void playTrackInternal(trackToResume, resumeAt);
+      }
+    });
+  } catch (_) {}
+};
+ensureNetworkRecoveryListener();
+
+const tryRefreshStreamUrlAndResume = async (
+  trackId: string,
+  loadToken: number,
+  resumeAt: number
+): Promise<boolean> => {
+  if (
+    !trackId ||
+    !isMongoChapterId(trackId) ||
+    isRefreshingStreamUrl ||
+    urlRefreshedToken === loadToken
+  ) {
+    return false;
+  }
+  isRefreshingStreamUrl = true;
+  urlRefreshedToken = loadToken;
+  try {
+    const res = await api.get(`/chapter/${trackId}/stream`, { timeout: 5000 });
+    const freshUrl = String(res?.data?.streamUrl || "").trim();
+    const freshDuration = Number(res?.data?.duration) || 0;
+    if (!freshUrl || loadToken !== currentLoadToken || !globalCurrentTrack) {
+      return false;
+    }
+    const updatedTrack: IChapter = {
+      ...globalCurrentTrack,
+      streamUrl: freshUrl,
+      ...(freshDuration > 0 && !globalDurationFallbackSec
+        ? { duration: freshDuration }
+        : {}),
+    } as IChapter;
+    globalCurrentTrack = updatedTrack;
+    destroyActivePlayer(false);
+    await playTrackInternal(updatedTrack, resumeAt);
+    return true;
+  } catch (_) {
+    return false;
+  } finally {
+    isRefreshingStreamUrl = false;
+  }
+};
+
 const updateGlobalStatus = (patch: Partial<AudioStatus>, forceNotify = false) => {
   const prev = globalStatus;
   globalStatus = { ...globalStatus, ...patch };
@@ -597,17 +684,6 @@ const handleNativeStatus = (
       chapter_id: trackId,
       duration_sec: Math.round(rawDurSec || 0),
     });
-    const finishedTrack = globalCurrentTrack;
-    if (finishedTrack && globalStatus.protocol === "range-chunk" && !globalStatus.isCached) {
-      const finishedUrl = resolveBestStreamUrl(finishedTrack);
-      if (finishedUrl) {
-        void AudioCacheManager.cacheTrackInBackground(trackId, finishedUrl).then(() => {
-          if (globalCurrentTrackId === trackId) {
-            updateGlobalStatus({ isCached: true }, true);
-          }
-        });
-      }
-    }
     updateGlobalStatus(
       {
         isLoaded: true,
@@ -631,26 +707,78 @@ const handleNativeStatus = (
   if (nativeErr) {
     stopReadinessWatchdog();
     const errMsg = typeof nativeErr === "string" ? nativeErr : nativeErr?.message || "Playback error";
-    // Self-heal: if a cached file failed and we have an HTTP remoteUrl, evict cache & stream remote once
-    if (
-      globalStatus.isCached &&
-      globalActiveMediaUrl.startsWith("http") &&
-      fallbackRetriedToken !== loadToken &&
-      globalCurrentTrack
-    ) {
-      fallbackRetriedToken = loadToken;
-      const resumeAt = targetSeekPosition ?? (rawPosSec > 0 ? rawPosSec : globalStatus.currentTime);
-      void AudioCacheManager.evictTrack(trackId).then(() => {
-        if (loadToken === currentLoadToken && globalCurrentTrack) {
-          destroyActivePlayer(false);
-          void playTrackInternal(
-            { ...globalCurrentTrack, media: globalActiveMediaUrl } as IChapter,
-            resumeAt
-          );
-        }
-      });
+    const isRemoteStream =
+      !globalStatus.isCached &&
+      globalStatus.protocol !== "local" &&
+      globalActiveMediaUrl.startsWith("http");
+    const resumeAt =
+      targetSeekPosition ??
+      (rawPosSec > 0 ? rawPosSec : lastValidPlaybackSec > 0 ? lastValidPlaybackSec : globalStatus.currentTime);
+
+    // 1. Offline drop mid-stream: hold intent and auto-resume once connectivity returns
+    if (isRemoteStream && !isNetworkAvailable) {
+      waitingForNetworkReconnect = true;
+      updateGlobalStatus(
+        {
+          playing: false,
+          isBuffering: true,
+          isSeeking: false,
+          error: "Connection lost. Will resume automatically when back online.",
+        },
+        true
+      );
       return;
     }
+
+    // 2. Expired 6h signed CDN URL / HTTP 403 / stream error: refresh URL once via /stream and resume
+    if (
+      isRemoteStream &&
+      urlRefreshedToken !== loadToken &&
+      isLikelyExpiredOrHttpStreamError(errMsg) &&
+      isMongoChapterId(trackId)
+    ) {
+      updateGlobalStatus(
+        { isBuffering: true, isSeeking: false, error: null },
+        true
+      );
+      void tryRefreshStreamUrlAndResume(trackId, loadToken, resumeAt).then(
+        async (refreshed) => {
+          if (refreshed || loadToken !== currentLoadToken) return;
+          const net = await Network.getNetworkStateAsync().catch(() => null);
+          const onlineNow =
+            net ? net.isConnected !== false && net.isInternetReachable !== false : isNetworkAvailable;
+          isNetworkAvailable = onlineNow;
+          if (!onlineNow) {
+            waitingForNetworkReconnect = true;
+            updateGlobalStatus(
+              {
+                playing: false,
+                isBuffering: true,
+                isSeeking: false,
+                error: "Connection lost. Will resume automatically when back online.",
+              },
+              true
+            );
+            return;
+          }
+          globalPlayIntent = false;
+          pendingInitialSeekSec = 0;
+          targetSeekPosition = null;
+          recordCrashlyticsError(new Error(errMsg), `playbackStatus:${trackId}`);
+          updateGlobalStatus(
+            {
+              playing: false,
+              isBuffering: false,
+              isSeeking: false,
+              error: errMsg,
+            },
+            true
+          );
+        }
+      );
+      return;
+    }
+
     globalPlayIntent = false;
     pendingInitialSeekSec = 0;
     targetSeekPosition = null;
@@ -789,35 +917,12 @@ const handleNativeStatus = (
   const bufferedAhead = Math.max(0, knownEndSec - resolvedTime);
 
   if (nativePlaying) {
+    waitingForNetworkReconnect = false;
     persistPlaybackProgress();
   }
 
-  // Schedule background disk caching 4s after smooth playback starts so Continue Reading
-  // and subsequent seeks play instantaneously from local disk without competing with startup.
-  if (
-    nativePlaying &&
-    isLoadedBool &&
-    !effectiveBuffering &&
-    !globalStatus.isCached &&
-    globalStatus.protocol === "range-chunk" &&
-    backgroundCacheScheduledToken !== loadToken &&
-    !backgroundCacheTimer &&
-    globalCurrentTrack
-  ) {
-    backgroundCacheScheduledToken = loadToken;
-    const urlToCache = resolveBestStreamUrl(globalCurrentTrack);
-    if (urlToCache && urlToCache.startsWith("http")) {
-      backgroundCacheTimer = setTimeout(() => {
-        backgroundCacheTimer = null;
-        if (loadToken !== currentLoadToken || globalCurrentTrackId !== trackId) return;
-        void AudioCacheManager.cacheTrackInBackground(trackId, urlToCache).then((ok) => {
-          if (ok && loadToken === currentLoadToken && globalCurrentTrackId === trackId) {
-            updateGlobalStatus({ isCached: true }, true);
-          }
-        });
-      }, 4000);
-    }
-  }
+  // ExoPlayer's native 120MB SimpleCache handles streaming/seek caching directly
+  // without running a competing JS full-file download or duplicating 120MB on disk.
 
   if (
     isLoadedBool &&
@@ -883,31 +988,24 @@ const attachStatusListener = (player: AudioPlayer, trackId: string, loadToken: n
     const elapsed = Date.now() - startedAt;
     if (!globalStatus.isLoaded && elapsed > maxStallMs) {
       stopReadinessWatchdog();
-      // Self-heal stalled cached file if a remote HTTP stream is available
-      if (
-        isLocal &&
-        globalActiveMediaUrl.startsWith("http") &&
-        fallbackRetriedToken !== loadToken &&
-        globalCurrentTrack
-      ) {
-        fallbackRetriedToken = loadToken;
-        const resumeAt = targetSeekPosition ?? pendingInitialSeekSec ?? globalStatus.currentTime;
-        void AudioCacheManager.evictTrack(trackId).then(() => {
-          if (loadToken === currentLoadToken && globalCurrentTrack) {
-            destroyActivePlayer(false);
-            void playTrackInternal(
-              { ...globalCurrentTrack, media: globalActiveMediaUrl } as IChapter,
-              resumeAt
-            );
-          }
-        });
+      if (!isLocal && !isNetworkAvailable) {
+        waitingForNetworkReconnect = true;
+        updateGlobalStatus(
+          {
+            isLoaded: false,
+            playing: false,
+            isBuffering: true,
+            error: "Connection lost. Will resume automatically when back online.",
+          },
+          true
+        );
         return;
       }
       globalPlayIntent = false;
       pendingInitialSeekSec = 0;
       targetSeekPosition = null;
       const errMsg = isLocal
-        ? "Unable to load cached audio. Tap to retry."
+        ? "Unable to load downloaded audio. Tap to retry."
         : "Audio stream timed out. Tap to retry.";
       recordCrashlyticsError(new Error(errMsg), `watchdogTimeout:${trackId}`);
       updateGlobalStatus(
@@ -972,15 +1070,11 @@ const playTrackInternal = async (track: IChapter, initialPositionSec = 0) => {
     return;
   }
 
-  if (backgroundCacheTimer) {
-    clearTimeout(backgroundCacheTimer);
-    backgroundCacheTimer = null;
-  }
   if (seekDebounceTimer) {
     clearTimeout(seekDebounceTimer);
     seekDebounceTimer = null;
   }
-  void AudioCacheManager.cancelAllBackgroundDownloads(trackId);
+  waitingForNetworkReconnect = false;
 
   if (!remoteUrl) {
     destroyActivePlayer(true);
@@ -1059,7 +1153,7 @@ const playTrackInternal = async (track: IChapter, initialPositionSec = 0) => {
     true
   );
 
-  // Instant 0ms synchronous download check -> async cache check -> direct stream
+  // Instant 0ms synchronous download check -> direct stream (ExoPlayer SimpleCache handles caching natively)
   let playbackUri = remoteUrl;
   let isCached = protocol === "local";
   if (protocol !== "local") {
@@ -1067,14 +1161,6 @@ const playTrackInternal = async (track: IChapter, initialPositionSec = 0) => {
     if (syncDl?.localUri) {
       playbackUri = syncDl.localUri;
       isCached = true;
-    } else {
-      try {
-        const cacheRes = await AudioCacheManager.getCachedTrackUri(trackId, remoteUrl);
-        if (cacheRes?.uri) {
-          playbackUri = cacheRes.uri;
-          isCached = true;
-        }
-      } catch (_) {}
     }
   }
 
@@ -1122,7 +1208,8 @@ const startSeekWatchdog = (player: AudioPlayer, trackId: string, loadToken: numb
       }
     } catch (_) {}
 
-    // Post-load buffering stall recovery: never stay stuck in "Loading" forever.
+    // Post-load buffering stall recovery: auto-resume on network reconnect when offline,
+    // otherwise retry once (or refresh signed URL) without failing prematurely on a drop.
     if (
       globalPlayIntent &&
       globalStatus.isBuffering &&
@@ -1130,11 +1217,56 @@ const startSeekWatchdog = (player: AudioPlayer, trackId: string, loadToken: numb
       Date.now() - bufferingStartedAt > 8500
     ) {
       stopReadinessWatchdog();
+      const isRemoteStream =
+        !globalStatus.isCached && globalStatus.protocol !== "local";
+      const resumeAt = targetSeekPosition ?? globalStatus.currentTime ?? 0;
+
+      if (isRemoteStream && !isNetworkAvailable) {
+        waitingForNetworkReconnect = true;
+        updateGlobalStatus(
+          {
+            playing: false,
+            isBuffering: true,
+            isSeeking: false,
+            error: "Connection lost. Will resume automatically when back online.",
+          },
+          true
+        );
+        return;
+      }
+
       if (stallRetriedToken !== loadToken && globalCurrentTrack) {
         stallRetriedToken = loadToken;
-        const resumeAt = targetSeekPosition ?? globalStatus.currentTime ?? 0;
-        destroyActivePlayer(false);
-        void playTrackInternal(globalCurrentTrack, resumeAt);
+        void Network.getNetworkStateAsync()
+          .then((net) => {
+            if (loadToken !== currentLoadToken) return;
+            const onlineNow =
+              net.isConnected !== false && net.isInternetReachable !== false;
+            isNetworkAvailable = onlineNow;
+            if (!onlineNow && isRemoteStream) {
+              waitingForNetworkReconnect = true;
+              updateGlobalStatus(
+                {
+                  playing: false,
+                  isBuffering: true,
+                  isSeeking: false,
+                  error: "Connection lost. Will resume automatically when back online.",
+                },
+                true
+              );
+              return;
+            }
+            if (globalCurrentTrack) {
+              destroyActivePlayer(false);
+              void playTrackInternal(globalCurrentTrack, resumeAt);
+            }
+          })
+          .catch(() => {
+            if (loadToken === currentLoadToken && globalCurrentTrack) {
+              destroyActivePlayer(false);
+              void playTrackInternal(globalCurrentTrack, resumeAt);
+            }
+          });
       } else {
         globalPlayIntent = false;
         pendingInitialSeekSec = 0;
@@ -1195,9 +1327,6 @@ const seekToInternal = (seconds: number) => {
   if (typeof seconds !== "number" || isNaN(seconds) || !globalPlayer) return;
   const maxDur = globalStatus.duration > 0 ? globalStatus.duration : Number.MAX_SAFE_INTEGER;
   const clamped = Math.max(0, Math.min(seconds, maxDur));
-
-  // Cancel any competing background download so seek Range requests get full bandwidth.
-  void AudioCacheManager.cancelAllBackgroundDownloads();
 
   const mySeekSeq = ++activeSeekSeq;
   targetSeekPosition = clamped;
@@ -1314,15 +1443,11 @@ const removeAllTracksInternal = () => {
   seekLockUntil = 0;
   playIntentLockUntil = 0;
   resumeSeekPending = false;
+  waitingForNetworkReconnect = false;
   if (seekDebounceTimer) {
     clearTimeout(seekDebounceTimer);
     seekDebounceTimer = null;
   }
-  if (backgroundCacheTimer) {
-    clearTimeout(backgroundCacheTimer);
-    backgroundCacheTimer = null;
-  }
-  void AudioCacheManager.cancelAllBackgroundDownloads();
   globalPlayIntent = false;
   destroyActivePlayer(true);
   globalCurrentTrack = null;
@@ -1438,6 +1563,7 @@ export const useGlobalAudioActions = () => {
   const playTrack = useCallback((t: IChapter, sec?: number) => playTrackInternal(t, sec), []);
   const togglePlay = useCallback(() => togglePlayInternal(), []);
   const pause = useCallback(() => {
+    waitingForNetworkReconnect = false;
     globalPlayIntent = false;
     playIntentLockUntil = Date.now() + 600;
     globalPlayer?.pause();
@@ -1449,11 +1575,10 @@ export const useGlobalAudioActions = () => {
   const setPlaybackRate = useCallback((rate: number) => setPlaybackRateInternal(rate), []);
   const setVolume = useCallback((vol: number) => setVolumeDirect(vol), []);
   const removeAllTracks = useCallback(() => removeAllTracksInternal(), []);
-  const preloadTrack = useCallback(
-    (track: IChapter) =>
-      AudioCacheManager.warmTrackMetadata(getTrackId(track), resolveBestStreamUrl(track)),
-    []
-  );
+  const preloadTrack = useCallback((_track: IChapter) => {
+    // No-op: ExoPlayer's native 120MB SimpleCache handles streaming/seek caching
+    // without triggering competing JS full-file downloads.
+  }, []);
   const updateTrackMetadata = useCallback(
     (track: Partial<IChapter>) => updateCurrentTrackMetadata(track),
     []

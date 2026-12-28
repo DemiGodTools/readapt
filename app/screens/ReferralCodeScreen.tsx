@@ -45,9 +45,11 @@ import Animated, {
 } from "react-native-reanimated";
 import { RouteProp, useNavigation, useRoute } from "@react-navigation/native";
 import { RootStackParamList } from "../../components/nav/MainNavigation";
-import { api } from "../../lib/api";
+import axios from "axios";
+import { api, publicApi } from "../../lib/api";
 import { useToast } from "../../hooks/useToast";
 import { useUser } from "../../hooks/useUser";
+import { useNetworkStatus } from "../../hooks/useNetwork";
 
 const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get("window");
 
@@ -65,6 +67,40 @@ const BG_CARD = "#130E20";
 const BORDER_TEAL = "rgba(0, 210, 180, 0.25)";
 const TEXT_ON_TEAL = "#041614";
 const ERROR_RED = "#EF4444";
+
+const REFERRAL_VERIFY_TIMEOUT_MS = 4500;
+const REFERRAL_APPLY_TIMEOUT_MS = 8000;
+const VERIFY_CACHE_MAX = 50;
+const VERIFY_CACHE_TTL_MS = 5 * 60 * 1000;
+
+type ReferrerInfo = {
+  name: string;
+  userId: string;
+  image?: string | null;
+};
+
+const referralVerifyCache = new Map<
+  string,
+  { referrer: ReferrerInfo | null; ts: number }
+>();
+
+const getCachedVerifiedCode = (code: string) => {
+  const entry = referralVerifyCache.get(code);
+  if (!entry) return null;
+  if (Date.now() - entry.ts > VERIFY_CACHE_TTL_MS) {
+    referralVerifyCache.delete(code);
+    return null;
+  }
+  return entry;
+};
+
+const setCachedVerifiedCode = (code: string, referrer: ReferrerInfo | null) => {
+  if (referralVerifyCache.size >= VERIFY_CACHE_MAX) {
+    const oldestKey = referralVerifyCache.keys().next().value;
+    if (oldestKey !== undefined) referralVerifyCache.delete(oldestKey);
+  }
+  referralVerifyCache.set(code, { referrer, ts: Date.now() });
+};
 
 /* --------------------------------------------------------------------------
  * Glitch-Free Radial Burst Confetti (Single Timeline, Native Driver 60fps)
@@ -778,8 +814,9 @@ export default function ReferralCodeScreen() {
   const insets = useSafeAreaInsets();
   const navigation = useNavigation<any>();
   const route = useRoute<ScreenRouteProp>();
-  const { reload } = useUser();
+  const { updateUser } = useUser() as any;
   const { showToast } = useToast();
+  const { isConnected } = useNetworkStatus();
 
   const isTestMode = Boolean(route.params?.isTestMode);
   const isModal = Boolean(route.params?.isModal);
@@ -792,20 +829,82 @@ export default function ReferralCodeScreen() {
   const [inputError, setInputError] = useState<string | null>(null);
   const [showConfirmSheet, setShowConfirmSheet] = useState(false);
   const [showConfetti, setShowConfetti] = useState(false);
+  const [keyboardHeight, setKeyboardHeight] = useState(0);
   const [burstOrigin, setBurstOrigin] = useState({
     x: SCREEN_WIDTH / 2,
     y: SCREEN_HEIGHT * 0.34,
   });
-  const [referrerInfo, setReferrerInfo] = useState<{
-    name: string;
-    userId: string;
-    image?: string | null;
-  } | null>(null);
+  const [referrerInfo, setReferrerInfo] = useState<ReferrerInfo | null>(null);
 
+  const isMountedRef = useRef(true);
+  const verifyReqIdRef = useRef(0);
+  const verifyAbortRef = useRef<AbortController | null>(null);
+  const warmupAbortRef = useRef<AbortController | null>(null);
+  const scrollViewRef = useRef<ScrollView>(null);
   const badgeAnchorRef = useRef<View>(null);
   const fadeAnim = useRef(new RNAnimated.Value(1)).current;
   const shakeAnim = useRef(new RNAnimated.Value(0)).current;
   const errorFlashAnim = useRef(new RNAnimated.Value(0)).current;
+
+  // Mount/unmount cleanup & Android keyboard height tracking (Gboard first-tap fix)
+  useEffect(() => {
+    isMountedRef.current = true;
+
+    const showSub =
+      Platform.OS === "android"
+        ? Keyboard.addListener("keyboardDidShow", (e) => {
+            if (isMountedRef.current) {
+              setKeyboardHeight(e.endCoordinates?.height || 0);
+            }
+          })
+        : null;
+    const hideSub =
+      Platform.OS === "android"
+        ? Keyboard.addListener("keyboardDidHide", () => {
+            if (isMountedRef.current) {
+              setKeyboardHeight(0);
+            }
+          })
+        : null;
+
+    return () => {
+      isMountedRef.current = false;
+      verifyReqIdRef.current += 1;
+      verifyAbortRef.current?.abort();
+      verifyAbortRef.current = null;
+      warmupAbortRef.current?.abort();
+      warmupAbortRef.current = null;
+      showSub?.remove();
+      hideSub?.remove();
+    };
+  }, []);
+
+  // Silent Lambda + MongoDB warmup on screen mount (hides cold starts)
+  useEffect(() => {
+    if (isTestMode || !isConnected) return;
+    const controller = new AbortController();
+    warmupAbortRef.current = controller;
+
+    publicApi
+      .get("/user/referral/verify?warmup=1", {
+        timeout: 6000,
+        signal: controller.signal,
+        headers: { "x-skip-retry": "1" },
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (warmupAbortRef.current === controller) {
+          warmupAbortRef.current = null;
+        }
+      });
+
+    return () => {
+      controller.abort();
+      if (warmupAbortRef.current === controller) {
+        warmupAbortRef.current = null;
+      }
+    };
+  }, [isTestMode, isConnected]);
 
   const measureBadgeOrigin = useCallback(() => {
     badgeAnchorRef.current?.measureInWindow((x, y, width, height) => {
@@ -904,49 +1003,108 @@ export default function ReferralCodeScreen() {
       cleanCode.length > 15 ||
       !/^[A-Z0-9_-]+$/.test(cleanCode)
     ) {
-      triggerWarningShake("Code must be 6-12 alphanumeric characters.");
-      showToast({ title: "Code must be 6-12 alphanumeric characters." });
+      triggerWarningShake("Code must be 5-15 alphanumeric characters.");
+      showToast({ title: "Code must be 5-15 alphanumeric characters." });
       return;
     }
 
     Keyboard.dismiss();
     setInputError(null);
+
+    if (isTestMode) {
+      setLoading(true);
+      await new Promise((resolve) => setTimeout(resolve, 180));
+      if (!isMountedRef.current) return;
+      setVerifiedCode(cleanCode);
+      setReferrerInfo({
+        name: "Alex Reader",
+        userId: "alexreader",
+      });
+      setLoading(false);
+      transitionToSuccess();
+      return;
+    }
+
+    // Instant 0ms hit from bounded in-memory cache
+    const cached = getCachedVerifiedCode(cleanCode);
+    if (cached) {
+      setVerifiedCode(cleanCode);
+      setReferrerInfo(cached.referrer);
+      transitionToSuccess();
+      return;
+    }
+
+    if (!isConnected) {
+      const msg = "Offline — please check your connection.";
+      triggerWarningShake(msg);
+      showToast({ title: msg });
+      return;
+    }
+
+    // Abort any previous in-flight verify call
+    verifyAbortRef.current?.abort();
+    const controller = new AbortController();
+    verifyAbortRef.current = controller;
+    const reqId = ++verifyReqIdRef.current;
+
+    let timedOut = false;
+    const safetyTimer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, REFERRAL_VERIFY_TIMEOUT_MS);
+
     setLoading(true);
 
     try {
-      if (isTestMode) {
-        await new Promise((resolve) => setTimeout(resolve, 220));
-        setVerifiedCode(cleanCode);
-        setReferrerInfo({
-          name: "Alex Reader",
-          userId: "alexreader",
-        });
-        transitionToSuccess();
-        return;
-      }
+      // Phase 1: Unauthenticated fast GET (skips SecureStore & Edge JWT middleware)
+      const verifyRes = await publicApi.get(
+        `/user/referral/verify?code=${encodeURIComponent(cleanCode)}`,
+        {
+          timeout: REFERRAL_VERIFY_TIMEOUT_MS,
+          signal: controller.signal,
+          headers: { "x-skip-retry": "1" },
+        }
+      );
 
-      // Phase 1: Verify only — do NOT persist yet until user confirms with "Get Started"
-      const verifyRes = await api.post("/referral/verify", {
-        code: cleanCode,
-        isTestMode: false,
-      });
+      if (reqId !== verifyReqIdRef.current || !isMountedRef.current) return;
 
       if (!verifyRes.data?.valid) {
         throw new Error(verifyRes.data?.message || "Invalid referral code.");
       }
 
+      const referrer = verifyRes.data?.referrer || null;
+      setCachedVerifiedCode(cleanCode, referrer);
       setVerifiedCode(cleanCode);
-      setReferrerInfo(verifyRes.data?.referrer || null);
+      setReferrerInfo(referrer);
       transitionToSuccess();
     } catch (err: any) {
+      if (reqId !== verifyReqIdRef.current || !isMountedRef.current) return;
+
+      const isCanceled =
+        !timedOut &&
+        (axios.isCancel(err) ||
+          err?.name === "AbortError" ||
+          err?.name === "CanceledError" ||
+          err?.code === "ERR_CANCELED" ||
+          err?.message === "canceled");
+      if (isCanceled) return;
+
       const msg =
-        err.response?.data?.message ||
-        err.message ||
-        "Could not verify code. Please try again.";
+        timedOut || err?.code === "ECONNABORTED"
+          ? "Verification timed out — please try again."
+          : err?.response?.data?.message ||
+            err?.message ||
+            "Could not verify code. Please try again.";
       triggerWarningShake(msg);
       showToast({ title: msg });
     } finally {
-      setLoading(false);
+      clearTimeout(safetyTimer);
+      if (verifyAbortRef.current === controller) {
+        verifyAbortRef.current = null;
+      }
+      if (reqId === verifyReqIdRef.current && isMountedRef.current) {
+        setLoading(false);
+      }
     }
   };
 
@@ -1015,16 +1173,22 @@ export default function ReferralCodeScreen() {
     // Phase 2: Commit referral to backend only when user confirms with "Get Started"
     setIsApplying(true);
     try {
-      const applyRes = await api.post("/referral/apply", {
-        code: codeToCommit,
-        isTestMode: false,
-      });
+      const applyRes = await api.post(
+        "/referral/apply",
+        {
+          code: codeToCommit,
+          isTestMode: false,
+        },
+        { timeout: REFERRAL_APPLY_TIMEOUT_MS }
+      );
+
+      if (!isMountedRef.current) return;
 
       if (!applyRes.data?.success) {
         throw new Error(applyRes.data?.message || "Could not apply code.");
       }
 
-      reload?.().catch(() => {});
+      updateUser?.({ hasRedeemedReferral: true });
 
       if (isModal) {
         navigation.goBack();
@@ -1032,13 +1196,18 @@ export default function ReferralCodeScreen() {
         navigation.replace("ProfileCreation");
       }
     } catch (err: any) {
+      if (!isMountedRef.current) return;
       const msg =
-        err.response?.data?.message ||
-        err.message ||
-        "Could not apply referral code. Please try again.";
+        err?.code === "ECONNABORTED"
+          ? "Request timed out — please try again."
+          : err?.response?.data?.message ||
+            err?.message ||
+            "Could not apply referral code. Please try again.";
       showToast({ title: msg });
     } finally {
-      setIsApplying(false);
+      if (isMountedRef.current) {
+        setIsApplying(false);
+      }
     }
   };
 
@@ -1064,14 +1233,21 @@ export default function ReferralCodeScreen() {
       />
 
       <KeyboardAvoidingView
-        enabled={step === "INPUT"}
-        behavior={Platform.OS === "ios" ? "padding" : "height"}
+        enabled={step === "INPUT" && Platform.OS === "ios"}
+        behavior={Platform.OS === "ios" ? "padding" : undefined}
         style={styles.flex}
       >
         <ScrollView
+          ref={scrollViewRef}
           contentContainerStyle={[
             styles.scrollContent,
-            { paddingTop: insets.top + 16, paddingBottom: insets.bottom + 24 },
+            {
+              paddingTop: insets.top + 16,
+              paddingBottom:
+                Platform.OS === "android" && keyboardHeight > 0
+                  ? keyboardHeight + 24
+                  : insets.bottom + 24,
+            },
           ]}
           keyboardShouldPersistTaps="handled"
           showsVerticalScrollIndicator={false}
@@ -1132,7 +1308,14 @@ export default function ReferralCodeScreen() {
           {/* Animated Main Content */}
           <RNAnimated.View
             collapsable={false}
-            style={[styles.contentWrap, { opacity: fadeAnim }]}
+            style={[
+              styles.contentWrap,
+              Platform.OS === "android" && keyboardHeight > 0 && {
+                justifyContent: "flex-start",
+                paddingTop: 4,
+              },
+              { opacity: fadeAnim },
+            ]}
           >
             {step === "INPUT" ? (
               /* State 1: Got a Referral Code? */
@@ -1163,9 +1346,16 @@ export default function ReferralCodeScreen() {
                     <TagIcon size={20} color={inputError ? ERROR_RED : TEAL} />
                     <TextInput
                       style={styles.textInput}
-                      placeholder="Enter 6-12 character code"
+                      placeholder="Enter 5-15 character code"
                       placeholderTextColor="#64748B"
                       value={code}
+                      onFocus={() => {
+                        if (Platform.OS === "android") {
+                          setTimeout(() => {
+                            scrollViewRef.current?.scrollTo({ y: 120, animated: true });
+                          }, 80);
+                        }
+                      }}
                       onChangeText={(val) => {
                         if (inputError) setInputError(null);
                         setCode(val.toUpperCase());
