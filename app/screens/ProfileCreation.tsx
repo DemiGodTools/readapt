@@ -88,8 +88,8 @@ type Visibility = "Public" | "Private";
 
 const TOTAL_STEPS = 6;
 const NAME_MAX_LENGTH = 40;
-const USERNAME_CHECK_TIMEOUT_MS = 4500;
-const USERNAME_CACHE_TTL_MS = 60_000;
+const USERNAME_CHECK_TIMEOUT_MS = 8000;
+const USERNAME_CACHE_TTL_MS = 180_000;
 const USERNAME_CACHE_MAX = 60;
 const RESERVED_USERNAMES = new Set([
   "admin",
@@ -1155,62 +1155,83 @@ const ProfileCreation = () => {
       debounceTimerRef.current = setTimeout(async () => {
         if (reqId !== checkReqIdRef.current || !isMountedRef.current) return;
 
-        const controller = new AbortController();
-        abortControllerRef.current = controller;
+        const runFetch = async (attempt: number): Promise<void> => {
+          const controller = new AbortController();
+          abortControllerRef.current = controller;
 
-        let timedOut = false;
-        const safetyTimer = setTimeout(() => {
-          timedOut = true;
-          controller.abort();
-        }, USERNAME_CHECK_TIMEOUT_MS);
+          let timedOut = false;
+          const safetyTimer = setTimeout(() => {
+            timedOut = true;
+            controller.abort();
+          }, USERNAME_CHECK_TIMEOUT_MS);
+
+          try {
+            const res = await api.get(
+              `/check-username?username=${encodeURIComponent(trimmed)}`,
+              {
+                signal: controller.signal,
+                timeout: USERNAME_CHECK_TIMEOUT_MS,
+                headers: { "x-skip-retry": "1" },
+              }
+            );
+
+            if (reqId !== checkReqIdRef.current || !isMountedRef.current) return;
+
+            const isAvail = Boolean(res.data?.available);
+            const msg =
+              res.data?.message ||
+              (isAvail ? "Username is available!" : "Username is already taken");
+
+            setCachedUsernameResult(trimmed, isAvail, msg);
+            setIsUsernameAvailable(isAvail);
+            setUsernameFeedback(msg);
+          } catch (err: any) {
+            if (reqId !== checkReqIdRef.current || !isMountedRef.current) return;
+
+            const isCanceled =
+              !timedOut &&
+              (axios.isCancel(err) ||
+                err?.name === "AbortError" ||
+                err?.name === "CanceledError" ||
+                err?.code === "ERR_CANCELED" ||
+                err?.message === "canceled");
+
+            if (isCanceled) return;
+
+            const status = err?.response?.status;
+            const isTransient =
+              timedOut ||
+              err?.code === "ECONNABORTED" ||
+              !status ||
+              (status >= 500 && status < 600);
+
+            // Auto-retry once silently (survives Vercel cold starts without getting stuck)
+            if (attempt === 0 && isTransient && reqId === checkReqIdRef.current) {
+              clearTimeout(safetyTimer);
+              await new Promise((r) => setTimeout(r, 400));
+              if (reqId !== checkReqIdRef.current || !isMountedRef.current) return;
+              return runFetch(1);
+            }
+
+            setIsUsernameAvailable(null);
+            setUsernameFeedback(
+              status === 429
+                ? "Too many checks — tap to retry"
+                : timedOut || err?.code === "ECONNABORTED"
+                  ? "Verification timed out — tap to retry"
+                  : "Could not verify — tap to retry"
+            );
+          } finally {
+            clearTimeout(safetyTimer);
+            if (abortControllerRef.current === controller) {
+              abortControllerRef.current = null;
+            }
+          }
+        };
 
         try {
-          const res = await api.get(
-            `/check-username?username=${encodeURIComponent(trimmed)}`,
-            {
-              signal: controller.signal,
-              timeout: USERNAME_CHECK_TIMEOUT_MS,
-              headers: { "x-skip-retry": "1" },
-            }
-          );
-
-          if (reqId !== checkReqIdRef.current || !isMountedRef.current) return;
-
-          const isAvail = Boolean(res.data?.available);
-          const msg =
-            res.data?.message ||
-            (isAvail ? "Username is available!" : "Username is already taken");
-
-          setCachedUsernameResult(trimmed, isAvail, msg);
-          setIsUsernameAvailable(isAvail);
-          setUsernameFeedback(msg);
-        } catch (err: any) {
-          if (reqId !== checkReqIdRef.current || !isMountedRef.current) return;
-
-          const isCanceled =
-            !timedOut &&
-            (axios.isCancel(err) ||
-              err?.name === "AbortError" ||
-              err?.name === "CanceledError" ||
-              err?.code === "ERR_CANCELED" ||
-              err?.message === "canceled");
-
-          if (isCanceled) return;
-
-          const status = err?.response?.status;
-          setIsUsernameAvailable(null);
-          setUsernameFeedback(
-            status === 429
-              ? "Too many checks — please wait a moment"
-              : timedOut || err?.code === "ECONNABORTED"
-                ? "Verification timed out — please try again"
-                : "Could not verify username right now"
-          );
+          await runFetch(0);
         } finally {
-          clearTimeout(safetyTimer);
-          if (abortControllerRef.current === controller) {
-            abortControllerRef.current = null;
-          }
           if (reqId === checkReqIdRef.current && isMountedRef.current) {
             setIsCheckingUsername(false);
           }
@@ -1883,15 +1904,26 @@ const ProfileCreation = () => {
 
       {usernameFeedback ? (
         <View style={styles.feedbackRow}>
-          <Text
-            style={[
-              styles.feedbackText,
-              isUsernameAvailable === true && { color: THEME.tealPrimary },
-              isUsernameAvailable === false && { color: THEME.errorColor },
-            ]}
-          >
-            {usernameFeedback}
-          </Text>
+          {usernameFeedback.includes("tap to retry") && !isCheckingUsername ? (
+            <TouchableOpacity
+              activeOpacity={0.7}
+              onPress={() => checkUsernameAvailability(username)}
+            >
+              <Text style={[styles.feedbackText, { color: THEME.tealPrimary, textDecorationLine: "underline" }]}>
+                {usernameFeedback}
+              </Text>
+            </TouchableOpacity>
+          ) : (
+            <Text
+              style={[
+                styles.feedbackText,
+                isUsernameAvailable === true && { color: THEME.tealPrimary },
+                isUsernameAvailable === false && { color: THEME.errorColor },
+              ]}
+            >
+              {usernameFeedback}
+            </Text>
+          )}
         </View>
       ) : null}
 
