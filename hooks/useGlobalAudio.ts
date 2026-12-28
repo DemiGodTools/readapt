@@ -1040,7 +1040,7 @@ const playTrackInternal = async (track: IChapter, initialPositionSec = 0) => {
       : 0;
 
   const isStuckBuffering =
-    globalStatus.isBuffering && bufferingStartedAt > 0 && Date.now() - bufferingStartedAt > 3000;
+    globalStatus.isBuffering && bufferingStartedAt > 0 && Date.now() - bufferingStartedAt > 12000;
 
   // Already loaded cleanly on our single native player -> resume/seek directly
   if (
@@ -1332,7 +1332,7 @@ const seekToInternal = (seconds: number) => {
   targetSeekPosition = clamped;
   targetSeekTimestamp = Date.now();
   resumeSeekPending = false;
-  seekLockUntil = Date.now() + 600;
+  seekLockUntil = Date.now() + 450;
   playIntentLockUntil = Date.now() + 800;
   if (clamped > maxLoadedSec) maxLoadedSec = clamped;
 
@@ -1407,7 +1407,7 @@ const seekToInternal = (seconds: number) => {
   seekDebounceTimer = setTimeout(() => {
     seekDebounceTimer = null;
     executeNativeSeek();
-  }, 45);
+  }, 30);
 };
 
 const setPlaybackRateInternal = (rate: number) => {

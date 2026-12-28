@@ -28,10 +28,10 @@ index 03e6de2..a9aee8b 100644
  
      @Override
 diff --git a/node_modules/react-native-pdf/android/src/main/java/org/wonday/pdf/PdfView.java b/node_modules/react-native-pdf/android/src/main/java/org/wonday/pdf/PdfView.java
-index e9a1d16..d24508f 100644
+index e9a1d16..42e488d 100644
 --- a/node_modules/react-native-pdf/android/src/main/java/org/wonday/pdf/PdfView.java
 +++ b/node_modules/react-native-pdf/android/src/main/java/org/wonday/pdf/PdfView.java
-@@ -9,63 +9,93 @@
+@@ -9,63 +9,91 @@
  package org.wonday.pdf;
  
  import java.io.File;
@@ -54,8 +54,6 @@ index e9a1d16..d24508f 100644
 +import java.util.Locale;
 +import java.util.Map;
 +import java.util.Set;
-+import java.util.concurrent.ExecutorService;
-+import java.util.concurrent.Executors;
 +import java.util.concurrent.TimeUnit;
 +import java.util.concurrent.atomic.AtomicBoolean;
 +import java.util.concurrent.atomic.AtomicInteger;
@@ -159,7 +157,7 @@ index e9a1d16..d24508f 100644
      private boolean horizontal = false;
      private float scale = 1;
      private float minScale = 1;
-@@ -89,56 +119,88 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
+@@ -89,56 +117,88 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
      private float originalWidth = 0;
      private float lastPageWidth = 0;
      private float lastPageHeight = 0;
@@ -283,7 +281,7 @@ index e9a1d16..d24508f 100644
      @Override
      protected void onSizeChanged(int w, int h, int oldw, int oldh) {
          if ((w > 0 && h > 0) || this.oldW > 0 || this.oldH > 0) {
-@@ -150,228 +212,251 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
+@@ -150,228 +210,255 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
  
      @Override
      public void loadComplete(int numberOfPages) {
@@ -302,13 +300,19 @@ index e9a1d16..d24508f 100644
 -        ThemedReactContext context = (ThemedReactContext) getContext();
 -        EventDispatcher dispatcher = UIManagerHelper.getEventDispatcherForReactTag(context, getId());
 -        int surfaceId = UIManagerHelper.getSurfaceId(this);
--
--        TopChangeEvent tce = new TopChangeEvent(surfaceId, getId(), event);
--
--        if (dispatcher != null) {
--            dispatcher.dispatchEvent(tce);
 +        if (this.deviceTotalRamMb > 0) {
 +            emitJsMessage("deviceRam|" + this.deviceTotalRamMb);
++        }
+ 
+-        TopChangeEvent tce = new TopChangeEvent(surfaceId, getId(), event);
++        float safeScale = clampScale(this.scale);
++        this.zoomTo(safeScale);
++        this.lastEmittedZoom = safeScale;
+ 
+-        if (dispatcher != null) {
+-            dispatcher.dispatchEvent(tce);
++        if (this.activeStreamSource != null) {
++            this.activeStreamSource.startBackgroundPrefetch();
          }
 -        //        ReactContext reactContext = (ReactContext)this.getContext();
 -//        reactContext.getJSModule(RCTEventEmitter.class).receiveEvent(
@@ -316,11 +320,8 @@ index e9a1d16..d24508f 100644
 -//            "topChange",
 -//            event
 -//         );
- 
+-
 -        //Log.e("ReactNative", gson.toJson(this.getTableOfContents()));
-+        float safeScale = clampScale(this.scale);
-+        this.zoomTo(safeScale);
-+        this.lastEmittedZoom = safeScale;
  
 +        emitJsMessage("loadComplete|" + numberOfPages + "|" + width + "|" + height + "|" + gson.toJson(this.getTableOfContents()));
      }
@@ -695,7 +696,7 @@ index e9a1d16..d24508f 100644
      }
  
      public void setEnableDoubleTapZoom(boolean enableDoubleTapZoom) {
-@@ -382,10 +467,12 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
+@@ -382,10 +469,12 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
          this.path = path;
      }
  
@@ -710,7 +711,7 @@ index e9a1d16..d24508f 100644
      }
  
      public void setEnableRTL(boolean enableRTL) {
-@@ -442,7 +529,7 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
+@@ -442,7 +531,7 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
      }
  
      public void setFitPolicy(int fitPolicy) {
@@ -719,7 +720,7 @@ index e9a1d16..d24508f 100644
              case 0:
                  this.fitPolicy = FitPolicy.WIDTH;
                  break;
-@@ -451,59 +538,30 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
+@@ -451,59 +540,30 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
                  break;
              case 2:
              default:
@@ -784,7 +785,7 @@ index e9a1d16..d24508f 100644
      private void handlePage(int page) {
          this.jumpTo(page);
      }
-@@ -514,9 +572,8 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
+@@ -514,9 +574,8 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
  
      private Uri getURI(final String uri) {
          Uri parsed = Uri.parse(uri);
@@ -795,7 +796,7 @@ index e9a1d16..d24508f 100644
          }
          return parsed;
      }
-@@ -545,4 +602,615 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
+@@ -545,4 +604,632 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
              }
          }
      }
@@ -843,8 +844,8 @@ index e9a1d16..d24508f 100644
 +        private final Object connLock = new Object();
 +        private final Set<Integer> inFlightChunks = new HashSet<>();
 +        private final Set<Call> activeCalls = new HashSet<>();
-+        private ExecutorService parallelPrefetchPool = null;
 +        private final AtomicInteger activeForegroundReaders = new AtomicInteger(0);
++        private final AtomicBoolean prefetchStarted = new AtomicBoolean(false);
 +        private final AtomicBoolean authExpired = new AtomicBoolean(false);
 +        private final AtomicBoolean authExpiredNotified = new AtomicBoolean(false);
 +        private final Runnable onAuthExpired;
@@ -1239,13 +1240,47 @@ index e9a1d16..d24508f 100644
 +                    isLinearized = headAscii.contains("/Linearized");
 +                }
 +                if (numChunks > 0 && !chunkReady[0] && initialFirstChunkBuf != null && initialFirstChunkLen > 0) {
++                    int expected0 = (int) Math.min((long) CHUNK_SIZE, totalSize);
 +                    synchronized (ioLock) {
 +                        sparseFile.seek(0L);
 +                        sparseFile.write(initialFirstChunkBuf, 0, initialFirstChunkLen);
-+                        int expected0 = (int) Math.min((long) CHUNK_SIZE, totalSize);
-+                        if (initialFirstChunkLen == expected0) {
++                        if (initialFirstChunkLen >= expected0) {
 +                            chunkReady[0] = true;
 +                            saveChunkBitLocked(0);
++                        }
++                    }
++                    // Fetch ONLY the remaining tail of chunk 0 (no duplicate re-download of the 128 KB probe!)
++                    if (!chunkReady[0] && initialFirstChunkLen < expected0 && this.rangeSupported) {
++                        int remStart = initialFirstChunkLen;
++                        int remExpected = expected0 - remStart;
++                        String remRange = "bytes=" + remStart + "-" + (expected0 - 1);
++                        Response remRes = openFollowingRedirects(this.resolvedUrl, remRange);
++                        try {
++                            int remCode = remRes.code();
++                            if (remCode == 206 && remRes.body() != null) {
++                                byte[] remBuf = new byte[remExpected];
++                                InputStream remIs = remRes.body().byteStream();
++                                int remFilled = 0;
++                                while (!closed && remFilled < remExpected) {
++                                    int r = remIs.read(remBuf, remFilled, remExpected - remFilled);
++                                    if (r < 0) break;
++                                    remFilled += r;
++                                }
++                                if (!closed && remFilled > 0) {
++                                    synchronized (ioLock) {
++                                        if (sparseFile != null) {
++                                            sparseFile.seek(remStart);
++                                            sparseFile.write(remBuf, 0, remFilled);
++                                            if (remStart + remFilled >= expected0) {
++                                                chunkReady[0] = true;
++                                                saveChunkBitLocked(0);
++                                            }
++                                        }
++                                    }
++                                }
++                            }
++                        } finally {
++                            closeResponseQuietly(remRes);
 +                        }
 +                    }
 +                }
@@ -1253,21 +1288,6 @@ index e9a1d16..d24508f 100644
 +                if (numChunks > 0 && !chunkReady[0]) ensureChunkLoaded(0);
 +                if (!isLinearized && numChunks > 1 && !chunkReady[numChunks - 1]) {
 +                    ensureChunkLoaded(numChunks - 1);
-+                } else if (isLinearized && this.rangeSupported && numChunks > 1) {
-+                    // Prefetch chunks 1..3 in parallel over shared OkHttp HTTP/2 pool
-+                    final int maxParallelChunk = Math.min(numChunks - 1, 3);
-+                    this.parallelPrefetchPool = Executors.newFixedThreadPool(3);
-+                    for (int pc = 1; pc <= maxParallelChunk; pc++) {
-+                        final int targetChunk = pc;
-+                        if (!chunkReady[targetChunk]) {
-+                            this.parallelPrefetchPool.submit(() -> {
-+                                if (closed) return;
-+                                try {
-+                                    ensureChunkLoaded(targetChunk);
-+                                } catch (Throwable ignored) {}
-+                            });
-+                        }
-+                    }
 +                }
 +            } else {
 +                initialFirstChunkBuf = null;
@@ -1336,49 +1356,47 @@ index e9a1d16..d24508f 100644
 +                handler
 +            );
 +
-+            // Low-priority background prefetch for all remaining chunks including the tail chunk
-+            if (this.rangeSupported) {
-+                this.prefetchThread = new Thread(new Runnable() {
-+                    @Override
-+                    public void run() {
-+                        try {
-+                            Thread.sleep(1500);
-+                        } catch (InterruptedException ie) {
-+                            return;
++            return core.newDocument(this.proxyPfd, password);
++        }
++
++        // Starts background prefetch ONLY after Page 1 loadComplete so Page 1 gets 100% of mobile bandwidth.
++        void startBackgroundPrefetch() {
++            if (closed || !this.rangeSupported || chunkReady == null) return;
++            if (!prefetchStarted.compareAndSet(false, true)) return;
++            this.prefetchThread = new Thread(new Runnable() {
++                @Override
++                public void run() {
++                    try {
++                        Thread.sleep(600);
++                    } catch (InterruptedException ie) {
++                        return;
++                    }
++                    for (int i = 1; i < chunkReady.length; i++) {
++                        if (closed || Thread.currentThread().isInterrupted()) break;
++                        while (!closed && activeForegroundReaders.get() > 0) {
++                            try {
++                                Thread.sleep(80);
++                            } catch (InterruptedException ie) {
++                                return;
++                            }
 +                        }
-+                        for (int i = 1; i < chunkReady.length; i++) {
-+                            if (closed || Thread.currentThread().isInterrupted()) break;
-+                            while (!closed && activeForegroundReaders.get() > 0) {
-+                                try {
-+                                    Thread.sleep(80);
-+                                } catch (InterruptedException ie) {
-+                                    return;
-+                                }
-+                            }
-+                            if (!chunkReady[i]) {
-+                                try {
-+                                    ensureChunkLoaded(i);
-+                                    Thread.sleep(15);
-+                                } catch (InterruptedException ie) {
-+                                    break;
-+                                } catch (Throwable ignored) {}
-+                            }
++                        if (!chunkReady[i]) {
++                            try {
++                                ensureChunkLoaded(i);
++                                Thread.sleep(15);
++                            } catch (InterruptedException ie) {
++                                break;
++                            } catch (Throwable ignored) {}
 +                        }
 +                    }
-+                }, "PdfBgPrefetch");
-+                this.prefetchThread.setPriority(Thread.MIN_PRIORITY);
-+                this.prefetchThread.start();
-+            }
-+
-+            return core.newDocument(this.proxyPfd, password);
++                }
++            }, "PdfBgPrefetch");
++            this.prefetchThread.setPriority(Thread.MIN_PRIORITY);
++            this.prefetchThread.start();
 +        }
 +
 +        void close() {
 +            this.closed = true;
-+            if (this.parallelPrefetchPool != null) {
-+                this.parallelPrefetchPool.shutdownNow();
-+                this.parallelPrefetchPool = null;
-+            }
 +            if (this.prefetchThread != null) {
 +                this.prefetchThread.interrupt();
 +                this.prefetchThread = null;
