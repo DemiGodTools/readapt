@@ -71,7 +71,7 @@ export type RootStackParamList = {
   Settings: undefined; 
   AccountInfo: undefined;
   Preferences: undefined;
-  ReferralCodeScreen?: { isTestMode?: boolean };
+  ReferralCodeScreen?: { isTestMode?: boolean; isModal?: boolean };
   ReferAndEarn: undefined;
   SubCategoryOverview: {
     subCategoryId: string;
@@ -346,6 +346,9 @@ export default function MainNavigation() {
             component={ReferralCodeScreen}
             options={{
               headerShown: false,
+              presentation: "fullScreenModal",
+              animation: "slide_from_bottom",
+              animationDuration: 240,
             }}
           />
 

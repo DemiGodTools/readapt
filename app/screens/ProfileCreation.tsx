@@ -109,6 +109,28 @@ const RESERVED_USERNAMES = new Set([
   "undefined",
 ]);
 
+const buildSuggestedUsername = (name?: string, email?: string): string => {
+  const rawSource =
+    (typeof name === "string" && name.trim()) ||
+    (typeof email === "string" && email.includes("@") ? email.split("@")[0] : "");
+  const sanitized = rawSource
+    .toLowerCase()
+    .replace(/[^a-z0-9_]+/g, "_")
+    .replace(/_+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  if (!sanitized) return "";
+  let candidate = sanitized.slice(0, 16).replace(/_+$/g, "");
+  if (candidate.length < 3) {
+    const suffix = String(Math.floor(10 + Math.random() * 89));
+    candidate = `${candidate || "reader"}_${suffix}`.slice(0, 16);
+  }
+  if (RESERVED_USERNAMES.has(candidate)) {
+    const suffix = String(Math.floor(10 + Math.random() * 89));
+    candidate = `${candidate.slice(0, 13)}_${suffix}`;
+  }
+  return candidate;
+};
+
 const usernameAvailabilityCache = new Map<
   string,
   { available: boolean; message: string; ts: number }
@@ -751,7 +773,7 @@ const ProfileCreation = () => {
   const insets = useSafeAreaInsets();
   const { width: winWidth, height: winHeight } = useWindowDimensions();
   const navigation = useNavigation<any>();
-  const { user, updateUser, reload } = useUser() as any;
+  const { user, updateUser } = useUser() as any;
   const { showToast } = useToast();
   const { isConnected } = useNetworkStatus();
 
@@ -807,6 +829,7 @@ const ProfileCreation = () => {
 
   const isMountedRef = useRef(true);
   const checkReqIdRef = useRef(0);
+  const hasSuggestedUsernameRef = useRef(false);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
 
@@ -1205,6 +1228,20 @@ const ProfileCreation = () => {
     [checkUsernameAvailability]
   );
 
+  // Auto-suggest an initial username on mount if blank (editable freely with no cap)
+  useEffect(() => {
+    if (hasSuggestedUsernameRef.current) return;
+    if (user?.userId) {
+      hasSuggestedUsernameRef.current = true;
+      return;
+    }
+    const suggestion = buildSuggestedUsername(user?.name, user?.email);
+    if (!suggestion) return;
+    hasSuggestedUsernameRef.current = true;
+    setUsername(suggestion);
+    checkUsernameAvailability(suggestion);
+  }, [user?.userId, user?.name, user?.email, checkUsernameAvailability]);
+
   const handleNext = useCallback(() => {
     Keyboard.dismiss();
     stepDirectionRef.current = 1;
@@ -1262,7 +1299,6 @@ const ProfileCreation = () => {
             }
           );
         }
-        if (reload) reload().catch(() => {});
         stepDirectionRef.current = 1;
         setStep(7);
       } else {

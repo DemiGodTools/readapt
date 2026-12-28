@@ -269,6 +269,22 @@ const SingleConfettiPiece = ({
  * Visual SVGs & Particle Elements (Readapt Teal Aesthetic)
  * ----------------------------------------------------------------------- */
 
+const CloseIcon = ({ size = 22, color = "#FFFFFF" }) => (
+  <Svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke={color}
+    strokeWidth={2.4}
+    strokeLinecap="round"
+    strokeLinejoin="round"
+  >
+    <Path d="M18 6L6 18" />
+    <Path d="M6 6l12 12" />
+  </Svg>
+);
+
 const BackArrowIcon = ({ size = 24, color = "#FFFFFF" }) => (
   <Svg
     width={size}
@@ -766,10 +782,13 @@ export default function ReferralCodeScreen() {
   const { showToast } = useToast();
 
   const isTestMode = Boolean(route.params?.isTestMode);
+  const isModal = Boolean(route.params?.isModal);
 
   const [step, setStep] = useState<"INPUT" | "SUCCESS">("INPUT");
   const [code, setCode] = useState("");
+  const [verifiedCode, setVerifiedCode] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [isApplying, setIsApplying] = useState(false);
   const [inputError, setInputError] = useState<string | null>(null);
   const [showConfirmSheet, setShowConfirmSheet] = useState(false);
   const [showConfetti, setShowConfetti] = useState(false);
@@ -897,6 +916,7 @@ export default function ReferralCodeScreen() {
     try {
       if (isTestMode) {
         await new Promise((resolve) => setTimeout(resolve, 220));
+        setVerifiedCode(cleanCode);
         setReferrerInfo({
           name: "Alex Reader",
           userId: "alexreader",
@@ -905,7 +925,7 @@ export default function ReferralCodeScreen() {
         return;
       }
 
-      // Verify code
+      // Phase 1: Verify only — do NOT persist yet until user confirms with "Get Started"
       const verifyRes = await api.post("/referral/verify", {
         code: cleanCode,
         isTestMode: false,
@@ -915,21 +935,9 @@ export default function ReferralCodeScreen() {
         throw new Error(verifyRes.data?.message || "Invalid referral code.");
       }
 
-      const verifiedReferrer = verifyRes.data?.referrer;
-
-      // Apply code
-      const applyRes = await api.post("/referral/apply", {
-        code: cleanCode,
-        isTestMode: false,
-      });
-
-      if (applyRes.data?.success) {
-        setReferrerInfo(verifiedReferrer || applyRes.data?.referrer);
-        reload?.().catch(() => {});
-        transitionToSuccess();
-      } else {
-        throw new Error(applyRes.data?.message || "Could not apply code.");
-      }
+      setVerifiedCode(cleanCode);
+      setReferrerInfo(verifyRes.data?.referrer || null);
+      transitionToSuccess();
     } catch (err: any) {
       const msg =
         err.response?.data?.message ||
@@ -968,12 +976,69 @@ export default function ReferralCodeScreen() {
     }
   };
 
-  const handleFinish = () => {
+  const handleModalClose = () => {
+    Keyboard.dismiss();
+    const hadVerifiedCode = Boolean(verifiedCode || step === "SUCCESS");
+
+    // Reset local state so nothing lingers if sheet is reopened
+    setCode("");
+    setVerifiedCode(null);
+    setReferrerInfo(null);
+    setInputError(null);
+    setShowConfetti(false);
+    setStep("INPUT");
+
+    if (hadVerifiedCode) {
+      showToast({ title: "Referral cancelled" });
+    }
+
+    navigation.goBack();
+  };
+
+  const handleFinish = async () => {
     if (isTestMode) {
       showToast({ title: "Test flow completed! Returning..." });
       navigation.goBack();
-    } else {
-      navigation.replace("ProfileCreation");
+      return;
+    }
+
+    const codeToCommit = (verifiedCode || code).trim().toUpperCase();
+    if (!codeToCommit) {
+      if (isModal) {
+        navigation.goBack();
+      } else {
+        navigation.replace("ProfileCreation");
+      }
+      return;
+    }
+
+    // Phase 2: Commit referral to backend only when user confirms with "Get Started"
+    setIsApplying(true);
+    try {
+      const applyRes = await api.post("/referral/apply", {
+        code: codeToCommit,
+        isTestMode: false,
+      });
+
+      if (!applyRes.data?.success) {
+        throw new Error(applyRes.data?.message || "Could not apply code.");
+      }
+
+      reload?.().catch(() => {});
+
+      if (isModal) {
+        navigation.goBack();
+      } else {
+        navigation.replace("ProfileCreation");
+      }
+    } catch (err: any) {
+      const msg =
+        err.response?.data?.message ||
+        err.message ||
+        "Could not apply referral code. Please try again.";
+      showToast({ title: msg });
+    } finally {
+      setIsApplying(false);
     }
   };
 
@@ -1014,29 +1079,53 @@ export default function ReferralCodeScreen() {
         >
           {/* Top Navigation */}
           <View style={styles.topBar}>
-            {step === "INPUT" ? (
-              <TouchableOpacity
-                onPress={() => {
-                  Keyboard.dismiss();
-                  if (isTestMode) {
-                    navigation.goBack();
-                  } else {
-                    setShowConfirmSheet(true);
-                  }
-                }}
-                style={styles.backButton}
-                hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
-              >
-                <BackArrowIcon size={24} color="#FFFFFF" />
-              </TouchableOpacity>
-            ) : (
-              <View style={styles.backButtonPlaceholder} />
-            )}
+            {isModal ? (
+              <>
+                {isTestMode ? (
+                  <View style={styles.testBadge}>
+                    <Text style={styles.testBadgeText}>TEST PREVIEW MODE</Text>
+                  </View>
+                ) : (
+                  <View style={styles.backButtonPlaceholder} />
+                )}
 
-            {isTestMode && (
-              <View style={styles.testBadge}>
-                <Text style={styles.testBadgeText}>TEST PREVIEW MODE</Text>
-              </View>
+                <TouchableOpacity
+                  onPress={handleModalClose}
+                  style={styles.backButton}
+                  hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
+                  accessibilityLabel="Close"
+                  disabled={isApplying}
+                >
+                  <CloseIcon size={20} color="#FFFFFF" />
+                </TouchableOpacity>
+              </>
+            ) : (
+              <>
+                {step === "INPUT" ? (
+                  <TouchableOpacity
+                    onPress={() => {
+                      Keyboard.dismiss();
+                      if (isTestMode) {
+                        navigation.goBack();
+                      } else {
+                        setShowConfirmSheet(true);
+                      }
+                    }}
+                    style={styles.backButton}
+                    hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
+                  >
+                    <BackArrowIcon size={24} color="#FFFFFF" />
+                  </TouchableOpacity>
+                ) : (
+                  <View style={styles.backButtonPlaceholder} />
+                )}
+
+                {isTestMode && (
+                  <View style={styles.testBadge}>
+                    <Text style={styles.testBadgeText}>TEST PREVIEW MODE</Text>
+                  </View>
+                )}
+              </>
             )}
           </View>
 
@@ -1127,17 +1216,19 @@ export default function ReferralCodeScreen() {
                   </LinearGradient>
                 </TouchableOpacity>
 
-                {/* Skip Link */}
-                <TouchableOpacity
-                  onPress={() => {
-                    Keyboard.dismiss();
-                    setShowConfirmSheet(true);
-                  }}
-                  style={styles.skipButton}
-                  activeOpacity={0.7}
-                >
-                  <Text style={styles.skipText}>I don't have a code</Text>
-                </TouchableOpacity>
+                {/* Skip Link (hidden in modal mode since top-right X closes directly) */}
+                {!isModal && (
+                  <TouchableOpacity
+                    onPress={() => {
+                      Keyboard.dismiss();
+                      setShowConfirmSheet(true);
+                    }}
+                    style={styles.skipButton}
+                    activeOpacity={0.7}
+                  >
+                    <Text style={styles.skipText}>I don't have a code</Text>
+                  </TouchableOpacity>
+                )}
               </View>
             ) : (
               /* State 2: Referral Code Applied! */
@@ -1167,11 +1258,12 @@ export default function ReferralCodeScreen() {
                   </View>
                 )}
 
-                {/* Continue / Done & Return Button (Dark Text on Teal Gradient) */}
+                {/* Get Started / Done & Return Button (Dark Text on Teal Gradient) */}
                 <TouchableOpacity
-                  style={styles.applyButton}
+                  style={[styles.applyButton, isApplying && styles.btnDisabled]}
                   onPress={handleFinish}
                   activeOpacity={0.88}
+                  disabled={isApplying}
                 >
                   <LinearGradient
                     colors={[TEAL_LIGHT, TEAL, TEAL_DARK]}
@@ -1179,9 +1271,13 @@ export default function ReferralCodeScreen() {
                     end={{ x: 0.92, y: 1 }}
                     style={styles.btnGradient}
                   >
-                    <Text style={styles.applyBtnText}>
-                      {isTestMode ? "Done & Return" : "Continue"}
-                    </Text>
+                    {isApplying ? (
+                      <ActivityIndicator size="small" color={TEXT_ON_TEAL} />
+                    ) : (
+                      <Text style={styles.applyBtnText}>
+                        {isTestMode ? "Done & Return" : "Get Started"}
+                      </Text>
+                    )}
                   </LinearGradient>
                 </TouchableOpacity>
               </View>

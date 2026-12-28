@@ -410,7 +410,7 @@ const Login = ({ navigation }: Props) => {
       }
 
       if (data?.isNewUser) {
-        navigation.replace("ReferralCodeScreen");
+        navigation.replace("ProfileCreation");
       } else if (data?.user?.isProfileCompleted === false && !data?.user?.profession?.trim()) {
         navigation.replace("ProfileCreation");
       } else {

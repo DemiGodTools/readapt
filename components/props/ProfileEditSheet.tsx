@@ -23,6 +23,11 @@ import { useUser } from "../../hooks/useUser";
 import { useToast } from "../../hooks/useToast";
 import { useNetworkStatus } from "../../hooks/useNetwork";
 import { avatarUri } from "../../lib/imageUpload";
+import {
+  getDailyUsernameUsageSync,
+  incrementDailyUsernameUsage,
+  loadDailyUsernameUsage,
+} from "../../lib/usernameLimitStorage";
 import CachedImage from "./CachedImage";
 import { ProfessionIcon, PROFESSION_OPTIONS, ProfessionType } from "./ProfessionIcon";
 
@@ -199,6 +204,28 @@ function ProfileEditSheetContent({
   const { showToast } = useToast();
   const { isConnected } = useNetworkStatus();
 
+  const userLimitKey = useMemo(
+    () => String(user?._id || user?.email || "").trim().toLowerCase(),
+    [user?._id, user?.email]
+  );
+  const [dailyUsage, setDailyUsage] = useState(() =>
+    getDailyUsernameUsageSync(String(user?._id || user?.email || ""))
+  );
+  const isUsernameLocked = dailyUsage.remaining <= 0;
+
+  useEffect(() => {
+    if (!userLimitKey) return;
+    let active = true;
+    loadDailyUsernameUsage(userLimitKey).then((usage) => {
+      if (active && isMountedRef.current) {
+        setDailyUsage(usage);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [userLimitKey]);
+
   const [name, setName] = useState<string>(() => user?.name || "");
   const [username, setUsername] = useState<string>(() => user?.userId || "");
   const [bio, setBio] = useState<string>(() => user?.bio || "");
@@ -307,6 +334,10 @@ function ProfileEditSheetContent({
 
   const checkUsername = useCallback(
     (value: string) => {
+      if (isUsernameLocked) {
+        clearPendingUsernameCheck();
+        return;
+      }
       const clean = value.trim().toLowerCase();
       clearPendingUsernameCheck();
 
@@ -434,7 +465,7 @@ function ProfileEditSheetContent({
         }
       }, USERNAME_DEBOUNCE_MS);
     },
-    [user?.userId, isConnected, clearPendingUsernameCheck]
+    [user?.userId, isConnected, isUsernameLocked, clearPendingUsernameCheck]
   );
 
   const cleanName = useMemo(() => name.replace(/\s+/g, " ").trim(), [name]);
@@ -491,6 +522,9 @@ function ProfileEditSheetContent({
     user?.profession,
   ]);
 
+  const isUsernameChanging =
+    usernameClean !== String(user?.userId || "").trim().toLowerCase();
+
   const canSave =
     isDirty &&
     !isSaving &&
@@ -498,6 +532,7 @@ function ProfileEditSheetContent({
     !bioError &&
     !isUsernameInvalid &&
     !usernameError &&
+    !(isUsernameLocked && isUsernameChanging) &&
     usernameState.available !== false &&
     !usernameState.checking;
 
@@ -561,6 +596,10 @@ function ProfileEditSheetContent({
       }
 
       lastSaveSuccessAt = Date.now();
+      if (isUsernameChanging && userLimitKey) {
+        const nextUsage = await incrementDailyUsernameUsage(userLimitKey);
+        if (isMountedRef.current) setDailyUsage(nextUsage);
+      }
       updateUser?.(
         res.data.user || {
           name: cleanName,
@@ -590,6 +629,10 @@ function ProfileEditSheetContent({
           );
           if (fallback.data?.success) {
             lastSaveSuccessAt = Date.now();
+            if (isUsernameChanging && userLimitKey) {
+              const nextUsage = await incrementDailyUsernameUsage(userLimitKey);
+              if (isMountedRef.current) setDailyUsage(nextUsage);
+            }
             updateUser?.(
               fallback.data.user || {
                 name: cleanName,
@@ -618,6 +661,8 @@ function ProfileEditSheetContent({
     canSave,
     isConnected,
     clearPendingUsernameCheck,
+    isUsernameChanging,
+    userLimitKey,
     user?.visibility,
     user?.interests,
     cleanName,
@@ -632,11 +677,12 @@ function ProfileEditSheetContent({
 
   const handleUsernameChange = useCallback(
     (value: string) => {
+      if (isUsernameLocked) return;
       const clean = value.replace(/[^a-zA-Z0-9_]/g, "").toLowerCase();
       setUsername(clean);
       checkUsername(clean);
     },
-    [checkUsername]
+    [checkUsername, isUsernameLocked]
   );
 
   const dynamicBottomPadding =
@@ -774,19 +820,38 @@ function ProfileEditSheetContent({
 
             {/* Username Input */}
             <View style={styles.field}>
-              <Text style={styles.label}>USERNAME</Text>
+              <View style={styles.labelRow}>
+                <Text style={styles.label}>USERNAME</Text>
+                <Text
+                  style={[
+                    styles.dailyLimitCounter,
+                    isUsernameLocked && styles.dailyLimitCounterLocked,
+                  ]}
+                >
+                  {isUsernameLocked
+                    ? "0 left today"
+                    : `${dailyUsage.remaining} ${
+                        dailyUsage.remaining === 1 ? "change" : "changes"
+                      } left today`}
+                </Text>
+              </View>
               <View
                 style={[
                   styles.input,
                   styles.usernameRow,
+                  isUsernameLocked && styles.inputLocked,
                   Boolean(usernameError) && styles.inputError,
                 ]}
               >
                 <Text style={styles.at}>@</Text>
                 <TextInput
-                  style={styles.usernameInput}
+                  style={[
+                    styles.usernameInput,
+                    isUsernameLocked && styles.usernameInputLocked,
+                  ]}
                   value={username}
                   onChangeText={handleUsernameChange}
+                  editable={!isUsernameLocked}
                   placeholder="username"
                   placeholderTextColor="rgba(148, 163, 184, 0.45)"
                   autoCapitalize="none"
@@ -795,11 +860,15 @@ function ProfileEditSheetContent({
                   returnKeyType="done"
                   selectionColor={ACCENT}
                 />
-                {usernameState.checking ? (
+                {!isUsernameLocked && usernameState.checking ? (
                   <ActivityIndicator size="small" color={ACCENT} />
                 ) : null}
               </View>
-              {usernameError ? (
+              {isUsernameLocked ? (
+                <Text style={styles.helperError} numberOfLines={1}>
+                  Daily limit reached — come back tomorrow
+                </Text>
+              ) : usernameError ? (
                 <Text style={styles.helperError}>{usernameError}</Text>
               ) : usernameState.message ? (
                 <Text
@@ -1068,6 +1137,20 @@ const styles = StyleSheet.create({
   },
   inputError: {
     borderColor: "rgba(239, 68, 68, 0.65)",
+  },
+  inputLocked: {
+    opacity: 0.6,
+  },
+  dailyLimitCounter: {
+    color: "#64748b",
+    fontSize: 11.5,
+    fontWeight: "600",
+  },
+  dailyLimitCounterLocked: {
+    color: "#f87171",
+  },
+  usernameInputLocked: {
+    color: "#94a3b8",
   },
   usernameRow: {
     flexDirection: "row",
