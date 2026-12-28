@@ -37,9 +37,22 @@ const normalizeCacheUrl = (url: string): string => {
   if (!url) return "";
   const clean = url.trim();
   const withoutQuery = clean.split("?")[0];
-  // Unify `/api/media/<key>` and `https://cdn.373767.xyz/<key>?exp=...&sig=...`
+  // Unify `/api/media/<key>`, `https://cdn.373767.xyz/<key>`, and `https://b2cdn.373767.xyz/file/<bucket>/<key>`
   if (withoutQuery.includes("/api/media/")) {
     const key = withoutQuery.split("/api/media/")[1]?.replace(/^\/+/, "");
+    if (key) {
+      try {
+        return `media:${decodeURIComponent(key)}`;
+      } catch {
+        return `media:${key}`;
+      }
+    }
+  }
+  if (
+    withoutQuery.startsWith("https://b2cdn.373767.xyz/file/") ||
+    withoutQuery.startsWith("http://b2cdn.373767.xyz/file/")
+  ) {
+    const key = withoutQuery.replace(/^https?:\/\/b2cdn\.373767\.xyz\/file\/[^/]+\/+/, "");
     if (key) {
       try {
         return `media:${decodeURIComponent(key)}`;
@@ -61,7 +74,7 @@ const normalizeCacheUrl = (url: string): string => {
       }
     }
   }
-  if (clean.includes("exp=") && clean.includes("sig=")) {
+  if ((clean.includes("exp=") && clean.includes("sig=")) || /[?&]authorization=/i.test(clean)) {
     return withoutQuery;
   }
   return clean;

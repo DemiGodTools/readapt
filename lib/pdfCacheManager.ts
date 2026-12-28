@@ -7,7 +7,48 @@ const LEGACY_PDF_CACHE_DIR = `${FileSystem.cacheDirectory || ""}pdf_cache/`;
 const PDF_CACHE_DIR = `${FileSystem.documentDirectory || FileSystem.cacheDirectory || ""}pdf_cache/`;
 const PDF_STREAM_CACHE_DIR = `${FileSystem.cacheDirectory || ""}pdf_stream/`;
 const PDF_CACHE_INDEX_KEY = "@readapt_pdf_cache_index_v1";
+const PDF_STREAM_INDEX_KEY = "@readapt_pdf_stream_index_v1";
 const PDF_RESUME_DATA_KEY = "@readapt_pdf_resume_v1";
+
+export interface PdfStreamIndexEntry {
+  cleanPathKey: string;
+  streamBinUri: string;
+  isComplete?: boolean;
+  updatedAt: number;
+}
+
+const ramStreamIndexMap = new Map<string, PdfStreamIndexEntry>();
+let isStreamIndexLoaded = false;
+
+const loadStreamIndex = async () => {
+  if (isStreamIndexLoaded) return;
+  isStreamIndexLoaded = true;
+  try {
+    const raw = await AsyncStorage.getItem(PDF_STREAM_INDEX_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object") {
+      for (const [chId, entry] of Object.entries(parsed)) {
+        if (entry && typeof entry === "object" && (entry as any).streamBinUri) {
+          ramStreamIndexMap.set(chId, entry as PdfStreamIndexEntry);
+        }
+      }
+    }
+  } catch {}
+};
+
+const persistStreamIndex = () => {
+  const obj: Record<string, PdfStreamIndexEntry> = {};
+  ramStreamIndexMap.forEach((v, k) => {
+    obj[k] = v;
+  });
+  AsyncStorage.setItem(PDF_STREAM_INDEX_KEY, JSON.stringify(obj)).catch(() => {});
+};
+
+// Warm stream index immediately on module load
+setTimeout(() => {
+  void loadStreamIndex();
+}, 0);
 const PDF_CANVAS_THEME_KEY = "pdf_canvas_theme";
 const PDF_DIM_OPACITY_KEY = "pdf_dim_opacity";
 const MAX_PDF_CACHE_BYTES = 150 * 1024 * 1024; // 150MB bounded LRU persistent cache
@@ -98,6 +139,9 @@ export const extractStablePdfCacheKey = (url?: string | null): string => {
     try {
       const parsed = new URL(noQuery);
       keyPart = parsed.pathname.replace(/^\/+/, "");
+      if (keyPart.startsWith("file/")) {
+        keyPart = keyPart.replace(/^file\/[^/]+\/+/, "");
+      }
     } catch {}
   }
   try {
@@ -347,6 +391,48 @@ export const PdfCacheManager = {
     for (const [k, uri] of ramUriMap.entries()) {
       if (k.endsWith(suffix)) return uri;
     }
+    const streamHit = ramStreamIndexMap.get(chapterId);
+    if (streamHit?.streamBinUri && streamHit.isComplete) {
+      return streamHit.streamBinUri;
+    }
+    return null;
+  },
+
+  async registerStreamBin(
+    chapterId: string,
+    sourceUrl: string,
+    streamBinUri: string,
+    isComplete = false
+  ): Promise<void> {
+    if (!chapterId || !streamBinUri) return;
+    await loadStreamIndex();
+    const cleanPathKey = extractStablePdfCacheKey(sourceUrl) || "";
+    ramStreamIndexMap.set(chapterId, {
+      cleanPathKey,
+      streamBinUri,
+      isComplete,
+      updatedAt: Date.now(),
+    });
+    if (isComplete) {
+      const uid = await getActiveUserId();
+      ramUriMap.set(buildUserCacheKey(uid || "guest", chapterId), streamBinUri);
+    }
+    persistStreamIndex();
+  },
+
+  async getIndexedStreamBin(chapterId: string): Promise<PdfStreamIndexEntry | null> {
+    if (!chapterId) return null;
+    await loadStreamIndex();
+    const entry = ramStreamIndexMap.get(chapterId);
+    if (!entry?.streamBinUri) return null;
+    try {
+      const info = await FileSystem.getInfoAsync(entry.streamBinUri);
+      if (info.exists && "size" in info && Number(info.size || 0) > MIN_VALID_PDF_BYTES) {
+        return { ...entry, streamBinUri: info.uri };
+      }
+      ramStreamIndexMap.delete(chapterId);
+      persistStreamIndex();
+    } catch {}
     return null;
   },
 

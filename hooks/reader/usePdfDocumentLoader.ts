@@ -34,7 +34,11 @@ const extractStablePdfKey = (url?: string | null): string => {
   }
   try {
     const parsed = new URL(noQuery);
-    return decodeSafe(parsed.pathname.replace(/^\/+/, ""));
+    let keyPath = parsed.pathname.replace(/^\/+/, "");
+    if (keyPath.startsWith("file/")) {
+      keyPath = keyPath.replace(/^file\/[^/]+\/+/, "");
+    }
+    return decodeSafe(keyPath);
   } catch {
     return noQuery;
   }
@@ -55,29 +59,40 @@ const PDF_STREAM_CACHE_DIR = `${FileSystem.cacheDirectory || ""}pdf_stream/`;
 const findOfflineStreamBinForUrl = async (
   url?: string | null
 ): Promise<string | null> => {
+  if (!url || !FileSystem.cacheDirectory) return null;
+  // Match exact hash keys (both full normalized path for legacy RangeHttpDocumentSource and stripped key)
+  const candidates = new Set<string>();
   const stableKey = extractStablePdfKey(url);
-  if (!stableKey || !FileSystem.cacheDirectory) return null;
+  if (stableKey) candidates.add(stableKey);
   try {
-    const digest = await Crypto.digestStringAsync(
-      Crypto.CryptoDigestAlgorithm.SHA256,
-      stableKey
-    );
-    const shortHash = digest.slice(0, 24);
-    const binUri = `${PDF_STREAM_CACHE_DIR}${shortHash}.bin`;
-    const metaUri = `${PDF_STREAM_CACHE_DIR}${shortHash}.meta`;
-    const [binInfo, metaInfo] = await Promise.all([
-      FileSystem.getInfoAsync(binUri),
-      FileSystem.getInfoAsync(metaUri),
-    ]);
-    if (
-      binInfo.exists &&
-      metaInfo.exists &&
-      "size" in binInfo &&
-      Number(binInfo.size || 0) > 512
-    ) {
-      return binInfo.uri;
-    }
+    const parsed = new URL(stripMediaUrlQuery(url));
+    const rawPath = decodeSafe(parsed.pathname.replace(/^\/+/, ""));
+    if (rawPath) candidates.add(rawPath);
   } catch {}
+
+  for (const key of candidates) {
+    try {
+      const digest = await Crypto.digestStringAsync(
+        Crypto.CryptoDigestAlgorithm.SHA256,
+        key
+      );
+      const shortHash = digest.slice(0, 24);
+      const binUri = `${PDF_STREAM_CACHE_DIR}${shortHash}.bin`;
+      const metaUri = `${PDF_STREAM_CACHE_DIR}${shortHash}.meta`;
+      const [binInfo, metaInfo] = await Promise.all([
+        FileSystem.getInfoAsync(binUri),
+        FileSystem.getInfoAsync(metaUri),
+      ]);
+      if (
+        binInfo.exists &&
+        metaInfo.exists &&
+        "size" in binInfo &&
+        Number(binInfo.size || 0) > 512
+      ) {
+        return binInfo.uri;
+      }
+    } catch {}
+  }
   return null;
 };
 
@@ -373,12 +388,13 @@ export const usePdfDocumentLoader = ({
           }
         }
 
-        // Run disk metadata, downloaded chapter lookup, and LRU cache lookup in parallel
-        const [[[, cachedChRaw], [, savedRealPages]], downloaded, cachedHit] =
+        // Run disk metadata, downloaded chapter lookup, LRU cache lookup, and stream index lookup in parallel
+        const [[[, cachedChRaw], [, savedRealPages]], downloaded, cachedHit, indexedStream] =
           await Promise.all([
             AsyncStorage.multiGet([cachedChKey, realPagesKey]),
             getSingleDownloaded(targetId, userId),
             PdfCacheManager.getCachedPdf(targetId),
+            PdfCacheManager.getIndexedStreamBin(targetId),
           ]);
 
         if (savedRealPages && Number(savedRealPages) > 0) {
@@ -430,6 +446,17 @@ export const usePdfDocumentLoader = ({
           storedMediaUrl = storedMediaUrl || cachedHit.url;
           if (pdfPathRef.current !== cachedHit.uri) {
             setPdfPathSynced(cachedHit.uri);
+          }
+        }
+
+        // 2b. Fast Frame-0 hit for already-streamed local pdf_stream/<sha256>.bin (bypasses FUSE proxy & network)
+        if (!mountedLocalUri && indexedStream?.isComplete && !cancelToken.current) {
+          const streamCheck = await verifyPdfFileIntegrity(indexedStream.streamBinUri);
+          if (streamCheck.valid && !cancelToken.current) {
+            mountedLocalUri = streamCheck.uri;
+            if (pdfPathRef.current !== streamCheck.uri) {
+              setPdfPathSynced(streamCheck.uri);
+            }
           }
         }
 
@@ -913,11 +940,26 @@ export const usePdfDocumentLoader = ({
       if (ttfpLoggedRef.current || !activeChapterId) return;
       ttfpLoggedRef.current = true;
       const ttfpMs = Math.max(0, Date.now() - loadStartAtRef.current);
+      const currentUri = pdfPathRef.current;
       const isStreaming = Boolean(
-        pdfPathRef.current &&
-          (pdfPathRef.current.startsWith("http://") ||
-            pdfPathRef.current.startsWith("https://"))
+        currentUri &&
+          (currentUri.startsWith("http://") || currentUri.startsWith("https://"))
       );
+      if (isStreaming && currentUri) {
+        // Index streamed pdf_stream/<sha256>.bin shortly after Page 1 renders so repeat opens hit file:// directly
+        setTimeout(() => {
+          void findOfflineStreamBinForUrl(currentUri).then(async (binUri) => {
+            if (!binUri) return;
+            const check = await verifyPdfFileIntegrity(binUri);
+            void PdfCacheManager.registerStreamBin(
+              activeChapterId,
+              currentUri,
+              binUri,
+              check.valid
+            );
+          });
+        }, 4000);
+      }
       void trackEvent("pdf_first_page_load", {
         chapterId: activeChapterId,
         ttfpMs,

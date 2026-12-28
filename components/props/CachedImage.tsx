@@ -38,7 +38,8 @@ export const isRenderableUrl = (value?: string | null): value is string => {
 
 /**
  * Produces a stable disk-cache key that ignores rotating CDN `?exp=...&sig=...`
- * query params and unifies `/api/media/<key>` with `cdn.373767.xyz/<key>`.
+ * and `?Authorization=...` query params and unifies `/api/media/<key>`,
+ * `cdn.373767.xyz/<key>`, and `b2cdn.373767.xyz/file/<bucket>/<key>`.
  */
 export const getStableImageCacheKey = (value?: string | null): string => {
   if (!isRenderableUrl(value)) return "";
@@ -48,11 +49,20 @@ export const getStableImageCacheKey = (value?: string | null): string => {
     const key = withoutQuery.split("/api/media/")[1]?.replace(/^\/+/, "");
     if (key) return `media:${decodeURIComponentSafe(key)}`;
   }
+  if (
+    withoutQuery.startsWith("https://b2cdn.373767.xyz/file/") ||
+    withoutQuery.startsWith("http://b2cdn.373767.xyz/file/")
+  ) {
+    const withoutBucket = withoutQuery.replace(/^https?:\/\/b2cdn\.373767\.xyz\/file\/[^/]+\/+/, "");
+    if (withoutBucket) return `media:${decodeURIComponentSafe(withoutBucket)}`;
+  }
   if (withoutQuery.startsWith("https://cdn.373767.xyz/") || withoutQuery.startsWith("http://cdn.373767.xyz/")) {
     const key = withoutQuery.replace(/^https?:\/\/cdn\.373767\.xyz\/+/, "");
     if (key) return `media:${decodeURIComponentSafe(key)}`;
   }
-  return trimmed.includes("exp=") && trimmed.includes("sig=") ? withoutQuery : trimmed;
+  return (trimmed.includes("exp=") && trimmed.includes("sig=")) || /[?&]authorization=/i.test(trimmed)
+    ? withoutQuery
+    : trimmed;
 };
 
 const decodeURIComponentSafe = (val: string): string => {

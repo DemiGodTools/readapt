@@ -28,10 +28,10 @@ index 03e6de2..a9aee8b 100644
  
      @Override
 diff --git a/node_modules/react-native-pdf/android/src/main/java/org/wonday/pdf/PdfView.java b/node_modules/react-native-pdf/android/src/main/java/org/wonday/pdf/PdfView.java
-index e9a1d16..ece6eac 100644
+index e9a1d16..d24508f 100644
 --- a/node_modules/react-native-pdf/android/src/main/java/org/wonday/pdf/PdfView.java
 +++ b/node_modules/react-native-pdf/android/src/main/java/org/wonday/pdf/PdfView.java
-@@ -9,63 +9,83 @@
+@@ -9,63 +9,93 @@
  package org.wonday.pdf;
  
  import java.io.File;
@@ -54,8 +54,18 @@ index e9a1d16..ece6eac 100644
 +import java.util.Locale;
 +import java.util.Map;
 +import java.util.Set;
++import java.util.concurrent.ExecutorService;
++import java.util.concurrent.Executors;
++import java.util.concurrent.TimeUnit;
 +import java.util.concurrent.atomic.AtomicBoolean;
 +import java.util.concurrent.atomic.AtomicInteger;
++
++import okhttp3.Call;
++import okhttp3.ConnectionPool;
++import okhttp3.OkHttpClient;
++import okhttp3.Request;
++import okhttp3.Response;
++import okhttp3.ResponseBody;
 +
 +import android.app.ActivityManager;
  import android.content.ContentResolver;
@@ -149,7 +159,7 @@ index e9a1d16..ece6eac 100644
      private boolean horizontal = false;
      private float scale = 1;
      private float minScale = 1;
-@@ -89,56 +109,88 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
+@@ -89,56 +119,88 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
      private float originalWidth = 0;
      private float lastPageWidth = 0;
      private float lastPageHeight = 0;
@@ -273,7 +283,7 @@ index e9a1d16..ece6eac 100644
      @Override
      protected void onSizeChanged(int w, int h, int oldw, int oldh) {
          if ((w > 0 && h > 0) || this.oldW > 0 || this.oldH > 0) {
-@@ -150,228 +202,251 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
+@@ -150,228 +212,251 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
  
      @Override
      public void loadComplete(int numberOfPages) {
@@ -685,7 +695,7 @@ index e9a1d16..ece6eac 100644
      }
  
      public void setEnableDoubleTapZoom(boolean enableDoubleTapZoom) {
-@@ -382,10 +457,12 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
+@@ -382,10 +467,12 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
          this.path = path;
      }
  
@@ -700,7 +710,7 @@ index e9a1d16..ece6eac 100644
      }
  
      public void setEnableRTL(boolean enableRTL) {
-@@ -442,7 +519,7 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
+@@ -442,7 +529,7 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
      }
  
      public void setFitPolicy(int fitPolicy) {
@@ -709,7 +719,7 @@ index e9a1d16..ece6eac 100644
              case 0:
                  this.fitPolicy = FitPolicy.WIDTH;
                  break;
-@@ -451,59 +528,30 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
+@@ -451,59 +538,30 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
                  break;
              case 2:
              default:
@@ -774,7 +784,7 @@ index e9a1d16..ece6eac 100644
      private void handlePage(int page) {
          this.jumpTo(page);
      }
-@@ -514,9 +562,8 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
+@@ -514,9 +572,8 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
  
      private Uri getURI(final String uri) {
          Uri parsed = Uri.parse(uri);
@@ -785,7 +795,7 @@ index e9a1d16..ece6eac 100644
          }
          return parsed;
      }
-@@ -545,4 +592,567 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
+@@ -545,4 +602,615 @@ public class PdfView extends PDFView implements OnPageChangeListener,OnLoadCompl
              }
          }
      }
@@ -793,7 +803,15 @@ index e9a1d16..ece6eac 100644
 +    @RequiresApi(api = Build.VERSION_CODES.O)
 +    private static class RangeHttpDocumentSource implements DocumentSource {
 +        private static final int CHUNK_SIZE = 512 * 1024; // 512 KB blocks (4x fewer HTTP round-trips)
++        private static final int INITIAL_PROBE_BYTES = 128 * 1024; // 128 KB fast probe for Page 1 /Linearized check
 +        private static final long MAX_STREAM_CACHE_BYTES = 150L * 1024L * 1024L;
++        private static final OkHttpClient SHARED_HTTP_CLIENT = new OkHttpClient.Builder()
++            .connectionPool(new ConnectionPool(6, 5, TimeUnit.MINUTES))
++            .connectTimeout(12, TimeUnit.SECONDS)
++            .readTimeout(15, TimeUnit.SECONDS)
++            .followRedirects(false)
++            .followSslRedirects(false)
++            .build();
 +        private static final Set<String> EPHEMERAL_QUERY_KEYS = new HashSet<>();
 +
 +        static {
@@ -805,6 +823,7 @@ index e9a1d16..ece6eac 100644
 +            EPHEMERAL_QUERY_KEYS.add("policy");
 +            EPHEMERAL_QUERY_KEYS.add("key-pair-id");
 +            EPHEMERAL_QUERY_KEYS.add("auth");
++            EPHEMERAL_QUERY_KEYS.add("authorization");
 +        }
 +
 +        private final Context appContext;
@@ -823,7 +842,8 @@ index e9a1d16..ece6eac 100644
 +        private final Object ioLock = new Object();
 +        private final Object connLock = new Object();
 +        private final Set<Integer> inFlightChunks = new HashSet<>();
-+        private final Set<HttpURLConnection> activeConnections = new HashSet<>();
++        private final Set<Call> activeCalls = new HashSet<>();
++        private ExecutorService parallelPrefetchPool = null;
 +        private final AtomicInteger activeForegroundReaders = new AtomicInteger(0);
 +        private final AtomicBoolean authExpired = new AtomicBoolean(false);
 +        private final AtomicBoolean authExpiredNotified = new AtomicBoolean(false);
@@ -935,24 +955,24 @@ index e9a1d16..ece6eac 100644
 +            } catch (Throwable ignored) {}
 +        }
 +
-+        private HttpURLConnection openFollowingRedirects(String targetUrl, String rangeHeader) throws IOException {
++        private Response openFollowingRedirects(String targetUrl, String rangeHeader) throws IOException {
 +            String current = targetUrl;
 +            for (int redirects = 0; redirects < 6; redirects++) {
 +                if (closed) throw new IOException("PDF stream closed");
-+                HttpURLConnection conn = (HttpURLConnection) new URL(current).openConnection();
-+                conn.setInstanceFollowRedirects(false);
-+                conn.setConnectTimeout(12000);
-+                conn.setReadTimeout(15000);
-+                conn.setRequestMethod("GET");
++                Request.Builder reqBuilder = new Request.Builder().url(current).get();
 +                if (rangeHeader != null) {
-+                    conn.setRequestProperty("Range", rangeHeader);
++                    reqBuilder.header("Range", rangeHeader);
 +                }
-+                registerConnection(conn);
++                Call call = SHARED_HTTP_CLIENT.newCall(reqBuilder.build());
++                registerCall(call);
++                Response response = null;
 +                try {
-+                    int code = conn.getResponseCode();
++                    response = call.execute();
++                    int code = response.code();
 +                    if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
-+                        String loc = conn.getHeaderField("Location");
-+                        unregisterAndDisconnect(conn);
++                        String loc = response.header("Location");
++                        response.close();
++                        unregisterCall(call);
 +                        if (loc == null || loc.isEmpty()) {
 +                            throw new IOException("Redirect without Location header");
 +                        }
@@ -961,40 +981,48 @@ index e9a1d16..ece6eac 100644
 +                        this.resolvedUrl = current;
 +                        continue;
 +                    }
-+                    return conn;
++                    return response;
 +                } catch (IOException e) {
-+                    unregisterAndDisconnect(conn);
++                    if (response != null) {
++                        try { response.close(); } catch (Throwable ignored) {}
++                    }
++                    unregisterCall(call);
 +                    throw e;
 +                }
 +            }
 +            throw new IOException("Too many redirects for PDF stream");
 +        }
 +
-+        private void registerConnection(HttpURLConnection conn) {
++        private void registerCall(Call call) {
 +            synchronized (connLock) {
 +                if (closed) {
-+                    try { conn.disconnect(); } catch (Throwable ignored) {}
++                    try { call.cancel(); } catch (Throwable ignored) {}
 +                } else {
-+                    activeConnections.add(conn);
++                    activeCalls.add(call);
 +                }
 +            }
 +        }
 +
-+        private void unregisterAndDisconnect(HttpURLConnection conn) {
-+            if (conn == null) return;
++        private void unregisterCall(Call call) {
++            if (call == null) return;
 +            synchronized (connLock) {
-+                activeConnections.remove(conn);
++                activeCalls.remove(call);
 +            }
-+            try { conn.disconnect(); } catch (Throwable ignored) {}
++        }
++
++        private void closeResponseQuietly(Response response) {
++            if (response != null) {
++                try { response.close(); } catch (Throwable ignored) {}
++            }
 +        }
 +
 +        private void probeRemoteLength() throws IOException {
-+            HttpURLConnection conn = openFollowingRedirects(this.originalUrl, "bytes=0-" + (CHUNK_SIZE - 1));
++            Response response = openFollowingRedirects(this.originalUrl, "bytes=0-" + (INITIAL_PROBE_BYTES - 1));
 +            try {
-+                int code = conn.getResponseCode();
++                int code = response.code();
 +                if (code == 206) {
 +                    this.rangeSupported = true;
-+                    String cr = conn.getHeaderField("Content-Range");
++                    String cr = response.header("Content-Range");
 +                    if (cr != null && cr.contains("/")) {
 +                        String totalStr = cr.substring(cr.lastIndexOf('/') + 1).trim();
 +                        if (!"*".equals(totalStr)) {
@@ -1003,7 +1031,8 @@ index e9a1d16..ece6eac 100644
 +                    }
 +                } else if (code == 200) {
 +                    this.rangeSupported = false;
-+                    long len = conn.getContentLengthLong();
++                    ResponseBody body = response.body();
++                    long len = body != null ? body.contentLength() : -1L;
 +                    if (len > 0) this.totalSize = len;
 +                } else {
 +                    if (code == 403 || code == 410) {
@@ -1014,9 +1043,13 @@ index e9a1d16..ece6eac 100644
 +                if (this.totalSize <= 0) {
 +                    throw new IOException("Could not determine remote PDF Content-Length");
 +                }
-+                int expectedFirst = (int) Math.min((long) CHUNK_SIZE, this.totalSize);
++                int expectedFirst = (int) Math.min((long) INITIAL_PROBE_BYTES, this.totalSize);
 +                byte[] buf = new byte[expectedFirst];
-+                InputStream is = conn.getInputStream();
++                ResponseBody body = response.body();
++                if (body == null) {
++                    throw new IOException("Empty body probing PDF size");
++                }
++                InputStream is = body.byteStream();
 +                int filled = 0;
 +                while (!closed && filled < expectedFirst) {
 +                    int r = is.read(buf, filled, expectedFirst - filled);
@@ -1028,7 +1061,7 @@ index e9a1d16..ece6eac 100644
 +                    this.initialFirstChunkLen = filled;
 +                }
 +            } finally {
-+                unregisterAndDisconnect(conn);
++                closeResponseQuietly(response);
 +            }
 +        }
 +
@@ -1059,14 +1092,14 @@ index e9a1d16..ece6eac 100644
 +
 +                byte[] buf = new byte[expected];
 +                int filled = 0;
-+                HttpURLConnection conn = openFollowingRedirects(this.resolvedUrl, rangeVal);
++                Response response = openFollowingRedirects(this.resolvedUrl, rangeVal);
 +                try {
-+                    int code = conn.getResponseCode();
++                    int code = response.code();
 +                    if ((code == 403 || code == 410) && !this.resolvedUrl.equals(this.originalUrl)) {
-+                        unregisterAndDisconnect(conn);
++                        closeResponseQuietly(response);
 +                        this.resolvedUrl = this.originalUrl;
-+                        conn = openFollowingRedirects(this.originalUrl, rangeVal);
-+                        code = conn.getResponseCode();
++                        response = openFollowingRedirects(this.originalUrl, rangeVal);
++                        code = response.code();
 +                    }
 +                    if (code == 200 && start > 0) {
 +                        this.rangeSupported = false;
@@ -1078,14 +1111,18 @@ index e9a1d16..ece6eac 100644
 +                        }
 +                        throw new IOException("HTTP " + code + " reading chunk " + chunkIdx);
 +                    }
-+                    InputStream is = conn.getInputStream();
++                    ResponseBody body = response.body();
++                    if (body == null) {
++                        throw new IOException("Empty body on chunk " + chunkIdx);
++                    }
++                    InputStream is = body.byteStream();
 +                    while (!closed && filled < expected) {
 +                        int r = is.read(buf, filled, expected - filled);
 +                        if (r < 0) break;
 +                        filled += r;
 +                    }
 +                } finally {
-+                    unregisterAndDisconnect(conn);
++                    closeResponseQuietly(response);
 +                }
 +
 +                if (closed) return;
@@ -1214,7 +1251,24 @@ index e9a1d16..ece6eac 100644
 +                }
 +                initialFirstChunkBuf = null;
 +                if (numChunks > 0 && !chunkReady[0]) ensureChunkLoaded(0);
-+                if (!isLinearized && numChunks > 1 && !chunkReady[numChunks - 1]) ensureChunkLoaded(numChunks - 1);
++                if (!isLinearized && numChunks > 1 && !chunkReady[numChunks - 1]) {
++                    ensureChunkLoaded(numChunks - 1);
++                } else if (isLinearized && this.rangeSupported && numChunks > 1) {
++                    // Prefetch chunks 1..3 in parallel over shared OkHttp HTTP/2 pool
++                    final int maxParallelChunk = Math.min(numChunks - 1, 3);
++                    this.parallelPrefetchPool = Executors.newFixedThreadPool(3);
++                    for (int pc = 1; pc <= maxParallelChunk; pc++) {
++                        final int targetChunk = pc;
++                        if (!chunkReady[targetChunk]) {
++                            this.parallelPrefetchPool.submit(() -> {
++                                if (closed) return;
++                                try {
++                                    ensureChunkLoaded(targetChunk);
++                                } catch (Throwable ignored) {}
++                            });
++                        }
++                    }
++                }
 +            } else {
 +                initialFirstChunkBuf = null;
 +            }
@@ -1321,15 +1375,19 @@ index e9a1d16..ece6eac 100644
 +
 +        void close() {
 +            this.closed = true;
++            if (this.parallelPrefetchPool != null) {
++                this.parallelPrefetchPool.shutdownNow();
++                this.parallelPrefetchPool = null;
++            }
 +            if (this.prefetchThread != null) {
 +                this.prefetchThread.interrupt();
 +                this.prefetchThread = null;
 +            }
 +            synchronized (connLock) {
-+                for (HttpURLConnection conn : activeConnections) {
-+                    try { conn.disconnect(); } catch (Throwable ignored) {}
++                for (Call call : activeCalls) {
++                    try { call.cancel(); } catch (Throwable ignored) {}
 +                }
-+                activeConnections.clear();
++                activeCalls.clear();
 +            }
 +            synchronized (ioLock) {
 +                ioLock.notifyAll();
