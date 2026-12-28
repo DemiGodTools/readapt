@@ -490,7 +490,12 @@ export const PdfViewerStage = memo(
                 <View
                   style={[
                     styles.streamLoadingOverlay,
-                    { backgroundColor: currentBgColor },
+                    {
+                      top: deadBandHeight,
+                      bottom: deadBandHeight,
+                      borderRadius: isLocked ? CARD_RADIUS : 0,
+                      backgroundColor: currentBgColor,
+                    },
                   ]}
                   pointerEvents={isSlowStream ? "auto" : "none"}
                 >
@@ -721,7 +726,9 @@ const styles = StyleSheet.create({
     gap: 12,
   },
   streamLoadingOverlay: {
-    ...StyleSheet.absoluteFillObject,
+    position: "absolute",
+    left: 0,
+    right: 0,
     alignItems: "center",
     justifyContent: "center",
     gap: 14,
