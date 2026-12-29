@@ -2,6 +2,7 @@ import { useEffect, useState, useCallback } from "react";
 import * as SecureStore from "expo-secure-store";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { DeviceEventEmitter } from "react-native";
+import { clearUsernameAvailabilityCache } from "../lib/onboarding";
 
 export const notifyAuthChange = () => {
   DeviceEventEmitter.emit("AUTH_STATE_CHANGED");
@@ -30,6 +31,7 @@ const publishAuthState = (next: AuthSnapshot) => {
 
 export const resetAuthState = () => {
   inFlightAuthCheck = null;
+  clearUsernameAvailabilityCache();
   publishAuthState({
     isLoggedIn: false,
     accessToken: "",

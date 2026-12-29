@@ -50,6 +50,7 @@ import { api, publicApi } from "../../lib/api";
 import { useToast } from "../../hooks/useToast";
 import { useUser } from "../../hooks/useUser";
 import { useNetworkStatus } from "../../hooks/useNetwork";
+import { trackEvent } from "../../lib/analytics";
 
 const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get("window");
 
@@ -1127,6 +1128,7 @@ export default function ReferralCodeScreen() {
 
   const handleConfirmSkip = () => {
     setShowConfirmSheet(false);
+    void trackEvent("referral_skipped", { is_modal: isModal });
     if (isTestMode) {
       navigation.goBack();
     } else {
@@ -1189,6 +1191,7 @@ export default function ReferralCodeScreen() {
       }
 
       updateUser?.({ hasRedeemedReferral: true });
+      void trackEvent("referral_applied", { is_modal: isModal });
 
       if (isModal) {
         navigation.goBack();

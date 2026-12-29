@@ -11,6 +11,8 @@ import pallete from '../../lib/Colors';
 import { NativeStackScreenProps } from "@react-navigation/native-stack";
 import { RootStackParamList } from '../../components/nav/MainNavigation';
 import useAuth from '../../hooks/useAuth';
+import { useUser } from '../../hooks/useUser';
+import { userHasCoreProfile } from '../../lib/onboarding';
 import { useToast } from '../../hooks/useToast';
 
 const { width, height } = Dimensions.get('window');
@@ -23,16 +25,19 @@ const SplashScreen = ({ route, navigation }: Props) => {
   const transform = useRef(new Animated.Value(50)).current;
 
   const {isLoggedIn, isLoading} = useAuth();
+  const {user, loadingUser} = useUser();
 
   useEffect(() => {
     if (!isLoading) {
       if (!isLoggedIn) {
         navigation.replace("Login");
-      } else {
+      } else if (!loadingUser && user && !userHasCoreProfile(user)) {
+        navigation.replace("ProfileCreation", { initialStep: 1 });
+      } else if (!loadingUser) {
         navigation.replace("Tabs");
       }
     }
-  }, [isLoading, isLoggedIn]);
+  }, [isLoading, isLoggedIn, loadingUser, user, navigation]);
 
   useEffect(() => {
     // Minimal entrance animation

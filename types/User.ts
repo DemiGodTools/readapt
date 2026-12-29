@@ -45,6 +45,7 @@ export interface IUser {
   profession?: string;
   interests?: string[];
   visibility?: "Public" | "Private";
+  hasCoreProfile?: boolean;
   isProfileCompleted?: boolean;
   usernameLastChangedAt?: Date | string | null;
   referralCode?: string;

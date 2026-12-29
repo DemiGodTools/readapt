@@ -58,6 +58,7 @@ import { ISeries } from "../../types/Series";
 import CachedImage, { isRenderableUrl, prefetchImages } from "../../components/props/CachedImage";
 import ProfileSkeleton from "../../components/props/ProfileSkeleton";
 import UpgradeSheet from "../../components/props/UpgradeSheet";
+import CompleteProfileCard from "../../components/props/CompleteProfileCard";
 import EarlyBadgeUnlockModal from "../../components/props/EarlyBadgeUnlockModal";
 import { RootStackParamList } from "../../components/nav/MainNavigation";
 import { useToast } from "../../hooks/useToast";
@@ -1995,6 +1996,9 @@ const ProfileScreen = () => {
             <ChevronRight color="rgba(255,255,255,0.65)" />
           </View>
         </Pressable>
+
+        {/* Resume Tier 2 Profile Polish Banner */}
+        <CompleteProfileCard user={user} compact />
 
         {/* Streak */}
         <Pressable

@@ -29,6 +29,7 @@ import { api, getAccountDeletionUrl, setApiAccessToken, setApiUserEmail } from "
 import { hydrateRecentReadsFromUser } from "../../lib/userStorage";
 import { useNetworkStatus } from "../../hooks/useNetwork";
 import { useUser } from "../../hooks/useUser";
+import { userHasCoreProfile } from "../../lib/onboarding";
 
 type Props = {
   route: RouteProp<ParamListBase, "Login">;
@@ -131,10 +132,14 @@ const TactilePillButton = ({
 const Login = ({ navigation }: Props) => {
   const { isLoggedIn, isLoading } = useAuth();
   const { showToast } = useToast();
-  const { reload, setAuthSession } = useUser() as any;
+  const { reload, setAuthSession, user, loadingUser } = useUser() as any;
   const [activeAuthMode, setActiveAuthMode] = useState<"cached" | "new" | null>(
     null
   );
+  const [authError, setAuthError] = useState<{
+    message: string;
+    retryMode: "cached" | "new";
+  } | null>(null);
   const { isConnected } = useNetworkStatus();
 
   const [cachedUser, setCachedUser] = useState<any>(null);
@@ -253,16 +258,21 @@ const Login = ({ navigation }: Props) => {
   }, []);
 
   useEffect(() => {
-    if (!isLoading && isLoggedIn && !isHandlingLoginRef.current) {
-      navigation.replace("Tabs");
+    if (!isLoading && isLoggedIn && !loadingUser && !isHandlingLoginRef.current) {
+      if (user && !userHasCoreProfile(user)) {
+        navigation.replace("ProfileCreation", { initialStep: 1 });
+      } else {
+        navigation.replace("Tabs");
+      }
     }
-  }, [isLoading, isLoggedIn, navigation]);
+  }, [isLoading, isLoggedIn, loadingUser, user, navigation]);
 
   const handleGoogleSignIn = async (useAnotherAccount = false) => {
     if (isAuthInFlightRef.current || isLoadingUi) return;
     isAuthInFlightRef.current = true;
 
     try {
+      setAuthError(null);
       setActiveAuthMode(useAnotherAccount ? "new" : "cached");
       await withTimeout(
         GoogleSignin.hasPlayServices({
@@ -310,10 +320,13 @@ const Login = ({ navigation }: Props) => {
       }
 
       if (idToken || accessToken) {
-        await handleBackendLogin({
-          idToken,
-          googleAccessToken: accessToken,
-        });
+        await handleBackendLogin(
+          {
+            idToken,
+            googleAccessToken: accessToken,
+          },
+          useAnotherAccount ? "new" : "cached"
+        );
       } else {
         throw new Error("Failed to retrieve Google tokens");
       }
@@ -323,15 +336,15 @@ const Login = ({ navigation }: Props) => {
       } else if (error.code === statusCodes.IN_PROGRESS) {
         console.log("Google Sign-In already in progress");
       } else if (error.code === statusCodes.PLAY_SERVICES_NOT_AVAILABLE) {
-        Alert.alert(
-          "Google Play Services",
-          "Google Play Services are unavailable or need an update."
-        );
+        setAuthError({
+          message: "Google Play Services are unavailable or need an update.",
+          retryMode: useAnotherAccount ? "new" : "cached",
+        });
       } else {
-        Alert.alert(
-          "Sign-In Failed",
-          error.message || "An unexpected error occurred."
-        );
+        setAuthError({
+          message: error.message || "An unexpected error occurred during sign-in.",
+          retryMode: useAnotherAccount ? "new" : "cached",
+        });
       }
     } finally {
       isAuthInFlightRef.current = false;
@@ -339,21 +352,34 @@ const Login = ({ navigation }: Props) => {
     }
   };
 
-  const handleBackendLogin = async (payload: {
-    idToken?: string;
-    googleAccessToken?: string;
-  }): Promise<void> => {
+  const handleBackendLogin = async (
+    payload: {
+      idToken?: string;
+      googleAccessToken?: string;
+    },
+    retryMode: "cached" | "new" = "new"
+  ): Promise<void> => {
     if (isConnected === false) {
-      showToast({ title: "No internet connection. Please check your network." });
+      setAuthError({
+        message: "No internet connection. Please check your network and retry.",
+        retryMode,
+      });
       return;
     }
     isHandlingLoginRef.current = true;
     let persistedToken = false;
     try {
-      const { data } = await api.post(BACKEND_LOGIN_URL, {
-        provider: "google",
-        ...payload,
-      });
+      const { data } = await api.post(
+        BACKEND_LOGIN_URL,
+        {
+          provider: "google",
+          ...payload,
+        },
+        {
+          timeout: 12000,
+          headers: { "x-skip-retry": "1" },
+        }
+      );
 
       if (!data?.token) {
         throw new Error(data?.message || "Invalid authentication response from server.");
@@ -409,10 +435,8 @@ const Login = ({ navigation }: Props) => {
         await reload(data.token);
       }
 
-      if (data?.isNewUser) {
-        navigation.replace("ProfileCreation");
-      } else if (data?.user?.isProfileCompleted === false && !data?.user?.profession?.trim()) {
-        navigation.replace("ProfileCreation");
+      if (data?.isNewUser || !userHasCoreProfile(data?.user)) {
+        navigation.replace("ProfileCreation", { initialStep: 0 });
       } else {
         navigation.replace("Tabs");
       }
@@ -426,10 +450,13 @@ const Login = ({ navigation }: Props) => {
       const errorMsg =
         err.response?.data?.message ||
         (err.message === "Network Error" || err.code === "ERR_NETWORK" || err.code === "ECONNABORTED"
-          ? "Unable to reach server. Please check your internet connection and try again."
+          ? "Unable to reach server. Please check your internet connection and tap Retry."
           : err.message) ||
         "Authentication failed. Please try again.";
-      Alert.alert("Sign-In Error", errorMsg);
+      setAuthError({
+        message: errorMsg,
+        retryMode,
+      });
     }
   };
 
@@ -525,6 +552,19 @@ const Login = ({ navigation }: Props) => {
                   Manage Deletion Request
                 </Text>
               </TactilePillButton>
+            </View>
+          )}
+
+          {authError && (
+            <View style={styles.authErrorBanner}>
+              <Text style={styles.authErrorText}>{authError.message}</Text>
+              <Pressable
+                onPress={() => handleGoogleSignIn(authError.retryMode === "new")}
+                disabled={isLoadingUi}
+                style={styles.authErrorRetryBtn}
+              >
+                <Text style={styles.authErrorRetryText}>Retry</Text>
+              </Pressable>
             </View>
           )}
 
@@ -860,6 +900,36 @@ const styles = StyleSheet.create({
   deletionCardBtnText: {
     color: "#090D16",
     fontSize: 13.5,
+    fontWeight: "700",
+  },
+  authErrorBanner: {
+    flexDirection: "row",
+    alignItems: "center",
+    backgroundColor: "rgba(239, 68, 68, 0.14)",
+    borderWidth: 1,
+    borderColor: "rgba(239, 68, 68, 0.45)",
+    borderRadius: 16,
+    paddingHorizontal: 14,
+    paddingVertical: 11,
+    marginBottom: 14,
+    gap: 10,
+  },
+  authErrorText: {
+    flex: 1,
+    color: "#FECACA",
+    fontSize: 12.5,
+    lineHeight: 17,
+    fontWeight: "500",
+  },
+  authErrorRetryBtn: {
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 999,
+    backgroundColor: "#EF4444",
+  },
+  authErrorRetryText: {
+    color: "#FFFFFF",
+    fontSize: 12,
     fontWeight: "700",
   },
 });

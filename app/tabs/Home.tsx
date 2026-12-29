@@ -76,6 +76,7 @@ import StreakCelebrationModal, {
   preloadStreakCelebrationAssets,
 } from "../../components/props/StreakCelebrationModal";
 import HomeCountdownPill from "../../components/props/HomeCountdownPill";
+import CompleteProfileCard from "../../components/props/CompleteProfileCard";
 
 const { width } = Dimensions.get("window");
 const CARD_GAP = 5;
@@ -1289,6 +1290,8 @@ const HomeScreen = () => {
         </View>
 
         <HomeCountdownPill />
+
+        <CompleteProfileCard user={user} />
 
         {joinedSeriesId && seriesData && (() => {
           const isFramework = seriesData?.type === "framework";

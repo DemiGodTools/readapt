@@ -46,6 +46,7 @@ import {
 import { initPreferences } from "../../lib/preferences";
 import { ErrorBoundary } from "../props/ErrorBoundary";
 import { setAnalyticsUser, trackEvent, trackScreenView } from "../../lib/analytics";
+import { userHasCoreProfile } from "../../lib/onboarding";
 
 export type RootStackParamList = {
   Tabs: undefined;
@@ -67,7 +68,7 @@ export type RootStackParamList = {
   AllSeries: undefined;
   LikedContent: undefined;
   DailyRewards: undefined;
-  ProfileCreation: undefined; 
+  ProfileCreation: { initialStep?: number; resumeTier2?: boolean } | undefined; 
   Settings: undefined; 
   AccountInfo: undefined;
   Preferences: undefined;
@@ -113,7 +114,7 @@ const SafeTrendingBooks = withErrorBoundary(TrendingBooks);
 
 export default function MainNavigation() {
   const { isLoggedIn, isLoading } = useAuth();
-  const { user } = useUser();
+  const { user, loadingUser } = useUser();
   const routeNameRef = useRef<string | undefined>(undefined);
   const [initialPage, setInitialPage] =
     useState<keyof RootStackParamList>("Splash");
@@ -126,6 +127,8 @@ export default function MainNavigation() {
     if (!isLoading) {
       if (!isLoggedIn) {
         setInitialPage("Login");
+      } else if (!loadingUser && user && !userHasCoreProfile(user)) {
+        setInitialPage("ProfileCreation");
       } else {
         setInitialPage("Tabs");
       }
@@ -134,7 +137,7 @@ export default function MainNavigation() {
       }, 250);
       return () => clearTimeout(timer);
     }
-  }, [isLoggedIn, isLoading]);
+  }, [isLoggedIn, isLoading, loadingUser, user]);
 
   const { showToast } = useToast();
   const { isConnected } = useNetworkStatus();
