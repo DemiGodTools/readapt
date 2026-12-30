@@ -22,6 +22,16 @@ import {
 } from "../../lib/userStorage";
 import { resetSyncEngine } from "../../lib/syncEngine";
 import { resetDownloadsMemoryCache } from "../../lib/downloadManager";
+import {
+  clearPendingProfileSync,
+  flushPendingProfileSync,
+  loadPendingProfileSync,
+} from "../../lib/onboarding";
+import {
+  clearPendingAvatarUpload,
+  loadPendingAvatarUpload,
+  processPendingAvatarUpload,
+} from "../../lib/avatarUploadQueue";
 import { useNetworkStatus } from "../../hooks/useNetwork";
 import { useGlobalAudioActions } from "../../hooks/useGlobalAudio";
 
@@ -187,10 +197,18 @@ export const DataProvider = ({ children }: { children: ReactNode }) => {
         setToken(activeToken);
         setApiAccessToken(activeToken);
 
-        // Flush any queued offline reading progress BEFORE fetching /get-self
-        // so server reflects offline progress before hydrating local caches.
+        // Flush queued offline reading progress and any pending onboarding profile sync
+        // BEFORE fetching /get-self so the server reflects local state before hydrating caches.
+        let profileSyncBlocked = false;
         if (isConnectedRef.current) {
-          await flushOfflineProgressQueue();
+          const [, profileSyncResult] = await Promise.all([
+            flushOfflineProgressQueue(),
+            flushPendingProfileSync(),
+          ]);
+          profileSyncBlocked = profileSyncResult.status === "error";
+        } else {
+          const pendingProfile = await loadPendingProfileSync();
+          profileSyncBlocked = Boolean(pendingProfile);
         }
 
         if (selfAbortRef.current) {
@@ -207,21 +225,56 @@ export const DataProvider = ({ children }: { children: ReactNode }) => {
         if (controller.signal.aborted || requestEpoch !== authEpochRef.current) return;
 
         if (data?.data) {
-          setUser(data.data);
-          setApiUserEmail(data.data.email);
-          if (Array.isArray(data.data.recentReads) && data.data.recentReads.length > 0) {
-            hydrateRecentReadsFromUser(data.data._id || data.data.userId, data.data.recentReads).catch(() => {});
+          let nextUser = data.data;
+          if (profileSyncBlocked) {
+            const pending = await loadPendingProfileSync();
+            if (pending) {
+              nextUser = {
+                ...nextUser,
+                ...(pending.name !== undefined ? { name: pending.name } : {}),
+                ...(pending.username !== undefined ? { userId: pending.username } : {}),
+                ...(pending.visibility !== undefined ? { visibility: pending.visibility } : {}),
+                ...(pending.includesCore ? { hasCoreProfile: true } : {}),
+                ...(pending.includesFinish
+                  ? {
+                      profession: pending.profession ?? nextUser.profession,
+                      bio: pending.bio ?? nextUser.bio,
+                      interests: pending.interests ?? nextUser.interests,
+                      isProfileCompleted: true,
+                    }
+                  : {}),
+              };
+            }
+          }
+          // Keep optimistic local avatar preview intact while a queued upload is still pending
+          const pendingAvatar = await loadPendingAvatarUpload();
+          if (
+            pendingAvatar &&
+            nextUser?._id &&
+            String(pendingAvatar.userId) === String(nextUser._id)
+          ) {
+            nextUser = {
+              ...nextUser,
+              image: pendingAvatar.localUris.lg,
+              imageMd: pendingAvatar.localUris.md || pendingAvatar.localUris.lg,
+              imageSm: pendingAvatar.localUris.sm || pendingAvatar.localUris.lg,
+            };
+          }
+          setUser(nextUser);
+          setApiUserEmail(nextUser.email);
+          if (Array.isArray(nextUser.recentReads) && nextUser.recentReads.length > 0) {
+            hydrateRecentReadsFromUser(nextUser._id || nextUser.userId, nextUser.recentReads).catch(() => {});
           }
           AsyncStorage.setItem(
             USER_CACHE_KEY,
-            JSON.stringify(data.data)
+            JSON.stringify(nextUser)
           ).catch(() => {});
           AsyncStorage.setItem(
             "recent_session_account",
             JSON.stringify({
-              name: data.data.name,
-              email: data.data.email,
-              image: data.data.image,
+              name: nextUser.name,
+              email: nextUser.email,
+              image: nextUser.image,
             })
           ).catch(() => {});
         }
@@ -330,6 +383,8 @@ export const DataProvider = ({ children }: { children: ReactNode }) => {
       await AsyncStorage.removeItem(USER_CACHE_KEY).catch(() => {});
       await AsyncStorage.removeItem("cached_feed_data").catch(() => {});
       await clearUserRecentReadsStorage((user as any)?._id || (user as any)?.userId).catch(() => {});
+      await clearPendingProfileSync().catch(() => {});
+      await clearPendingAvatarUpload(true).catch(() => {});
       await resetSyncEngine().catch(() => {});
     } catch {}
 
@@ -362,15 +417,46 @@ export const DataProvider = ({ children }: { children: ReactNode }) => {
     };
   }, [getUser]);
 
+  // Global background resume for pending avatar uploads (mount, connectivity restore, foreground)
+  const resumePendingAvatar = useCallback(
+    (uid?: string | null) => {
+      if (!uid || !isConnectedRef.current) return;
+      void processPendingAvatarUpload({
+        currentUserId: uid,
+        allowImmediateBackoff: true,
+        onSynced: (result) => {
+          const resolvedImg =
+            result?.urls?.image || result?.user?.image || undefined;
+          if (!resolvedImg) return;
+          updateUser({
+            ...(result?.user || {}),
+            image: resolvedImg,
+            imageMd: result?.urls?.imageMd || result?.user?.imageMd || resolvedImg,
+            imageSm: result?.urls?.imageSm || result?.user?.imageSm || resolvedImg,
+          } as Partial<IUser>);
+        },
+      });
+    },
+    [updateUser]
+  );
+
   // Only refresh when connectivity actually comes back, not on every toggle
   // (the old effect fired /get-self twice during a normal cold start).
   useEffect(() => {
     const wasConnected = wasConnectedRef.current;
     wasConnectedRef.current = isConnected;
     if (isConnected && !wasConnected) {
+      resumePendingAvatar(user?._id);
       void flushOfflineProgressQueue().then(() => getUser());
     }
-  }, [isConnected, getUser]);
+  }, [isConnected, getUser, resumePendingAvatar, user?._id]);
+
+  // Resume pending avatar upload on cold mount once user + token are ready
+  useEffect(() => {
+    if (token && user?._id && isConnected) {
+      resumePendingAvatar(user._id);
+    }
+  }, [token, user?._id, isConnected, resumePendingAvatar]);
 
   // Presence Heartbeat & AppState Listener (Instant logged in detection)
   useEffect(() => {
@@ -394,8 +480,11 @@ export const DataProvider = ({ children }: { children: ReactNode }) => {
     // 2. Refresh on app foreground with 60s cooldown to avoid /get-self storms
     const FOREGROUND_COOLDOWN_MS = 60_000;
     const sub = AppState.addEventListener("change", (state) => {
-      if (state === "active" && Date.now() - lastSelfFetchRef.current > FOREGROUND_COOLDOWN_MS) {
-        getUser();
+      if (state === "active") {
+        resumePendingAvatar(user?._id);
+        if (Date.now() - lastSelfFetchRef.current > FOREGROUND_COOLDOWN_MS) {
+          getUser();
+        }
       }
     });
 
@@ -407,7 +496,7 @@ export const DataProvider = ({ children }: { children: ReactNode }) => {
         selfAbortRef.current = null;
       }
     };
-  }, [token, getUser]);
+  }, [token, getUser, resumePendingAvatar, user?._id]);
 
   const toastContextValue = useMemo(
     () => ({ toast, showToast, hideToast }),

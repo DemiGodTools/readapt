@@ -72,9 +72,12 @@ import {
   avatarUri,
   createAvatarVariants,
   ImageValidationError,
-  uploadAvatarVariants,
   validateImageAsset,
 } from "../../lib/imageUpload";
+import {
+  enqueueAvatarUploadJob,
+  processPendingAvatarUpload,
+} from "../../lib/avatarUploadQueue";
 
 const { width } = Dimensions.get("window");
 const PREVIEW_SIZE = Math.min(width * 0.82, 330);
@@ -1583,16 +1586,25 @@ const ProfileScreen = () => {
       setUploadProgress(0.08);
       setAvatarOverride(asset.uri);
 
-      const { variants, previewUri, base64Fallback } = await createAvatarVariants(asset);
+      const { variants, previewUri } = await createAvatarVariants(asset);
       if (!isMountedRef.current) return;
+      const mdUri = variants.find((v) => v.key === "md")?.uri || previewUri;
+      const smUri = variants.find((v) => v.key === "sm")?.uri || mdUri;
       setAvatarOverride(previewUri);
+      updateUser?.({ image: previewUri, imageMd: mdUri, imageSm: smUri } as any);
       setUploadProgress(0.32);
 
+      await enqueueAvatarUploadJob({
+        userId: String(user?._id || ""),
+        variants,
+      });
+
       let lastReportedRatio = 0.32;
-      const uploaded = await uploadAvatarVariants(variants, {
-        base64Fallback,
+      const queueRes = await processPendingAvatarUpload({
+        currentUserId: user?._id || "",
+        allowImmediateBackoff: true,
         onProgress: (ratio) => {
-          const next = 0.32 + ratio * 0.63; // 32% -> 95% real upload progress
+          const next = 0.32 + ratio * 0.63;
           if (next - lastReportedRatio >= 0.04 || ratio >= 1) {
             lastReportedRatio = next;
             if (isMountedRef.current) {
@@ -1600,9 +1612,17 @@ const ProfileScreen = () => {
             }
           }
         },
-        timeoutMs: 20000,
       });
 
+      if (queueRes.status !== "synced") {
+        if (isMountedRef.current) {
+          setUploadProgress(1);
+        }
+        showToast({ title: "Photo saved locally — will sync when online" });
+        return;
+      }
+
+      const uploaded = queueRes.result;
       if (isMountedRef.current) {
         setUploadProgress(1);
       }

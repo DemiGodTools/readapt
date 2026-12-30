@@ -1,7 +1,10 @@
+import AsyncStorage from "@react-native-async-storage/async-storage";
+import { api } from "./api";
 import type { IUser } from "../types/User";
 
 export const USERNAME_CACHE_TTL_MS = 180_000;
 export const USERNAME_CACHE_MAX = 60;
+export const PENDING_PROFILE_SYNC_KEY = "@pending_profile_setup_sync";
 
 export const RESERVED_USERNAMES = new Set([
   "admin",
@@ -101,7 +104,7 @@ export interface ProfileCompletionInfo {
   hasProfession: boolean;
   hasBio: boolean;
   hasInterests: boolean;
-  nextTier2Step: 3 | 4;
+  nextTier2Step: 3 | 4 | 5;
   missingLabels: string[];
 }
 
@@ -132,7 +135,7 @@ export const getProfileCompletionInfo = (
   if (!hasBio) missingLabels.push("Bio");
   if (!hasInterests) missingLabels.push("Interests");
 
-  const nextTier2Step: 3 | 4 = !hasPhoto || !hasProfession ? 3 : 4;
+  const nextTier2Step: 3 | 4 | 5 = !hasPhoto ? 3 : !hasProfession ? 4 : 5;
 
   return {
     percent,
@@ -143,4 +146,182 @@ export const getProfileCompletionInfo = (
     nextTier2Step,
     missingLabels,
   };
+};
+
+/* --------------------------------------------------------------------------
+ * Persistent Single-Writer Profile Sync Queue
+ * Guarantees Tier 1 / Tier 2 optimistic edits are never silently lost on
+ * offline states, timeouts, 5xx errors, or rapid back-and-forth edits.
+ * ----------------------------------------------------------------------- */
+export interface PendingProfilePayload {
+  rev: number;
+  name?: string;
+  username?: string;
+  visibility?: "Public" | "Private";
+  profession?: string;
+  bio?: string;
+  interests?: string[];
+  includesCore: boolean;
+  includesFinish: boolean;
+}
+
+export type FlushProfileSyncResult =
+  | { status: "empty" }
+  | { status: "synced"; user?: Partial<IUser> }
+  | { status: "conflict_409"; message: string; username?: string }
+  | { status: "error"; message: string; errorCode?: string };
+
+let memoryPendingPayload: PendingProfilePayload | null = null;
+let revisionCounter = 0;
+let inFlightFlush: Promise<FlushProfileSyncResult> | null = null;
+
+export const loadPendingProfileSync = async (): Promise<PendingProfilePayload | null> => {
+  if (memoryPendingPayload) return memoryPendingPayload;
+  try {
+    const raw = await AsyncStorage.getItem(PENDING_PROFILE_SYNC_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as PendingProfilePayload;
+    if (parsed && typeof parsed === "object" && typeof parsed.rev === "number") {
+      memoryPendingPayload = parsed;
+      revisionCounter = Math.max(revisionCounter, parsed.rev);
+      return parsed;
+    }
+  } catch {}
+  return null;
+};
+
+export const enqueuePendingProfileSync = async (
+  patch: Omit<PendingProfilePayload, "rev" | "includesCore" | "includesFinish"> & {
+    includesCore?: boolean;
+    includesFinish?: boolean;
+  }
+): Promise<PendingProfilePayload> => {
+  const existing = await loadPendingProfileSync();
+  revisionCounter += 1;
+  const merged: PendingProfilePayload = {
+    rev: revisionCounter,
+    name: patch.name !== undefined ? patch.name : existing?.name,
+    username: patch.username !== undefined ? patch.username : existing?.username,
+    visibility: patch.visibility !== undefined ? patch.visibility : existing?.visibility,
+    profession: patch.profession !== undefined ? patch.profession : existing?.profession,
+    bio: patch.bio !== undefined ? patch.bio : existing?.bio,
+    interests: patch.interests !== undefined ? patch.interests : existing?.interests,
+    includesCore: Boolean(existing?.includesCore || patch.includesCore),
+    includesFinish: Boolean(existing?.includesFinish || patch.includesFinish),
+  };
+  memoryPendingPayload = merged;
+  await AsyncStorage.setItem(PENDING_PROFILE_SYNC_KEY, JSON.stringify(merged)).catch(() => {});
+  return merged;
+};
+
+export const clearPendingProfileSync = async (): Promise<void> => {
+  memoryPendingPayload = null;
+  await AsyncStorage.removeItem(PENDING_PROFILE_SYNC_KEY).catch(() => {});
+};
+
+/**
+ * Serializes all pending profile-setup writes through a single in-flight promise.
+ * If a newer revision is queued while a request is in flight, it automatically loops
+ * once more so the newest edit always wins on the server.
+ */
+export const flushPendingProfileSync = async (
+  timeoutMs: number = 10_000
+): Promise<FlushProfileSyncResult> => {
+  if (inFlightFlush) {
+    return inFlightFlush;
+  }
+
+  inFlightFlush = (async (): Promise<FlushProfileSyncResult> => {
+    let lastSyncedUser: Partial<IUser> | undefined;
+
+    while (true) {
+      const pending = await loadPendingProfileSync();
+      if (!pending) {
+        return lastSyncedUser ? { status: "synced", user: lastSyncedUser } : { status: "empty" };
+      }
+
+      const targetRev = pending.rev;
+      let body: Record<string, any>;
+
+      if (pending.includesCore && pending.includesFinish) {
+        body = {
+          name: pending.name,
+          username: pending.username,
+          visibility: pending.visibility || "Public",
+          profileVisibility: pending.visibility || "Public",
+          isPrivate: pending.visibility === "Private",
+          profession: pending.profession ?? "",
+          bio: pending.bio ?? "",
+          interests: pending.interests ?? [],
+          allowOptionalProfession: true,
+        };
+      } else if (pending.includesCore) {
+        body = {
+          tier: 1,
+          name: pending.name,
+          username: pending.username,
+          visibility: pending.visibility || "Public",
+          profileVisibility: pending.visibility || "Public",
+          isPrivate: pending.visibility === "Private",
+        };
+      } else {
+        body = {
+          tier: 2,
+          profession: pending.profession ?? "",
+          bio: pending.bio ?? "",
+          interests: pending.interests ?? [],
+        };
+      }
+
+      try {
+        const res = await api.post("/update/profile-setup", body, {
+          timeout: timeoutMs,
+          headers: { "x-skip-retry": "1", "x-silent-offline": "1" },
+        });
+
+        if (!res.data?.success) {
+          return {
+            status: "error",
+            message: res.data?.message || "Failed to save profile",
+            errorCode: "server_reject",
+          };
+        }
+
+        lastSyncedUser = res.data.user;
+
+        // Only clear queue if no newer revision was enqueued while in flight
+        if (!memoryPendingPayload || memoryPendingPayload.rev === targetRev) {
+          await clearPendingProfileSync();
+          return { status: "synced", user: lastSyncedUser };
+        }
+        // Otherwise loop and flush the newer revision
+      } catch (err: any) {
+        const status = err?.response?.status;
+        if (status === 409) {
+          const message =
+            err?.response?.data?.message ||
+            "This username is already taken. Please choose another.";
+          const conflictUsername = pending.username;
+          if (conflictUsername) {
+            invalidateUsernameCache(conflictUsername);
+          }
+          // Only drop the conflicting core revision if it matches what failed
+          if (memoryPendingPayload && memoryPendingPayload.rev === targetRev) {
+            await clearPendingProfileSync();
+          }
+          return { status: "conflict_409", message, username: conflictUsername };
+        }
+
+        return {
+          status: "error",
+          message: err?.response?.data?.message || err?.message || "Network error",
+          errorCode: String(status || err?.code || "network_error").slice(0, 32),
+        };
+      }
+    }
+  })().finally(() => {
+    inFlightFlush = null;
+  });
+
+  return inFlightFlush;
 };

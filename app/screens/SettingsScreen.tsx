@@ -33,9 +33,12 @@ import { ProfessionIcon } from "../../components/props/ProfessionIcon";
 import {
   avatarUri,
   createAvatarVariants,
-  uploadAvatarVariants,
   validateImageAsset,
 } from "../../lib/imageUpload";
+import {
+  enqueueAvatarUploadJob,
+  processPendingAvatarUpload,
+} from "../../lib/avatarUploadQueue";
 import useAuth from "../../hooks/useAuth";
 
 /* --------------------------------------------------------------------------
@@ -447,27 +450,40 @@ const SettingsScreen = () => {
         setUploadProgress(5);
       }
 
-      const { variants, previewUri, base64Fallback } = await createAvatarVariants(asset);
+      const { variants, previewUri } = await createAvatarVariants(asset);
       if (!isMountedRef.current) return;
+      const mdUri = variants.find((v) => v.key === "md")?.uri || previewUri;
+      const smUri = variants.find((v) => v.key === "sm")?.uri || mdUri;
       setUploadProgress(15);
       updateUser?.({
         image: previewUri,
-        imageMd: previewUri,
-        imageSm: previewUri,
+        imageMd: mdUri,
+        imageSm: smUri,
       } as any);
 
-      const uploaded = await uploadAvatarVariants(variants, {
-        base64Fallback,
-        timeoutMs: 30000,
+      await enqueueAvatarUploadJob({
+        userId: String(user?._id || ""),
+        variants,
+      });
+
+      const queueRes = await processPendingAvatarUpload({
+        currentUserId: user?._id || "",
+        allowImmediateBackoff: true,
         onProgress: (ratio) => {
           if (!isMountedRef.current) return;
-          // Map network upload progress smoothly from 15% to 98%
           const pct = Math.round(15 + Math.max(0, Math.min(1, ratio)) * 83);
           setUploadProgress(pct);
         },
       });
 
       if (!isMountedRef.current) return;
+      if (queueRes.status !== "synced") {
+        setUploadProgress(100);
+        showToast({ title: "Photo saved locally — will sync when online" });
+        return;
+      }
+
+      const uploaded = queueRes.result;
       lastPhotoUploadAtRef.current = Date.now();
 
       if (uploaded.user) {
