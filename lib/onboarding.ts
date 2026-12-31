@@ -5,6 +5,29 @@ import type { IUser } from "../types/User";
 export const USERNAME_CACHE_TTL_MS = 180_000;
 export const USERNAME_CACHE_MAX = 60;
 export const PENDING_PROFILE_SYNC_KEY = "@pending_profile_setup_sync";
+const WARMUP_TIMEOUT_MS = 2500;
+const WARMUP_COOLDOWN_MS = 60_000;
+
+let lastCheckUsernameWarmupAt = 0;
+
+/**
+ * Zero-waste JIT warm-up for GET /api/user/check-username?warmup=1.
+ * Shared 60-second cooldown across ProfileCreation and ProfileEditSheet so we
+ * never double-warm the serverless function or touch rate limits.
+ */
+export const warmupCheckUsername = (isConnected: boolean): void => {
+  if (!isConnected) return;
+  const now = Date.now();
+  if (now - lastCheckUsernameWarmupAt < WARMUP_COOLDOWN_MS) return;
+  lastCheckUsernameWarmupAt = now;
+
+  api
+    .get("/check-username?warmup=1", {
+      timeout: WARMUP_TIMEOUT_MS,
+      headers: { "x-skip-retry": "1", "x-silent-offline": "1" },
+    })
+    .catch(() => {});
+};
 
 export const RESERVED_USERNAMES = new Set([
   "admin",

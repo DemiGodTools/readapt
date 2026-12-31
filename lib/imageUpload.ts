@@ -21,10 +21,10 @@ export const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 export const MAX_AVATAR_VARIANT_BYTES = 2 * 1024 * 1024; // Matches backend presign 2 MB cap
 export const MIN_IMAGE_EDGE = 64;
 const MAX_IMAGE_EDGE = 12_000;
-const PRESIGN_TIMEOUT_MS = 8_000;
-const DIRECT_PUT_TIMEOUT_MS = 12_000;
-const COMMIT_TIMEOUT_MS = 10_000;
-const MULTIPART_FALLBACK_TIMEOUT_MS = 12_000;
+const PRESIGN_TIMEOUT_MS = 6_000;
+const DIRECT_PUT_TIMEOUT_MS = 9_000;
+const COMMIT_TIMEOUT_MS = 7_000;
+const MULTIPART_FALLBACK_TIMEOUT_MS = 8_000;
 
 export const PENDING_AVATARS_DIR = `${FileSystem.documentDirectory || FileSystem.cacheDirectory || ""}pending-avatars/`;
 

@@ -64,20 +64,12 @@ import { RootStackParamList } from "../../components/nav/MainNavigation";
 import { useToast } from "../../hooks/useToast";
 import { useStreak } from "../../hooks/useStreak";
 import { useNetworkStatus } from "../../hooks/useNetwork";
+import { useAvatarUpload } from "../../hooks/useAvatarUpload";
 import { useQuery } from "../../lib/queryCache";
 import { copyText } from "../../lib/safeNative";
 import { getCachedRemoteConfig, syncRemoteConfig } from "../../lib/remoteConfig";
 import { getReferralShareMessage } from "../../lib/referral";
-import {
-  avatarUri,
-  createAvatarVariants,
-  ImageValidationError,
-  validateImageAsset,
-} from "../../lib/imageUpload";
-import {
-  enqueueAvatarUploadJob,
-  processPendingAvatarUpload,
-} from "../../lib/avatarUploadQueue";
+import { avatarUri } from "../../lib/imageUpload";
 
 const { width } = Dimensions.get("window");
 const PREVIEW_SIZE = Math.min(width * 0.82, 330);
@@ -1213,8 +1205,15 @@ const ProfileScreen = () => {
 
   const [isAppActive, setIsAppActive] = useState(AppState.currentState === "active");
   const [avatarOverride, setAvatarOverride] = useState<string | null>(null);
-  const [uploadingPhoto, setUploadingPhoto] = useState(false);
-  const [uploadProgress, setUploadProgress] = useState(0);
+  const {
+    isUploading: uploadingPhoto,
+    uploadProgress,
+    pickAndUploadPhoto,
+  } = useAvatarUpload({
+    onPreviewChange: (uri) => {
+      if (isMountedRef.current) setAvatarOverride(uri);
+    },
+  });
   const [photoMenuVisible, setPhotoMenuVisible] = useState(false);
   const [avatarPreviewVisible, setAvatarPreviewVisible] = useState(false);
   const [showStreakInfo, setShowStreakInfo] = useState(false);
@@ -1538,147 +1537,10 @@ const ProfileScreen = () => {
     });
   }, [previewScale, previewOpacity]);
 
-  const changePhoto = useCallback(async () => {
+  const changePhoto = useCallback(() => {
     setPhotoMenuVisible(false);
-    if (uploadingPhoto) return;
-
-    if (!isConnected) {
-      showToast({ title: "Please connect to the Internet to change your photo." });
-      return;
-    }
-
-    try {
-      const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
-      if (!permission.granted) {
-        if (!permission.canAskAgain) {
-          Alert.alert(
-            "Photo permission needed",
-            "Readapt needs access to your photos to update your profile picture.",
-            [
-              { text: "Not now", style: "cancel" },
-              {
-                text: "Open settings",
-                onPress: () => Linking.openSettings().catch(() => {}),
-              },
-            ]
-          );
-        } else {
-          showToast({ title: "Photo library permission is required." });
-        }
-        return;
-      }
-
-      const result = await ImagePicker.launchImageLibraryAsync({
-        mediaTypes: ["images" as any],
-        allowsEditing: true,
-        aspect: [1, 1],
-        quality: 0.85,
-        exif: false,
-        selectionLimit: 1,
-      });
-
-      if (result.canceled || !result.assets?.[0]) return;
-      const asset = result.assets[0];
-
-      await validateImageAsset(asset);
-
-      setUploadingPhoto(true);
-      setUploadProgress(0.08);
-      setAvatarOverride(asset.uri);
-
-      const { variants, previewUri } = await createAvatarVariants(asset);
-      if (!isMountedRef.current) return;
-      const mdUri = variants.find((v) => v.key === "md")?.uri || previewUri;
-      const smUri = variants.find((v) => v.key === "sm")?.uri || mdUri;
-      setAvatarOverride(previewUri);
-      updateUser?.({ image: previewUri, imageMd: mdUri, imageSm: smUri } as any);
-      setUploadProgress(0.32);
-
-      await enqueueAvatarUploadJob({
-        userId: String(user?._id || ""),
-        variants,
-      });
-
-      let lastReportedRatio = 0.32;
-      const queueRes = await processPendingAvatarUpload({
-        currentUserId: user?._id || "",
-        allowImmediateBackoff: true,
-        onProgress: (ratio) => {
-          const next = 0.32 + ratio * 0.63;
-          if (next - lastReportedRatio >= 0.04 || ratio >= 1) {
-            lastReportedRatio = next;
-            if (isMountedRef.current) {
-              setUploadProgress((prev) => Math.max(prev, next));
-            }
-          }
-        },
-      });
-
-      if (queueRes.status !== "synced") {
-        if (isMountedRef.current) {
-          setUploadProgress(1);
-        }
-        showToast({ title: "Photo saved locally — will sync when online" });
-        return;
-      }
-
-      const uploaded = queueRes.result;
-      if (isMountedRef.current) {
-        setUploadProgress(1);
-      }
-
-      const nextUrls = [
-        uploaded.user?.imageMd,
-        uploaded.user?.image,
-        uploaded.urls?.imageMd,
-        uploaded.urls?.image,
-      ].filter((u): u is string => typeof u === "string" && u.length > 0);
-
-      // Always update global DataContext even if user navigated away from Profile tab mid-upload
-      if (uploaded.user) {
-        updateUser?.(uploaded.user);
-      } else if (uploaded.urls) {
-        updateUser?.(uploaded.urls as any);
-      } else {
-        updateUser?.({ image: previewUri, imageMd: previewUri, imageSm: previewUri } as any);
-      }
-
-      showToast({ title: "Profile photo updated" });
-
-      if (avatarResetTimeoutRef.current) clearTimeout(avatarResetTimeoutRef.current);
-      // Warm ExpoImage cache with the new CDN URL before dropping local previewUri
-      if (nextUrls.length > 0) {
-        prefetchImages(nextUrls)
-          .catch(() => {})
-          .finally(() => {
-            if (isMountedRef.current) setAvatarOverride(null);
-          });
-      } else if (isMountedRef.current) {
-        avatarResetTimeoutRef.current = setTimeout(() => {
-          if (isMountedRef.current) setAvatarOverride(null);
-        }, 900);
-      }
-    } catch (error: any) {
-      if (isMountedRef.current) setAvatarOverride(null);
-      if (error instanceof ImageValidationError) {
-        showToast({ title: error.message });
-      } else if (error?.response?.status === 401) {
-        showToast({ title: "Your session expired. Please log in again." });
-      } else {
-        showToast({
-          title:
-            error?.response?.data?.message ||
-            error?.message ||
-            "Could not update your photo. Please try again.",
-        });
-      }
-    } finally {
-      if (isMountedRef.current) {
-        setUploadingPhoto(false);
-        setUploadProgress(0);
-      }
-    }
-  }, [isConnected, showToast, updateUser, uploadingPhoto]);
+    void pickAndUploadPhoto();
+  }, [pickAndUploadPhoto]);
 
   /* ---------------- Derived profile bits ---------------- */
   const referralCode = useMemo(() => {
@@ -1894,7 +1756,7 @@ const ProfileScreen = () => {
                 />
                 {isBusy ? (
                   <View style={styles.avatarBusy}>
-                    <CircularProgress progress={uploadProgress} />
+                    <CircularProgress progress={uploadProgress / 100} />
                   </View>
                 ) : null}
               </View>

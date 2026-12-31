@@ -1,7 +1,6 @@
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
-  Dimensions,
   Keyboard,
   KeyboardAvoidingView,
   Modal,
@@ -14,7 +13,6 @@ import {
   TouchableOpacity,
   View,
 } from "react-native";
-import * as Haptics from "expo-haptics";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import Svg, { Path } from "react-native-svg";
 import pallete from "../../lib/Colors";
@@ -24,10 +22,11 @@ import { useToast } from "../../hooks/useToast";
 import { useNetworkStatus } from "../../hooks/useNetwork";
 import { avatarUri } from "../../lib/imageUpload";
 import {
-  getDailyUsernameUsageSync,
-  incrementDailyUsernameUsage,
-  loadDailyUsernameUsage,
-} from "../../lib/usernameLimitStorage";
+  RESERVED_USERNAMES,
+  getCachedUsernameResult,
+  setCachedUsernameResult,
+  warmupCheckUsername,
+} from "../../lib/onboarding";
 import CachedImage from "./CachedImage";
 import { ProfessionIcon, PROFESSION_OPTIONS, ProfessionType } from "./ProfessionIcon";
 
@@ -40,91 +39,64 @@ const BORDER_SUBTLE = "rgba(255, 255, 255, 0.08)";
 const BORDER_HAIRLINE = "rgba(255, 255, 255, 0.06)";
 
 const ACCENT = "#00D2B4";
+const ACCENT_SOFT_BG = "rgba(0, 210, 180, 0.12)";
+const ACCENT_BORDER = "rgba(0, 210, 180, 0.28)";
+const AMBER = "#f59e0b";
 const DANGER = "#ef4444";
+
 const NAME_MAX = 40;
 const BIO_MAX = 160;
-const USERNAME_CHECK_TIMEOUT_MS = 4500;
-const USERNAME_DEBOUNCE_MS = 600;
-const USERNAME_CACHE_TTL_MS = 60_000;
-const USERNAME_THROTTLE_WINDOW_MS = 15_000;
-const USERNAME_THROTTLE_MAX = 8;
-const SAVE_COOLDOWN_MS = 1800;
+const USERNAME_DEBOUNCE_MS = 320;
+const USERNAME_CHECK_TIMEOUT_MS = 6000;
+const SAVE_TIMEOUT_MS = 12000;
+const SAVE_COOLDOWN_MS = 1200;
 
-const usernameAvailabilityCache = new Map<
-  string,
-  { available: boolean; message: string; ts: number }
->();
-const usernameCheckTimestamps: number[] = [];
-let lastUsernameWarmupAt = 0;
-
-const getCachedUsernameResult = (username: string) => {
-  const entry = usernameAvailabilityCache.get(username);
-  if (!entry) return null;
-  if (Date.now() - entry.ts > USERNAME_CACHE_TTL_MS) {
-    usernameAvailabilityCache.delete(username);
-    return null;
-  }
-  return entry;
-};
-
-const setCachedUsernameResult = (
-  username: string,
-  available: boolean,
-  message: string
-) => {
-  if (usernameAvailabilityCache.size >= 60) {
-    const oldest = usernameAvailabilityCache.keys().next().value;
-    if (oldest !== undefined) usernameAvailabilityCache.delete(oldest);
-  }
-  usernameAvailabilityCache.set(username, {
-    available,
-    message,
-    ts: Date.now(),
-  });
-};
-
-let globalSaveInFlight = false;
-let lastSaveSuccessAt = 0;
-
-const NAME_PATTERN = /^[\p{L}\p{N}][\p{L}\p{N} ._'-]*$/u;
 const USERNAME_PATTERN = /^[a-z0-9_]{3,20}$/;
-const RESERVED = new Set([
-  "admin",
-  "administrator",
-  "readapt",
-  "root",
-  "support",
-  "help",
-  "official",
-  "moderator",
-  "system",
-  "api",
-  "dev",
-  "developer",
-  "guest",
-  "null",
-  "undefined",
-]);
+
+type EditableProfession = ProfessionType | "";
 
 type Props = {
   visible: boolean;
   onClose: () => void;
   onChangePhoto?: () => void;
   isUploadingPhoto?: boolean;
+  /** 0..100 upload percentage */
   uploadProgress?: number;
+  hasPendingPhotoSync?: boolean;
 };
 
 type UsernameState = {
   checking: boolean;
   available: boolean | null;
   message: string;
+  suggestions: string[];
 };
 
+type Snapshot = {
+  name: string;
+  username: string;
+  bio: string;
+  profession: string;
+};
+
+const normalizeName = (value: string): string =>
+  value.replace(/\s+/g, " ").trim();
+
+const normalizeBio = (value: string): string =>
+  value
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n")
+    .replace(/[ \t]+/g, " ")
+    .split("\n")
+    .map((line) => line.trim())
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+
 const validateName = (value: string): string | null => {
-  const clean = value.replace(/\s+/g, " ").trim();
+  const clean = normalizeName(value);
   if (clean.length < 2) return "Name must be at least 2 characters";
   if (clean.length > NAME_MAX) return `Name must be ${NAME_MAX} characters or fewer`;
-  if (!NAME_PATTERN.test(clean)) return "That name contains unsupported characters";
   return null;
 };
 
@@ -146,16 +118,16 @@ const ProfessionChip = memo(
   ({
     option,
     isActive,
-    onSelect,
+    onToggle,
   }: {
     option: ProfessionType;
     isActive: boolean;
-    onSelect: (opt: ProfessionType) => void;
+    onToggle: (opt: ProfessionType) => void;
   }) => {
     const iconColor = isActive ? ACCENT : "#94a3b8";
     const handlePress = useCallback(() => {
-      onSelect(option);
-    }, [option, onSelect]);
+      onToggle(option);
+    }, [option, onToggle]);
 
     return (
       <TouchableOpacity
@@ -193,84 +165,55 @@ const ProfessionChip = memo(
   }
 );
 
-function ProfileEditSheetContent({
+export default function ProfileEditSheet({
+  visible,
   onClose,
   onChangePhoto,
   isUploadingPhoto,
   uploadProgress = 0,
-}: Omit<Props, "visible">) {
+  hasPendingPhotoSync = false,
+}: Props) {
   const insets = useSafeAreaInsets();
   const { user, updateUser } = useUser() as any;
   const { showToast } = useToast();
   const { isConnected } = useNetworkStatus();
 
-  const userLimitKey = useMemo(
-    () => String(user?._id || user?.email || "").trim().toLowerCase(),
-    [user?._id, user?.email]
-  );
-  const [dailyUsage, setDailyUsage] = useState(() =>
-    getDailyUsernameUsageSync(String(user?._id || user?.email || ""))
-  );
-  const isUsernameLocked = dailyUsage.remaining <= 0;
-
-  useEffect(() => {
-    if (!userLimitKey) return;
-    let active = true;
-    loadDailyUsernameUsage(userLimitKey).then((usage) => {
-      if (active && isMountedRef.current) {
-        setDailyUsage(usage);
-      }
-    });
-    return () => {
-      active = false;
-    };
-  }, [userLimitKey]);
-
   const [name, setName] = useState<string>(() => user?.name || "");
   const [username, setUsername] = useState<string>(() => user?.userId || "");
   const [bio, setBio] = useState<string>(() => user?.bio || "");
-  const [profession, setProfession] = useState<ProfessionType>(
-    () => (user?.profession as ProfessionType) || "Other"
+  const [profession, setProfession] = useState<EditableProfession>(
+    () => (user?.profession as EditableProfession) || ""
   );
   const [isSaving, setIsSaving] = useState(false);
   const [usernameState, setUsernameState] = useState<UsernameState>({
     checking: false,
-    available: true,
+    available: null,
     message: "",
+    suggestions: [],
   });
-  const [keyboardHeight, setKeyboardHeight] = useState(0);
+
+  // Snapshot captured when the sheet opens so background /get-self refreshes
+  // never flip `isDirty` or silently disable the Save button mid-edit.
+  const initialSnapshotRef = useRef<Snapshot>({
+    name: normalizeName(String(user?.name || "")),
+    username: String(user?.userId || "").trim().toLowerCase(),
+    bio: normalizeBio(String(user?.bio || "")),
+    profession: String(user?.profession || "").trim(),
+  });
+  const [snapshot, setSnapshot] = useState<Snapshot>(initialSnapshotRef.current);
 
   const isMountedRef = useRef(true);
+  const wasVisibleRef = useRef(false);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const abortRef = useRef<AbortController | null>(null);
-  const warmupAbortRef = useRef<AbortController | null>(null);
   const checkReqIdRef = useRef(0);
   const isSavingRef = useRef(false);
+  const lastSaveSuccessAtRef = useRef(0);
 
-  // Android-safe keyboard height tracking (eliminates Modal + KeyboardAvoidingView flicker/clip)
   useEffect(() => {
     isMountedRef.current = true;
-    const showSub = Keyboard.addListener(
-      Platform.OS === "ios" ? "keyboardWillShow" : "keyboardDidShow",
-      (e) => {
-        if (isMountedRef.current) {
-          setKeyboardHeight(e.endCoordinates?.height || 0);
-        }
-      }
-    );
-    const hideSub = Keyboard.addListener(
-      Platform.OS === "ios" ? "keyboardWillHide" : "keyboardDidHide",
-      () => {
-        if (isMountedRef.current) {
-          setKeyboardHeight(0);
-        }
-      }
-    );
-
     return () => {
       isMountedRef.current = false;
-      showSub.remove();
-      hideSub.remove();
     };
   }, []);
 
@@ -284,47 +227,49 @@ function ProfileEditSheetContent({
       abortRef.current.abort();
       abortRef.current = null;
     }
-    if (warmupAbortRef.current) {
-      warmupAbortRef.current.abort();
-      warmupAbortRef.current = null;
-    }
   }, []);
 
   useEffect(() => clearPendingUsernameCheck, [clearPendingUsernameCheck]);
 
-  // Silent Vercel serverless warmup on sheet open (at most once per 45s)
+  // Reset form, errors, suggestions, snapshot, and trigger shared JIT warmup on open
   useEffect(() => {
-    if (!isConnected || !user?.userId) return;
-    const now = Date.now();
-    if (now - lastUsernameWarmupAt < 45_000) return;
-    lastUsernameWarmupAt = now;
-
-    const controller = new AbortController();
-    warmupAbortRef.current = controller;
-
-    api
-      .get(
-        `/check-username?username=${encodeURIComponent(String(user.userId).toLowerCase())}`,
-        {
-          timeout: USERNAME_CHECK_TIMEOUT_MS,
-          signal: controller.signal,
-          headers: { "x-skip-retry": "1" },
-        }
-      )
-      .catch(() => {})
-      .finally(() => {
-        if (warmupAbortRef.current === controller) {
-          warmupAbortRef.current = null;
-        }
+    if (visible && !wasVisibleRef.current) {
+      const nextSnap: Snapshot = {
+        name: normalizeName(String(user?.name || "")),
+        username: String(user?.userId || "").trim().toLowerCase(),
+        bio: normalizeBio(String(user?.bio || "")),
+        profession: String(user?.profession || "").trim(),
+      };
+      initialSnapshotRef.current = nextSnap;
+      setSnapshot(nextSnap);
+      setName(String(user?.name || ""));
+      setUsername(String(user?.userId || ""));
+      setBio(String(user?.bio || ""));
+      setProfession((user?.profession as EditableProfession) || "");
+      setUsernameState({
+        checking: false,
+        available: nextSnap.username ? true : null,
+        message: "",
+        suggestions: [],
       });
-
-    return () => {
-      controller.abort();
-      if (warmupAbortRef.current === controller) {
-        warmupAbortRef.current = null;
-      }
-    };
-  }, [isConnected, user?.userId]);
+      setIsSaving(false);
+      isSavingRef.current = false;
+      clearPendingUsernameCheck();
+      warmupCheckUsername(isConnected);
+    } else if (!visible && wasVisibleRef.current) {
+      clearPendingUsernameCheck();
+      Keyboard.dismiss();
+    }
+    wasVisibleRef.current = visible;
+  }, [
+    visible,
+    isConnected,
+    user?.name,
+    user?.userId,
+    user?.bio,
+    user?.profession,
+    clearPendingUsernameCheck,
+  ]);
 
   const handleClose = useCallback(() => {
     clearPendingUsernameCheck();
@@ -334,10 +279,6 @@ function ProfileEditSheetContent({
 
   const checkUsername = useCallback(
     (value: string) => {
-      if (isUsernameLocked) {
-        clearPendingUsernameCheck();
-        return;
-      }
       const clean = value.trim().toLowerCase();
       clearPendingUsernameCheck();
 
@@ -346,12 +287,18 @@ function ProfileEditSheetContent({
           checking: false,
           available: false,
           message: "Username is required",
+          suggestions: [],
         });
         return;
       }
 
-      if (user?.userId && clean === String(user.userId).toLowerCase()) {
-        setUsernameState({ checking: false, available: true, message: "" });
+      if (snapshot.username && clean === snapshot.username) {
+        setUsernameState({
+          checking: false,
+          available: true,
+          message: "",
+          suggestions: [],
+        });
         return;
       }
 
@@ -360,24 +307,17 @@ function ProfileEditSheetContent({
           checking: false,
           available: false,
           message: "Use 3–20 letters, numbers or underscores",
+          suggestions: [],
         });
         return;
       }
 
-      if (RESERVED.has(clean)) {
+      if (RESERVED_USERNAMES.has(clean)) {
         setUsernameState({
           checking: false,
           available: false,
           message: "That username is reserved",
-        });
-        return;
-      }
-
-      if (!isConnected) {
-        setUsernameState({
-          checking: false,
-          available: null,
-          message: "Offline — will verify when saving",
+          suggestions: [],
         });
         return;
       }
@@ -388,142 +328,165 @@ function ProfileEditSheetContent({
           checking: false,
           available: cached.available,
           message: cached.message,
+          suggestions:
+            !cached.available && Array.isArray(cached.suggestions)
+              ? cached.suggestions.slice(0, 3)
+              : [],
         });
         return;
       }
 
-      const now = Date.now();
-      while (
-        usernameCheckTimestamps.length > 0 &&
-        now - usernameCheckTimestamps[0] > USERNAME_THROTTLE_WINDOW_MS
-      ) {
-        usernameCheckTimestamps.shift();
-      }
-      if (usernameCheckTimestamps.length >= USERNAME_THROTTLE_MAX) {
+      if (!isConnected) {
         setUsernameState({
           checking: false,
           available: null,
-          message: "Too many checks — you can still save",
+          message: "Offline — we'll confirm when saving",
+          suggestions: [],
         });
         return;
       }
 
       const reqId = ++checkReqIdRef.current;
-      setUsernameState({ checking: true, available: null, message: "Checking…" });
+      setUsernameState({
+        checking: true,
+        available: null,
+        message: "Checking availability…",
+        suggestions: [],
+      });
 
       timerRef.current = setTimeout(async () => {
         if (checkReqIdRef.current !== reqId || !isMountedRef.current) return;
 
-        usernameCheckTimestamps.push(Date.now());
         const controller = new AbortController();
         abortRef.current = controller;
 
-        let safetyTimer: ReturnType<typeof setTimeout> | null = null;
-        const timeoutPromise = new Promise<never>((_, reject) => {
-          safetyTimer = setTimeout(() => {
-            controller.abort();
-            reject(new Error("CHECK_TIMEOUT"));
-          }, USERNAME_CHECK_TIMEOUT_MS);
-        });
+        let timedOut = false;
+        const safetyTimer = setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, USERNAME_CHECK_TIMEOUT_MS);
 
         try {
-          const res: any = await Promise.race([
-            api.get(`/check-username?username=${encodeURIComponent(clean)}`, {
+          const res = await api.get(
+            `/check-username?username=${encodeURIComponent(clean)}`,
+            {
               signal: controller.signal,
               timeout: USERNAME_CHECK_TIMEOUT_MS,
-              headers: { "x-skip-retry": "1" },
-            }),
-            timeoutPromise,
-          ]);
+              headers: { "x-skip-retry": "1", "x-silent-offline": "1" },
+            }
+          );
 
           if (checkReqIdRef.current !== reqId || !isMountedRef.current) return;
+
           const isAvail = Boolean(res?.data?.available);
           const msg =
-            res?.data?.message || (isAvail ? "Available" : "Already taken");
-          setCachedUsernameResult(clean, isAvail, msg);
+            res?.data?.message ||
+            (isAvail ? "Username is available!" : "Username is already taken");
+          const suggestions: string[] =
+            !isAvail && Array.isArray(res?.data?.suggestions)
+              ? res.data.suggestions
+                  .filter(
+                    (s: unknown): s is string =>
+                      typeof s === "string" && s.trim().length > 0
+                  )
+                  .slice(0, 3)
+              : [];
+
+          setCachedUsernameResult(clean, isAvail, msg, suggestions);
           setUsernameState({
             checking: false,
             available: isAvail,
             message: msg,
+            suggestions,
           });
         } catch (err: any) {
           if (checkReqIdRef.current !== reqId || !isMountedRef.current) return;
+          const isCanceled =
+            !timedOut &&
+            (err?.name === "AbortError" ||
+              err?.name === "CanceledError" ||
+              err?.code === "ERR_CANCELED" ||
+              err?.message === "canceled");
+          if (isCanceled) return;
+
           const status = err?.response?.status;
           setUsernameState({
             checking: false,
             available: null,
             message:
               status === 429
-                ? "Too many checks — you can still save"
-                : "Couldn't verify — you can still save",
+                ? "Too many checks — we'll confirm on save"
+                : "Couldn't verify right now — we'll confirm on save",
+            suggestions: [],
           });
         } finally {
-          if (safetyTimer) clearTimeout(safetyTimer);
+          clearTimeout(safetyTimer);
           if (abortRef.current === controller) {
             abortRef.current = null;
           }
         }
       }, USERNAME_DEBOUNCE_MS);
     },
-    [user?.userId, isConnected, isUsernameLocked, clearPendingUsernameCheck]
+    [snapshot.username, isConnected, clearPendingUsernameCheck]
   );
 
-  const cleanName = useMemo(() => name.replace(/\s+/g, " ").trim(), [name]);
+  const handlePickSuggestion = useCallback(
+    (suggestion: string) => {
+      const clean = suggestion.trim().toLowerCase();
+      clearPendingUsernameCheck();
+      setUsername(clean);
+      setCachedUsernameResult(clean, true, "Username is available!");
+      setUsernameState({
+        checking: false,
+        available: true,
+        message: "Username is available!",
+        suggestions: [],
+      });
+    },
+    [clearPendingUsernameCheck]
+  );
+
+  const handleToggleProfession = useCallback((opt: ProfessionType) => {
+    setProfession((prev) =>
+      prev.toLowerCase() === opt.toLowerCase() ? "" : opt
+    );
+  }, []);
+
+  const cleanName = useMemo(() => normalizeName(name), [name]);
   const usernameClean = useMemo(() => username.trim().toLowerCase(), [username]);
-  const cleanBio = useMemo(
-    () => bio.replace(/[ \t]+/g, " ").replace(/\n{3,}/g, "\n\n").trim(),
-    [bio]
-  );
-  const cleanProfession =
-    profession || (user?.profession as ProfessionType) || "Other";
+  const cleanBio = useMemo(() => normalizeBio(bio), [bio]);
+  const cleanProfession = useMemo(() => String(profession || "").trim(), [profession]);
 
-  const nameError = useMemo(() => validateName(name), [name]);
-  const bioError = useMemo(() => {
-    if (cleanBio.length > 0 && cleanBio.length < 3) {
-      return "Bio must be at least 3 characters";
-    }
-    return null;
-  }, [cleanBio]);
-  const isUsernameEmpty = usernameClean.length === 0;
-  const isUsernameInvalid =
-    isUsernameEmpty ||
-    !USERNAME_PATTERN.test(usernameClean) ||
-    RESERVED.has(usernameClean);
+  const nameChanged = cleanName !== snapshot.name;
+  const usernameChanged = usernameClean !== snapshot.username;
+  const bioChanged = cleanBio !== snapshot.bio;
+  const professionChanged =
+    cleanProfession.toLowerCase() !== snapshot.profession.toLowerCase();
 
-  const usernameError = isUsernameEmpty
-    ? "Username is required"
-    : usernameState.available === false
-      ? usernameState.message || "Username unavailable"
+  const isDirty =
+    nameChanged || usernameChanged || bioChanged || professionChanged;
+
+  // Validate only changed fields so an unrelated pre-existing field never blocks saves
+  const nameError = nameChanged ? validateName(name) : null;
+  const bioError =
+    bioChanged && cleanBio.length > BIO_MAX
+      ? `Bio must be ${BIO_MAX} characters or fewer`
       : null;
 
-  const isDirty = useMemo(() => {
-    const origName = String(user?.name || "").replace(/\s+/g, " ").trim();
-    const origUser = String(user?.userId || "").trim().toLowerCase();
-    const origBio = String(user?.bio || "")
-      .replace(/[ \t]+/g, " ")
-      .replace(/\n{3,}/g, "\n\n")
-      .trim();
-    const origProf = String(user?.profession || "Other").trim().toLowerCase();
+  const isUsernameEmpty = usernameChanged && usernameClean.length === 0;
+  const isUsernameInvalid =
+    usernameChanged &&
+    (isUsernameEmpty ||
+      !USERNAME_PATTERN.test(usernameClean) ||
+      RESERVED_USERNAMES.has(usernameClean));
 
-    return (
-      cleanName !== origName ||
-      usernameClean !== origUser ||
-      cleanBio !== origBio ||
-      cleanProfession.trim().toLowerCase() !== origProf
-    );
-  }, [
-    cleanName,
-    usernameClean,
-    cleanBio,
-    cleanProfession,
-    user?.name,
-    user?.userId,
-    user?.bio,
-    user?.profession,
-  ]);
-
-  const isUsernameChanging =
-    usernameClean !== String(user?.userId || "").trim().toLowerCase();
+  const usernameError = usernameChanged
+    ? isUsernameEmpty
+      ? "Username is required"
+      : usernameState.available === false
+        ? usernameState.message || "Username unavailable"
+        : null
+    : null;
 
   const canSave =
     isDirty &&
@@ -532,26 +495,36 @@ function ProfileEditSheetContent({
     !bioError &&
     !isUsernameInvalid &&
     !usernameError &&
-    !(isUsernameLocked && isUsernameChanging) &&
-    usernameState.available !== false &&
-    !usernameState.checking;
+    !(usernameChanged && usernameState.available === false) &&
+    !(usernameChanged && usernameState.checking);
 
   const handleSaveError = useCallback(
     (error: any) => {
       const status = error?.response?.status;
+      const suggestions: string[] = Array.isArray(error?.response?.data?.suggestions)
+        ? error.response.data.suggestions
+            .filter(
+              (s: unknown): s is string =>
+                typeof s === "string" && s.trim().length > 0
+            )
+            .slice(0, 3)
+        : [];
       const message =
         status === 401
           ? "Your session expired. Please log in again."
           : status === 429
-            ? "Too many updates. Please wait a few seconds."
+            ? error?.response?.data?.message ||
+              "Too many username changes. Please try again later."
             : error?.response?.data?.message ||
               error?.message ||
               "Could not save your changes. Please try again.";
+
       if (status === 409) {
         setUsernameState({
           checking: false,
           available: false,
-          message: error?.response?.data?.message || "Already taken",
+          message: error?.response?.data?.message || "That username is already taken",
+          suggestions,
         });
       }
       showToast({ title: message });
@@ -560,10 +533,14 @@ function ProfileEditSheetContent({
   );
 
   const handleSave = useCallback(async () => {
-    if (!canSave || isSavingRef.current || globalSaveInFlight) return;
+    if (isSavingRef.current) {
+      showToast({ title: "Saving changes — please wait." });
+      return;
+    }
+    if (!canSave) return;
 
     const now = Date.now();
-    if (now - lastSaveSuccessAt < SAVE_COOLDOWN_MS) {
+    if (now - lastSaveSuccessAtRef.current < SAVE_COOLDOWN_MS) {
       showToast({ title: "Please wait a moment before saving again." });
       return;
     }
@@ -573,102 +550,57 @@ function ProfileEditSheetContent({
       return;
     }
 
+    // Send strictly changed fields for fast partial updates on the backend
+    const payload: Record<string, any> = {};
+    if (nameChanged) payload.name = cleanName;
+    if (usernameChanged) payload.username = usernameClean;
+    if (bioChanged) payload.bio = cleanBio;
+    if (professionChanged) payload.profession = cleanProfession;
+
+    if (Object.keys(payload).length === 0) return;
+
     isSavingRef.current = true;
-    globalSaveInFlight = true;
     if (isMountedRef.current) setIsSaving(true);
     clearPendingUsernameCheck();
     Keyboard.dismiss();
 
     try {
-      const res = await api.post(
-        "/update/details",
-        {
-          name: cleanName,
-          username: usernameClean,
-          bio: cleanBio,
-          profession: cleanProfession,
-        },
-        { timeout: 12000 }
-      );
+      const res = await api.post("/update/details", payload, {
+        timeout: SAVE_TIMEOUT_MS,
+      });
 
       if (!res.data?.success) {
         throw new Error(res.data?.message || "Could not update profile");
       }
 
-      lastSaveSuccessAt = Date.now();
-      if (isUsernameChanging && userLimitKey) {
-        const nextUsage = await incrementDailyUsernameUsage(userLimitKey);
-        if (isMountedRef.current) setDailyUsage(nextUsage);
-      }
-      updateUser?.(
-        res.data.user || {
-          name: cleanName,
-          userId: usernameClean,
-          bio: cleanBio,
-          profession: cleanProfession,
-        }
-      );
+      lastSaveSuccessAtRef.current = Date.now();
+      const patch = res.data.user || {
+        ...(nameChanged ? { name: cleanName } : {}),
+        ...(usernameChanged ? { userId: usernameClean } : {}),
+        ...(bioChanged ? { bio: cleanBio } : {}),
+        ...(professionChanged ? { profession: cleanProfession } : {}),
+      };
+      updateUser?.(patch);
       showToast({ title: "Profile updated" });
       if (isMountedRef.current) onClose();
     } catch (error: any) {
-      const status = error?.response?.status;
-
-      if (status === 404) {
-        try {
-          const fallback = await api.post(
-            "/update/profile-setup",
-            {
-              name: cleanName,
-              username: usernameClean,
-              profession: cleanProfession,
-              bio: cleanBio,
-              interests: user?.interests || [],
-              visibility: user?.visibility || "Public",
-            },
-            { timeout: 12000 }
-          );
-          if (fallback.data?.success) {
-            lastSaveSuccessAt = Date.now();
-            if (isUsernameChanging && userLimitKey) {
-              const nextUsage = await incrementDailyUsernameUsage(userLimitKey);
-              if (isMountedRef.current) setDailyUsage(nextUsage);
-            }
-            updateUser?.(
-              fallback.data.user || {
-                name: cleanName,
-                userId: usernameClean,
-                bio: cleanBio,
-                profession: cleanProfession,
-              }
-            );
-            showToast({ title: "Profile updated" });
-            if (isMountedRef.current) onClose();
-            return;
-          }
-        } catch (fallbackError: any) {
-          handleSaveError(fallbackError);
-          return;
-        }
-      }
-
       handleSaveError(error);
     } finally {
       isSavingRef.current = false;
-      globalSaveInFlight = false;
       if (isMountedRef.current) setIsSaving(false);
     }
   }, [
     canSave,
     isConnected,
-    clearPendingUsernameCheck,
-    isUsernameChanging,
-    userLimitKey,
-    user?.visibility,
-    user?.interests,
+    nameChanged,
+    usernameChanged,
+    bioChanged,
+    professionChanged,
     cleanName,
     usernameClean,
     cleanBio,
     cleanProfession,
+    clearPendingUsernameCheck,
     updateUser,
     onClose,
     showToast,
@@ -677,22 +609,16 @@ function ProfileEditSheetContent({
 
   const handleUsernameChange = useCallback(
     (value: string) => {
-      if (isUsernameLocked) return;
       const clean = value.replace(/[^a-zA-Z0-9_]/g, "").toLowerCase();
       setUsername(clean);
       checkUsername(clean);
     },
-    [checkUsername, isUsernameLocked]
+    [checkUsername]
   );
-
-  const dynamicBottomPadding =
-    Platform.OS === "android" && keyboardHeight > 0
-      ? Math.max(32, keyboardHeight + 24)
-      : Math.max(insets.bottom + 28, 36);
 
   return (
     <Modal
-      visible={true}
+      visible={visible}
       animationType="slide"
       transparent={false}
       statusBarTranslucent
@@ -722,16 +648,18 @@ function ProfileEditSheetContent({
 
         <KeyboardAvoidingView
           style={styles.keyboardContainer}
+          enabled={Platform.OS === "ios"}
           behavior={Platform.OS === "ios" ? "padding" : undefined}
           keyboardVerticalOffset={Platform.OS === "ios" ? 12 : 0}
         >
           <ScrollView
             keyboardShouldPersistTaps="handled"
+            keyboardDismissMode="on-drag"
             showsVerticalScrollIndicator={false}
             overScrollMode="never"
             contentContainerStyle={[
               styles.content,
-              { paddingBottom: dynamicBottomPadding },
+              { paddingBottom: Math.max(insets.bottom + 28, 36) },
             ]}
           >
             {/* Photo Row */}
@@ -782,6 +710,13 @@ function ProfileEditSheetContent({
                       ]}
                     />
                   </View>
+                ) : hasPendingPhotoSync ? (
+                  <View style={styles.pendingSyncPill}>
+                    <View style={styles.pendingSyncDot} />
+                    <Text style={styles.pendingSyncText}>
+                      Saved locally — syncing in background
+                    </Text>
+                  </View>
                 ) : null}
               </View>
             </View>
@@ -802,7 +737,7 @@ function ProfileEditSheetContent({
               <TextInput
                 style={[
                   styles.input,
-                  Boolean(nameError && name.length > 0) && styles.inputError,
+                  Boolean(nameError) && styles.inputError,
                 ]}
                 value={name}
                 onChangeText={setName}
@@ -813,7 +748,7 @@ function ProfileEditSheetContent({
                 returnKeyType="next"
                 selectionColor={ACCENT}
               />
-              {name.length > 0 && nameError ? (
+              {nameError ? (
                 <Text style={styles.helperError}>{nameError}</Text>
               ) : null}
             </View>
@@ -822,36 +757,24 @@ function ProfileEditSheetContent({
             <View style={styles.field}>
               <View style={styles.labelRow}>
                 <Text style={styles.label}>USERNAME</Text>
-                <Text
-                  style={[
-                    styles.dailyLimitCounter,
-                    isUsernameLocked && styles.dailyLimitCounterLocked,
-                  ]}
-                >
-                  {isUsernameLocked
-                    ? "0 left today"
-                    : `${dailyUsage.remaining} ${
-                        dailyUsage.remaining === 1 ? "change" : "changes"
-                      } left today`}
-                </Text>
+                <Text style={styles.limitHint}>Max 5 changes / hour</Text>
               </View>
               <View
                 style={[
                   styles.input,
                   styles.usernameRow,
-                  isUsernameLocked && styles.inputLocked,
                   Boolean(usernameError) && styles.inputError,
+                  usernameChanged &&
+                    usernameState.available === true &&
+                    !usernameError &&
+                    styles.inputSuccess,
                 ]}
               >
                 <Text style={styles.at}>@</Text>
                 <TextInput
-                  style={[
-                    styles.usernameInput,
-                    isUsernameLocked && styles.usernameInputLocked,
-                  ]}
+                  style={styles.usernameInput}
                   value={username}
                   onChangeText={handleUsernameChange}
-                  editable={!isUsernameLocked}
                   placeholder="username"
                   placeholderTextColor="rgba(148, 163, 184, 0.45)"
                   autoCapitalize="none"
@@ -860,15 +783,11 @@ function ProfileEditSheetContent({
                   returnKeyType="done"
                   selectionColor={ACCENT}
                 />
-                {!isUsernameLocked && usernameState.checking ? (
+                {usernameState.checking ? (
                   <ActivityIndicator size="small" color={ACCENT} />
                 ) : null}
               </View>
-              {isUsernameLocked ? (
-                <Text style={styles.helperError} numberOfLines={1}>
-                  Daily limit reached — come back tomorrow
-                </Text>
-              ) : usernameError ? (
+              {usernameError ? (
                 <Text style={styles.helperError}>{usernameError}</Text>
               ) : usernameState.message ? (
                 <Text
@@ -884,6 +803,25 @@ function ProfileEditSheetContent({
                   3–20 characters. Letters, numbers and underscores.
                 </Text>
               )}
+
+              {usernameState.available === false &&
+              usernameState.suggestions.length > 0 ? (
+                <View style={styles.suggestionsWrap}>
+                  <Text style={styles.suggestionsLabel}>Try available:</Text>
+                  <View style={styles.suggestionsRow}>
+                    {usernameState.suggestions.map((sug) => (
+                      <TouchableOpacity
+                        key={sug}
+                        style={styles.suggestionChip}
+                        activeOpacity={0.75}
+                        onPress={() => handlePickSuggestion(sug)}
+                      >
+                        <Text style={styles.suggestionChipText}>@{sug}</Text>
+                      </TouchableOpacity>
+                    ))}
+                  </View>
+                </View>
+              ) : null}
             </View>
 
             {/* Bio Input */}
@@ -924,19 +862,22 @@ function ProfileEditSheetContent({
               <View style={styles.labelRow}>
                 <Text style={styles.label}>PROFESSION</Text>
                 <Text style={styles.selectedProfessionBadge}>
-                  {profession || "Not specified"}
+                  {profession || "Optional"}
                 </Text>
               </View>
               <Text style={styles.professionSubHint}>
-                Select what describes you best
+                Tap again to clear your selection
               </Text>
               <View style={styles.professionGrid}>
                 {PROFESSION_OPTIONS.map((opt) => (
                   <ProfessionChip
                     key={opt}
                     option={opt}
-                    isActive={(profession || "").toLowerCase() === opt.toLowerCase()}
-                    onSelect={setProfession}
+                    isActive={
+                      Boolean(profession) &&
+                      profession.toLowerCase() === opt.toLowerCase()
+                    }
+                    onToggle={handleToggleProfession}
                   />
                 ))}
               </View>
@@ -950,7 +891,7 @@ function ProfileEditSheetContent({
                 pressed && canSave && { opacity: 0.88 },
               ]}
               onPress={handleSave}
-              disabled={!canSave}
+              disabled={!canSave && !isSaving}
             >
               {isSaving ? (
                 <ActivityIndicator size="small" color="#090c14" />
@@ -968,24 +909,6 @@ function ProfileEditSheetContent({
         </KeyboardAvoidingView>
       </View>
     </Modal>
-  );
-}
-
-export default function ProfileEditSheet({
-  visible,
-  onClose,
-  onChangePhoto,
-  isUploadingPhoto,
-  uploadProgress,
-}: Props) {
-  if (!visible) return null;
-  return (
-    <ProfileEditSheetContent
-      onClose={onClose}
-      onChangePhoto={onChangePhoto}
-      isUploadingPhoto={isUploadingPhoto}
-      uploadProgress={uploadProgress}
-    />
   );
 }
 
@@ -1081,6 +1004,30 @@ const styles = StyleSheet.create({
     borderRadius: 999,
     backgroundColor: ACCENT,
   },
+  pendingSyncPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    alignSelf: "flex-start",
+    gap: 6,
+    marginTop: 7,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 999,
+    backgroundColor: "rgba(245, 158, 11, 0.12)",
+    borderWidth: 1,
+    borderColor: "rgba(245, 158, 11, 0.28)",
+  },
+  pendingSyncDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+    backgroundColor: AMBER,
+  },
+  pendingSyncText: {
+    color: "#FCD34D",
+    fontSize: 11,
+    fontWeight: "600",
+  },
   photoInfo: {
     flex: 1,
     marginLeft: 14,
@@ -1124,6 +1071,11 @@ const styles = StyleSheet.create({
   counterOver: {
     color: DANGER,
   },
+  limitHint: {
+    color: "#64748b",
+    fontSize: 11.5,
+    fontWeight: "600",
+  },
   input: {
     backgroundColor: SURFACE_CARD,
     borderWidth: 1,
@@ -1138,19 +1090,8 @@ const styles = StyleSheet.create({
   inputError: {
     borderColor: "rgba(239, 68, 68, 0.65)",
   },
-  inputLocked: {
-    opacity: 0.6,
-  },
-  dailyLimitCounter: {
-    color: "#64748b",
-    fontSize: 11.5,
-    fontWeight: "600",
-  },
-  dailyLimitCounterLocked: {
-    color: "#f87171",
-  },
-  usernameInputLocked: {
-    color: "#94a3b8",
+  inputSuccess: {
+    borderColor: ACCENT_BORDER,
   },
   usernameRow: {
     flexDirection: "row",
@@ -1190,6 +1131,33 @@ const styles = StyleSheet.create({
     fontSize: 11.5,
     marginTop: 7,
   },
+  suggestionsWrap: {
+    marginTop: 10,
+    gap: 6,
+  },
+  suggestionsLabel: {
+    color: "#94a3b8",
+    fontSize: 11.5,
+    fontWeight: "600",
+  },
+  suggestionsRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 8,
+  },
+  suggestionChip: {
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 999,
+    backgroundColor: ACCENT_SOFT_BG,
+    borderWidth: 1,
+    borderColor: ACCENT_BORDER,
+  },
+  suggestionChipText: {
+    color: "#5EEAD4",
+    fontSize: 12.5,
+    fontWeight: "700",
+  },
   selectedProfessionBadge: {
     color: ACCENT,
     fontSize: 12,
@@ -1218,7 +1186,7 @@ const styles = StyleSheet.create({
     borderColor: BORDER_SUBTLE,
   },
   professionChipActive: {
-    backgroundColor: "rgba(0, 210, 180, 0.12)",
+    backgroundColor: ACCENT_SOFT_BG,
     borderColor: ACCENT,
   },
   professionChipText: {
@@ -1247,7 +1215,7 @@ const styles = StyleSheet.create({
     fontWeight: "800",
   },
   offlineNote: {
-    color: "#f59e0b",
+    color: AMBER,
     fontSize: 12,
     textAlign: "center",
     marginTop: 12,

@@ -27,18 +27,11 @@ import { useUser } from "../../hooks/useUser";
 import { useToast } from "../../hooks/useToast";
 import { api, getAccountDeletionUrl } from "../../lib/api";
 import { useNetworkStatus } from "../../hooks/useNetwork";
+import { useAvatarUpload } from "../../hooks/useAvatarUpload";
 import UpgradeSheet from "../../components/props/UpgradeSheet";
 import ProfileEditSheet from "../../components/props/ProfileEditSheet";
 import { ProfessionIcon } from "../../components/props/ProfessionIcon";
-import {
-  avatarUri,
-  createAvatarVariants,
-  validateImageAsset,
-} from "../../lib/imageUpload";
-import {
-  enqueueAvatarUploadJob,
-  processPendingAvatarUpload,
-} from "../../lib/avatarUploadQueue";
+import { avatarUri } from "../../lib/imageUpload";
 import useAuth from "../../hooks/useAuth";
 
 /* --------------------------------------------------------------------------
@@ -343,8 +336,12 @@ const SettingsScreen = () => {
   const { isConnected } = useNetworkStatus();
 
   const [showEditModal, setShowEditModal] = useState(false);
-  const [isUploadingPhoto, setIsUploadingPhoto] = useState(false);
-  const [uploadProgress, setUploadProgress] = useState(0);
+  const {
+    isUploading: isUploadingPhoto,
+    uploadProgress,
+    hasPendingSync: hasPendingPhotoSync,
+    pickAndUploadPhoto: handlePickPhoto,
+  } = useAvatarUpload({ cooldownMs: 3000 });
   const [visibility, setVisibility] = useState<Visibility>(
     (user?.visibility as Visibility) || "Public"
   );
@@ -356,7 +353,6 @@ const SettingsScreen = () => {
 
   // Synchronous ref-locks & cooldowns to protect free-tier DB & prevent double-taps
   const isMountedRef = useRef(true);
-  const isUploadingPhotoRef = useRef(false);
   const isUpdatingVisRef = useRef(false);
   const isDeletingRef = useRef(false);
   const isLoggingOutRef = useRef(false);
@@ -385,139 +381,6 @@ const SettingsScreen = () => {
     },
     [navigation]
   );
-
-  const lastPhotoUploadAtRef = useRef(0);
-
-  // --- Photo Upload Handling (Offline check + 3s Cooldown + Full Variant Sync + Rollback) ---
-  const handlePickPhoto = useCallback(async () => {
-    if (isUploadingPhotoRef.current) return;
-
-    const now = Date.now();
-    if (now - lastPhotoUploadAtRef.current < 3000) {
-      showToast({ title: "Please wait a moment before changing photo again." });
-      return;
-    }
-
-    if (!isConnected) {
-      showToast({ title: "Please connect to the Internet to change your photo." });
-      return;
-    }
-
-    const previousAvatar = {
-      image: user?.image,
-      imageMd: (user as any)?.imageMd,
-      imageSm: (user as any)?.imageSm,
-    };
-
-    try {
-      const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
-      if (!permission.granted) {
-        if (!permission.canAskAgain) {
-          Alert.alert(
-            "Photo permission needed",
-            "Readapt needs access to your photos to update your profile picture.",
-            [
-              { text: "Not now", style: "cancel" },
-              {
-                text: "Open settings",
-                onPress: () => Linking.openSettings().catch(() => {}),
-              },
-            ]
-          );
-        } else {
-          showToast({ title: "Photo library permission is required." });
-        }
-        return;
-      }
-
-      const result = await ImagePicker.launchImageLibraryAsync({
-        mediaTypes: ["images" as any],
-        allowsEditing: true,
-        aspect: [1, 1],
-        quality: 0.85,
-        exif: false,
-        selectionLimit: 1,
-      });
-
-      if (result.canceled || !result.assets?.[0]) return;
-
-      const asset = result.assets[0];
-      await validateImageAsset(asset);
-
-      isUploadingPhotoRef.current = true;
-      if (isMountedRef.current) {
-        setIsUploadingPhoto(true);
-        setUploadProgress(5);
-      }
-
-      const { variants, previewUri } = await createAvatarVariants(asset);
-      if (!isMountedRef.current) return;
-      const mdUri = variants.find((v) => v.key === "md")?.uri || previewUri;
-      const smUri = variants.find((v) => v.key === "sm")?.uri || mdUri;
-      setUploadProgress(15);
-      updateUser?.({
-        image: previewUri,
-        imageMd: mdUri,
-        imageSm: smUri,
-      } as any);
-
-      await enqueueAvatarUploadJob({
-        userId: String(user?._id || ""),
-        variants,
-      });
-
-      const queueRes = await processPendingAvatarUpload({
-        currentUserId: user?._id || "",
-        allowImmediateBackoff: true,
-        onProgress: (ratio) => {
-          if (!isMountedRef.current) return;
-          const pct = Math.round(15 + Math.max(0, Math.min(1, ratio)) * 83);
-          setUploadProgress(pct);
-        },
-      });
-
-      if (!isMountedRef.current) return;
-      if (queueRes.status !== "synced") {
-        setUploadProgress(100);
-        showToast({ title: "Photo saved locally — will sync when online" });
-        return;
-      }
-
-      const uploaded = queueRes.result;
-      lastPhotoUploadAtRef.current = Date.now();
-
-      if (uploaded.user) {
-        const resolvedImg =
-          uploaded.urls?.image || uploaded.user.image || previewUri;
-        updateUser?.({
-          ...uploaded.user,
-          image: resolvedImg,
-          imageMd: uploaded.urls?.imageMd || uploaded.user.imageMd || resolvedImg,
-          imageSm: uploaded.urls?.imageSm || uploaded.user.imageSm || resolvedImg,
-        });
-      } else if (uploaded.urls) {
-        const resolvedImg = uploaded.urls.image || previewUri;
-        updateUser?.({
-          image: resolvedImg,
-          imageMd: uploaded.urls.imageMd || resolvedImg,
-          imageSm: uploaded.urls.imageSm || resolvedImg,
-        } as any);
-      }
-      showToast({ title: "Profile photo updated" });
-    } catch (err: any) {
-      // Rollback all local preview URI variants so stale/broken cache never persists
-      updateUser?.(previousAvatar as any);
-      if (isMountedRef.current) {
-        showToast({ title: err?.message || "Failed to upload photo" });
-      }
-    } finally {
-      isUploadingPhotoRef.current = false;
-      if (isMountedRef.current) {
-        setIsUploadingPhoto(false);
-        setUploadProgress(0);
-      }
-    }
-  }, [isConnected, user?.image, (user as any)?.imageMd, (user as any)?.imageSm, updateUser, showToast]);
 
   const savedVisibility: Visibility =
     (user?.visibility as Visibility) || "Public";
@@ -981,6 +844,7 @@ const SettingsScreen = () => {
         onChangePhoto={handlePickPhoto}
         isUploadingPhoto={isUploadingPhoto}
         uploadProgress={uploadProgress}
+        hasPendingPhotoSync={hasPendingPhotoSync}
       />
 
       {/* Help Center Sheet (Lazy-mounted) */}
