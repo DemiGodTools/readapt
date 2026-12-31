@@ -96,20 +96,26 @@ const gradientFor = (seed: string): [string, string] => {
  * ---------------------------------------------------------------------- */
 let sharedNetworkConnected = true;
 let networkListenerInitialized = false;
+const networkRecoverListeners = new Set<() => void>();
 
 const ensureNetworkListener = () => {
   if (networkListenerInitialized) return;
   networkListenerInitialized = true;
   try {
+    const update = (next: boolean) => {
+      const wasOffline = !sharedNetworkConnected;
+      sharedNetworkConnected = next;
+      if (wasOffline && next) {
+        networkRecoverListeners.forEach((fn) => fn());
+      }
+    };
     Network.getNetworkStateAsync()
       .then((state) => {
-        sharedNetworkConnected =
-          state.isConnected !== false && state.isInternetReachable !== false;
+        update(state.isConnected !== false && state.isInternetReachable !== false);
       })
       .catch(() => {});
     Network.addNetworkStateListener((state) => {
-      sharedNetworkConnected =
-        state.isConnected !== false && state.isInternetReachable !== false;
+      update(state.isConnected !== false && state.isInternetReachable !== false);
     });
   } catch {}
 };
@@ -231,6 +237,9 @@ const CachedImage = ({
   const baseStableKey = getStableImageCacheKey(uri);
   const stableKey = getStableImageCacheKey(effectiveUri);
   const prevBaseStableKeyRef = useRef<string>(baseStableKey);
+  const prevRawUriRef = useRef<string>(uri || "");
+  const failedRef = useRef<boolean>(failed);
+  failedRef.current = failed;
   const onLoadRef = useRef(onLoad);
   onLoadRef.current = onLoad;
   const onErrorRef = useRef(onError);
@@ -295,12 +304,19 @@ const CachedImage = ({
     });
   }, [useFallbackOriginal, thumbFallbackUri]);
 
-  // A new source deserves a fresh attempt, but ignore rotating CDN signature refreshes for the same asset.
+  // A new source deserves a fresh attempt. Ignore rotating CDN signature refreshes ONLY when
+  // the image is already loaded — if it previously failed, a refreshed signed URL must retry!
   useEffect(() => {
-    if (prevBaseStableKeyRef.current === baseStableKey && loaded) {
+    const nextRawUri = uri || "";
+    const sameBase = prevBaseStableKeyRef.current === baseStableKey;
+    const sameRawUri = prevRawUriRef.current === nextRawUri;
+
+    if (sameBase && (loaded || (sameRawUri && failedRef.current))) {
       return;
     }
+
     prevBaseStableKeyRef.current = baseStableKey;
+    prevRawUriRef.current = nextRawUri;
     if (retryTimerRef.current) {
       clearTimeout(retryTimerRef.current);
       retryTimerRef.current = null;
@@ -315,19 +331,27 @@ const CachedImage = ({
         retryTimerRef.current = null;
       }
     };
-  }, [baseStableKey]);
+  }, [baseStableKey, uri]);
 
-  // Recover failed images when the app returns to foreground (only when online)
+  // Recover failed images when network comes back online OR app returns to foreground
   useEffect(() => {
     if (!failed || !isRenderableUrl(effectiveUri)) return;
+    const retryNow = () => {
+      if (!sharedNetworkConnected) return;
+      setFailed(false);
+      setLoaded(false);
+      setRetryCount((c) => c + 1);
+    };
+    networkRecoverListeners.add(retryNow);
     const sub = AppState.addEventListener("change", (state) => {
-      if (state === "active" && sharedNetworkConnected) {
-        setFailed(false);
-        setLoaded(false);
-        setRetryCount((c) => c + 1);
+      if (state === "active") {
+        retryNow();
       }
     });
-    return () => sub.remove();
+    return () => {
+      networkRecoverListeners.delete(retryNow);
+      sub.remove();
+    };
   }, [failed, effectiveUri]);
 
   const showImage = isRenderableUrl(effectiveUri) && !failed;

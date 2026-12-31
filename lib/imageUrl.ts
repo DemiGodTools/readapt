@@ -36,10 +36,18 @@ function isThumbEligibleCdnPath(url: string): boolean {
   }
 }
 
+function hasSignedUrlParams(queryAndHash: string): boolean {
+  if (!queryAndHash) return false;
+  return (
+    (queryAndHash.includes("exp=") && queryAndHash.includes("sig=")) ||
+    /[?&]authorization=/i.test(queryAndHash)
+  );
+}
+
 /**
  * Given a B2/Cloudflare CDN `.webp` URL under covers/, banners/, categories/, or series/,
  * returns its deterministic `-sm.webp` sibling URL while preserving query parameters.
- * Never returns external placeholder URLs (returns "" when missing/empty).
+ * Never rewrites HMAC-signed URLs because changing the path invalidates the signature.
  */
 export function getOptimizedThumb(
   url?: string | null,
@@ -63,6 +71,9 @@ export function getOptimizedThumb(
   }
 
   const { originAndPath, queryAndHash } = splitUrlParts(trimmed);
+  if (hasSignedUrlParams(queryAndHash)) {
+    return trimmed;
+  }
   if (
     isThumbEligibleCdnPath(trimmed) &&
     /\.webp$/i.test(originAndPath) &&
@@ -76,9 +87,9 @@ export function getOptimizedThumb(
 }
 
 /**
- * If `url` is a deterministic `-sm.webp` thumbnail URL on B2/Cloudflare CDN,
- * returns the original `<baseName>.webp` URL (preserving query parameters)
- * so `<CachedImage>` can seamlessly fall back when a legacy object lacks `-sm.webp`.
+ * If `url` is an unsigned deterministic `-sm.webp` thumbnail URL on B2/Cloudflare CDN,
+ * returns the original `<baseName>.webp` URL so `<CachedImage>` can seamlessly fall back
+ * when a legacy object lacks `-sm.webp`. Skips HMAC-signed URLs to avoid 403 mismatch.
  */
 export function getThumbFallbackUrl(url?: string | null): string | null {
   if (!url || typeof url !== "string") return null;
@@ -86,6 +97,9 @@ export function getThumbFallbackUrl(url?: string | null): string | null {
   if (!trimmed) return null;
 
   const { originAndPath, queryAndHash } = splitUrlParts(trimmed);
+  if (hasSignedUrlParams(queryAndHash)) {
+    return null;
+  }
   if (isThumbEligibleCdnPath(trimmed) && /-sm\.webp$/i.test(originAndPath)) {
     return `${originAndPath.replace(/-sm\.webp$/i, ".webp")}${queryAndHash}`;
   }

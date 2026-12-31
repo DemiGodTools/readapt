@@ -32,6 +32,7 @@ import { useNavigation } from "@react-navigation/native";
 import useAuth from "../../hooks/useAuth";
 import { IS_EARLY_ACCESS_FREE, canUserAccessChapter } from "../../lib/entitlements";
 import { checkAndOpenSeriesGateIfBlocked } from "../../lib/seriesAccessGuard";
+import { prefetchAudioLyrics } from "../../hooks/audio/useAudioLyrics";
 import ContentCard from "../../components/props/ContentCard";
 import CachedImage from "../../components/props/CachedImage";
 import { IChapter } from "../../types/Chapter";
@@ -54,6 +55,7 @@ import {
   useAudioBufferedAheadSec,
   getTrackId,
   parseAnyDurationToSec,
+  getPrefetchedStreamUrl,
 } from "../../hooks/useGlobalAudio";
 import Reanimated, {
   useSharedValue,
@@ -126,13 +128,28 @@ const colors = {
   surfaceVariant: "rgba(255, 255, 255, 0.08)",
 };
 
+const extractValidSeriesRef = (raw: any): any => {
+  if (!raw) return null;
+  if (typeof raw === "string") {
+    const clean = raw.trim();
+    return clean && clean !== "null" && clean !== "undefined" && clean !== "[object Object]"
+      ? clean
+      : null;
+  }
+  if (typeof raw === "object") {
+    const id = String(raw._id || raw.id || "").trim();
+    return id && id !== "null" && id !== "undefined" ? raw : null;
+  }
+  return null;
+};
+
 const isSignedAudioUrlExpired = (url?: string | null): boolean => {
   if (!url || typeof url !== "string") return false;
   const match = url.match(/[?&]exp=(\d+)/);
   if (!match) return false;
   const expMs = Number(match[1]);
   if (!Number.isFinite(expMs)) return false;
-  return Date.now() + 60_000 >= expMs;
+  return Date.now() + 120_000 >= expMs;
 };
 
 const { height: SCREEN_HEIGHT } = Dimensions.get("window");
@@ -158,6 +175,7 @@ const {
     preloadTrack,
     updateTrackMetadata,
     removeAllTracks,
+    setAudioQueue,
   } = useGlobalAudioActions();
   const currentTrack = useAudioCurrentTrack();
   const currentTrackId = useAudioCurrentTrackId();
@@ -402,7 +420,10 @@ const {
     if (targetId) {
       void prefetchComments(targetId, false, accessToken, user?.email);
     }
-  }, [isScreenSettled, (book as any)?._id, chapterId, accessToken, user?.email]);
+    if (book && isConnected) {
+      void prefetchAudioLyrics(book);
+    }
+  }, [isScreenSettled, (book as any)?._id, (book as any)?.lyrics, (book as any)?.transcript, chapterId, accessToken, user?.email, isConnected]);
   const mainScrollRef = useRef<ScrollView>(null);
   const isChapterFetchInFlightRef = useRef(false);
   const chapterQuestionsResolvedForRef = useRef<string | null>(null);
@@ -707,6 +728,7 @@ const {
   // Fast-path: when initialBookData lacks a direct streamUrl/media (and isn't locally downloaded),
   // fire GET /chapter/:id/stream (~150ms) in parallel with the full /chapter/:id fetch so audio
   // starts immediately without waiting for series/questions/lyrics populates.
+  // Instant Hydration on fast-path: use prefetched streamUrl from SeriesOverview when available
   useEffect(() => {
     if (!chapterId || !isConnected || isAlreadyActiveTrack) return;
     if (getSingleDownloadedSync(chapterId)) return;
@@ -725,6 +747,26 @@ const {
       initPlayable.startsWith("file://") ||
       isSignedAudioUrlExpired(initPlayable);
     if (!isInitStale) return;
+
+    const prefetchedUrl = getPrefetchedStreamUrl(chapterId);
+    if (prefetchedUrl) {
+      setBook((prev) => {
+        const cleanPrev = prev && String(prev._id) === String(chapterId) ? prev : null;
+        if (cleanPrev && (cleanPrev as any).streamUrl && !isSignedAudioUrlExpired((cleanPrev as any).streamUrl)) {
+          return cleanPrev;
+        }
+        return {
+          ...(cleanPrev || (matchingInit ? matchingInit : {})),
+          _id: String(chapterId),
+          media: (cleanPrev as any)?.media?.startsWith("file://")
+            ? (cleanPrev as any).media
+            : prefetchedUrl,
+          streamUrl: prefetchedUrl,
+        } as IChapter;
+      });
+      setIsLoading(false);
+      return;
+    }
 
     const controller = new AbortController();
     api
@@ -872,11 +914,12 @@ const {
 
         setBook((prev) => {
           const cleanPrev = prev && String(prev._id) === String(chapterId) ? prev : null;
-          // Never overwrite a known series reference with server's series: null
+          // Never overwrite a known valid series reference with server's series: null,
+          // and never keep an empty/poisoned `{}` series object.
           const preservedSeries =
-            resolvedBook!.series ||
-            cleanPrev?.series ||
-            (route?.params as any)?.seriesId ||
+            extractValidSeriesRef(resolvedBook!.series) ||
+            extractValidSeriesRef(cleanPrev?.series) ||
+            extractValidSeriesRef((route?.params as any)?.seriesId) ||
             null;
           const preservedStreamUrl =
             (resolvedBook as any)!.streamUrl || (cleanPrev as any)?.streamUrl || "";
@@ -1028,14 +1071,17 @@ const {
               (book.category as any)?._id ||
               book.category ||
               "",
-            series:
-              typeof (book as any).series === "object"
+            series: (() => {
+              const validSeries = extractValidSeriesRef((book as any).series);
+              if (!validSeries) return undefined;
+              return typeof validSeries === "object"
                 ? {
-                    _id: (book as any).series?._id,
-                    title: (book as any).series?.title,
-                    type: (book as any).series?.type,
+                    _id: validSeries._id || validSeries.id,
+                    title: validSeries.title,
+                    type: validSeries.type,
                   }
-                : (book as any).series,
+                : validSeries;
+            })(),
           } as any,
           readtill: String(currentPageValue),
           total: String(safeTotal),
@@ -1167,6 +1213,9 @@ const {
     setResolvedChapterId("");
     setOwnerSeriesLookup({ chapterId: "", series: null, done: false });
     setIsDownloadedRecently(false);
+    setHasOpenedLyrics(false);
+    setShowLyrics(false);
+    flipAnim.value = 0;
     chapterQuestionsResolvedForRef.current = null;
     currentTimeRef.current = 0;
     lastAutoStartedBookIdRef.current = null;
@@ -1186,10 +1235,10 @@ const {
   const knownOwnerSeries =
     ownerSeriesLookup.chapterId === relatedBookId ? ownerSeriesLookup.series : null;
   const effectiveSeries =
-    seriesData ||
-    (book as any)?.series ||
-    knownOwnerSeries ||
-    (route?.params as any)?.seriesId ||
+    extractValidSeriesRef(seriesData) ||
+    extractValidSeriesRef((book as any)?.series) ||
+    extractValidSeriesRef(knownOwnerSeries) ||
+    extractValidSeriesRef((route?.params as any)?.seriesId) ||
     null;
   const isRelatedSeriesBook = Boolean(effectiveSeries);
 
@@ -1325,6 +1374,24 @@ const {
     });
     return idx >= 0 ? idx : 0;
   }, [frameworkChapterList, (book as any)?._id, chapterId]);
+
+  // Keep global audio queue synced with the current series chapter list for auto-advance
+  useEffect(() => {
+    if (frameworkChapterList.length === 0) return;
+    const audioQueueChapters = frameworkChapterList
+      .map((entry: any) => {
+        const raw = entry?.content;
+        if (!raw || typeof raw !== "object") return null;
+        const type = String(raw.type || "audio").toLowerCase();
+        if (type === "pdf") return null;
+        return { ...raw, series: raw.series || seriesData || undefined } as IChapter;
+      })
+      .filter((c: IChapter | null): c is IChapter => Boolean(c && c._id));
+    if (audioQueueChapters.length === 0) return;
+    const activeId = String((book as any)?._id || chapterId);
+    const activeIdx = audioQueueChapters.findIndex((c: IChapter) => String(c._id) === activeId);
+    setAudioQueue(audioQueueChapters, activeIdx >= 0 ? activeIdx : 0);
+  }, [frameworkChapterList, seriesData, (book as any)?._id, chapterId, setAudioQueue]);
 
   const currentLevelNum = currentChapterIdx + 1;
   const nextChapterItem = frameworkChapterList[currentChapterIdx + 1];

@@ -40,7 +40,7 @@ import {
   type CachedChapterResult,
 } from "../../lib/chapterResultCache";
 import { useNavigation, useRoute } from "@react-navigation/native";
-import { useGlobalAudio } from "../../hooks/useGlobalAudio";
+import { useGlobalAudio, prefetchChapterStreamUrl } from "../../hooks/useGlobalAudio";
 import { canAccessChapter } from "../../lib/seriesAccessGuard";
 import { invalidateFeedCache } from "../../lib/feedClient";
 import { NativeStackNavigationProp } from "@react-navigation/native-stack";
@@ -666,6 +666,20 @@ export default function SeriesOverview() {
             [cacheKey1, JSON.stringify(fresh)],
             [cacheKey2, JSON.stringify(fresh)],
           ]).catch(() => {});
+
+          // Prefetch first unlocked audio chapter stream URL for instant playback start
+          const rawList = Array.isArray(fresh?.items) && fresh.items.length > 0
+            ? fresh.items
+            : Array.isArray(fresh?.chapters)
+            ? fresh.chapters
+            : [];
+          const firstAudioEntry = rawList.find((entry: any) => {
+            const ch = entry?.content;
+            return ch && typeof ch === "object" && (ch.type === "audio" || !ch.type) && !ch.isLocked && ch._id;
+          });
+          if (firstAudioEntry?.content?._id) {
+            void prefetchChapterStreamUrl(String(firstAudioEntry.content._id));
+          }
         }
       } catch (err: any) {
         if (!signal?.aborted) {

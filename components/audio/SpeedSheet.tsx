@@ -21,13 +21,30 @@ import Reanimated, {
 import {
   useAudioPlaybackRate,
   useGlobalAudioActions,
+  useSleepTimerMode,
+  useSleepTimerRemainingSec,
+  type SleepTimerMode,
 } from "../../hooks/useGlobalAudio";
 import { triggerTactileHaptic } from "../props/SmoothAudioSlider";
 
-const SPEED_SHEET_HEIGHT = 390;
+const SPEED_SHEET_HEIGHT = 480;
 const HERO_ROW_HEIGHT = 58;
 const SPEED_OPTIONS = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
 const PRESET_OPTIONS = [0.75, 1.0, 1.25, 1.5, 2.0];
+const SLEEP_OPTIONS: { label: string; value: SleepTimerMode }[] = [
+  { label: "Off", value: null },
+  { label: "15m", value: 15 },
+  { label: "30m", value: 30 },
+  { label: "45m", value: 45 },
+  { label: "60m", value: 60 },
+  { label: "End", value: "end_of_chapter" },
+];
+
+const formatSleepCountdown = (sec: number): string => {
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${m}:${s < 10 ? "0" : ""}${s}`;
+};
 
 const TRACK_INSET = 14;
 const PILL_GAP = 8;
@@ -43,9 +60,20 @@ const formatHeroNumber = (rate: number): string =>
 
 export const SpeedControlButton = memo(({ onPress }: { onPress: () => void }) => {
   const rate = useAudioPlaybackRate();
+  const sleepMode = useSleepTimerMode();
+  const remainingSec = useSleepTimerRemainingSec();
+  const sleepLabel =
+    sleepMode === "end_of_chapter"
+      ? " • End"
+      : remainingSec !== null && remainingSec > 0
+      ? ` • ${formatSleepCountdown(remainingSec)}`
+      : "";
   return (
-    <Pressable style={styles.speedBtn} onPress={onPress}>
-      <Text style={styles.speedBtnText}>{formatSpeedLabel(rate)}</Text>
+    <Pressable style={[styles.speedBtn, sleepMode !== null && styles.speedBtnTimerActive]} onPress={onPress}>
+      <Text style={[styles.speedBtnText, sleepMode !== null && styles.speedBtnTextTimerActive]}>
+        {formatSpeedLabel(rate)}
+        {sleepLabel}
+      </Text>
     </Pressable>
   );
 });
@@ -55,10 +83,21 @@ interface SpeedSheetProps {
   onClose: () => void;
   currentRate: number;
   onSelectRate: (rate: number) => void;
+  sleepTimerMode: SleepTimerMode;
+  sleepTimerRemainingSec: number | null;
+  onSelectSleepTimer: (mode: SleepTimerMode) => void;
 }
 
 const SpeedSheet = memo(
-  ({ visible, onClose, currentRate, onSelectRate }: SpeedSheetProps) => {
+  ({
+    visible,
+    onClose,
+    currentRate,
+    onSelectRate,
+    sleepTimerMode,
+    sleepTimerRemainingSec,
+    onSelectSleepTimer,
+  }: SpeedSheetProps) => {
     const insets = useSafeAreaInsets();
     const { width: screenWidth } = useWindowDimensions();
     const trackWidth = Math.min(screenWidth - 48, 340);
@@ -491,6 +530,49 @@ const SpeedSheet = memo(
               })}
             </View>
 
+            {/* SLEEP TIMER ROW */}
+            <View style={styles.sleepSection}>
+              <View style={styles.sleepHeaderRow}>
+                <Text style={styles.sleepTitle}>SLEEP TIMER</Text>
+                {sleepTimerMode !== null && (
+                  <Text style={styles.sleepCountdownText}>
+                    {sleepTimerMode === "end_of_chapter"
+                      ? "Stops at end of chapter"
+                      : sleepTimerRemainingSec !== null
+                      ? `${formatSleepCountdown(sleepTimerRemainingSec)} left`
+                      : ""}
+                  </Text>
+                )}
+              </View>
+              <View style={styles.sleepPillsRow}>
+                {SLEEP_OPTIONS.map((opt) => {
+                  const isActive = sleepTimerMode === opt.value;
+                  return (
+                    <Pressable
+                      key={String(opt.value)}
+                      style={[
+                        styles.sleepPill,
+                        isActive && styles.sleepPillActive,
+                      ]}
+                      onPress={() => {
+                        triggerTactileHaptic("selection");
+                        onSelectSleepTimer(opt.value);
+                      }}
+                    >
+                      <Text
+                        style={[
+                          styles.sleepPillText,
+                          isActive && styles.sleepPillTextActive,
+                        ]}
+                      >
+                        {opt.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
+
             {/* FULL-WIDTH DONE BUTTON */}
             <Pressable
               style={({ pressed }) => [
@@ -514,13 +596,18 @@ const SpeedSheet = memo(
 export const SpeedSheetContainer = memo(
   ({ visible, onClose }: { visible: boolean; onClose: () => void }) => {
     const rate = useAudioPlaybackRate();
-    const { setPlaybackRate } = useGlobalAudioActions();
+    const sleepTimerMode = useSleepTimerMode();
+    const sleepTimerRemainingSec = useSleepTimerRemainingSec();
+    const { setPlaybackRate, setSleepTimer } = useGlobalAudioActions();
     return (
       <SpeedSheet
         visible={visible}
         onClose={onClose}
         currentRate={rate}
         onSelectRate={setPlaybackRate}
+        sleepTimerMode={sleepTimerMode}
+        sleepTimerRemainingSec={sleepTimerRemainingSec}
+        onSelectSleepTimer={setSleepTimer}
       />
     );
   }
@@ -542,6 +629,65 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: "700",
     letterSpacing: 0.5,
+  },
+  speedBtnTimerActive: {
+    borderColor: "rgba(0, 210, 180, 0.55)",
+    backgroundColor: "rgba(0, 158, 136, 0.16)",
+  },
+  speedBtnTextTimerActive: {
+    color: ACCENT_BRIGHT,
+  },
+  sleepSection: {
+    marginBottom: 18,
+    paddingTop: 14,
+    borderTopWidth: 1,
+    borderTopColor: "rgba(255, 255, 255, 0.07)",
+  },
+  sleepHeaderRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    marginBottom: 10,
+  },
+  sleepTitle: {
+    fontSize: 11,
+    fontWeight: "700",
+    letterSpacing: 1,
+    color: "#94A3B8",
+  },
+  sleepCountdownText: {
+    fontSize: 11.5,
+    fontWeight: "600",
+    color: ACCENT_BRIGHT,
+    fontVariant: ["tabular-nums"],
+  },
+  sleepPillsRow: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    gap: 6,
+  },
+  sleepPill: {
+    flex: 1,
+    height: 36,
+    borderRadius: 18,
+    backgroundColor: "rgba(255, 255, 255, 0.05)",
+    borderWidth: 1,
+    borderColor: "rgba(255, 255, 255, 0.07)",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  sleepPillActive: {
+    backgroundColor: "rgba(0, 158, 136, 0.25)",
+    borderColor: ACCENT_BRIGHT,
+  },
+  sleepPillText: {
+    fontSize: 11.5,
+    fontWeight: "600",
+    color: "#CBD5E1",
+  },
+  sleepPillTextActive: {
+    color: "#FFFFFF",
+    fontWeight: "700",
   },
   speedBackdrop: {
     ...StyleSheet.absoluteFillObject,

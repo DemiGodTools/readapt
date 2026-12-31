@@ -70,6 +70,21 @@ const formatClock = (sec: number): string => {
   return `${m < 10 ? "0" : ""}${m}:${s < 10 ? "0" : ""}${s}`;
 };
 
+const sanitizeSeriesRef = (raw: any) => {
+  if (!raw) return undefined;
+  if (typeof raw === "string") {
+    const clean = raw.trim();
+    return clean && clean !== "null" && clean !== "undefined" && clean !== "[object Object]"
+      ? clean
+      : undefined;
+  }
+  if (typeof raw === "object") {
+    const id = String(raw._id || raw.id || "").trim();
+    return id && id !== "null" && id !== "undefined" ? raw : undefined;
+  }
+  return undefined;
+};
+
 const Contentprogress: React.FC<Props> = memo(
   ({
     id,
@@ -160,8 +175,9 @@ const Contentprogress: React.FC<Props> = memo(
 
     const handlePress = () => {
       if (!id) return;
+      const validSeries = sanitizeSeriesRef(series);
 
-      if (checkAndOpenSeriesGateIfBlocked({ _id: id, title, series }, user?.joinedSeries)) {
+      if (checkAndOpenSeriesGateIfBlocked({ _id: id, title, series: validSeries }, user?.joinedSeries)) {
         return;
       }
 
@@ -178,7 +194,7 @@ const Contentprogress: React.FC<Props> = memo(
             media: media || undefined,
             duration: totalSec > 0 ? totalSec : undefined,
             total: totalSec > 0 ? totalSec : undefined,
-            ...(series !== undefined ? { series } : {}),
+            ...(validSeries !== undefined ? { series: validSeries } : {}),
             ...(category !== undefined ? { category } : {}),
           },
         });
@@ -196,7 +212,7 @@ const Contentprogress: React.FC<Props> = memo(
             type: "pdf",
             media: media || undefined,
             total: resolvedTotalPages > 0 ? resolvedTotalPages : undefined,
-            ...(series !== undefined ? { series } : {}),
+            ...(validSeries !== undefined ? { series: validSeries } : {}),
             ...(category !== undefined ? { category } : {}),
           },
         });

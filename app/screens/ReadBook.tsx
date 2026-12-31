@@ -596,8 +596,26 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
   const relatedBookId = String(book?._id || activeChapterId || "");
   const knownOwnerSeries =
     ownerSeriesLookup.chapterId === relatedBookId ? ownerSeriesLookup.series : null;
+  const extractValidSeriesRef = (raw: any): any => {
+    if (!raw) return null;
+    if (typeof raw === "string") {
+      const clean = raw.trim();
+      return clean && clean !== "null" && clean !== "undefined" && clean !== "[object Object]"
+        ? clean
+        : null;
+    }
+    if (typeof raw === "object") {
+      const id = String(raw._id || raw.id || "").trim();
+      return id && id !== "null" && id !== "undefined" ? raw : null;
+    }
+    return null;
+  };
   const effectiveSeries =
-    seriesData || book?.series || knownOwnerSeries || route.params?.seriesId || null;
+    extractValidSeriesRef(seriesData) ||
+    extractValidSeriesRef(book?.series) ||
+    extractValidSeriesRef(knownOwnerSeries) ||
+    extractValidSeriesRef(route.params?.seriesId) ||
+    null;
   const isRelatedSeriesBook = Boolean(effectiveSeries);
 
   useEffect(() => {

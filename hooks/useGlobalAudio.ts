@@ -1,4 +1,5 @@
 import { useCallback, useMemo, useSyncExternalStore } from "react";
+import AsyncStorage from "@react-native-async-storage/async-storage";
 import { AppState, Platform } from "react-native";
 import * as Network from "expo-network";
 import {
@@ -14,6 +15,7 @@ import { savePlaybackProgress } from "../lib/userStorage";
 import { trackEvent, recordCrashlyticsError } from "../lib/analytics";
 
 export type StreamProtocol = "hls" | "dash" | "range-chunk" | "local";
+export type SleepTimerMode = 15 | 30 | 45 | 60 | "end_of_chapter" | null;
 
 export interface AudioStatus {
   isLoaded: boolean;
@@ -36,11 +38,39 @@ export interface AudioStoreSnapshot {
   status: AudioStatus;
   currentTrack: IChapter | null;
   currentTrackId: string;
+  sleepTimerMode: SleepTimerMode;
+  sleepTimerRemainingSec: number | null;
 }
 
 // Save the listening position at most this often while playing.
 const PROGRESS_SAVE_INTERVAL_MS = 10000;
 const LOCK_SCREEN_OPTIONS = { showSeekForward: true, showSeekBackward: true };
+const PLAYBACK_RATE_STORAGE_KEY = "@readapt_playback_rate";
+const PRE_EXPIRY_REFRESH_MS = 120_000; // Refresh signed URLs 2 minutes before expiry
+const STREAM_PREFETCH_TTL_MS = 5 * 60 * 1000; // 5 min fallback TTL if no `exp` query param
+const MAX_PREFETCHED_STREAM_URLS = 24;
+
+interface PrefetchedStreamEntry {
+  url: string;
+  expiresAt: number;
+  duration?: number;
+  title?: string;
+  fetchedAt: number;
+}
+
+const prefetchedStreamCache = new Map<string, PrefetchedStreamEntry>();
+const inflightStreamPrefetches = new Map<string, Promise<string | null>>();
+
+let proactiveRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+let sleepTimerMode: SleepTimerMode = null;
+let sleepTimerEndAt: number | null = null;
+let sleepTimerRemainingSec: number | null = null;
+let sleepTimerInterval: ReturnType<typeof setInterval> | null = null;
+let sleepFadeTimer: ReturnType<typeof setInterval> | null = null;
+let preFadeVolume: number | null = null;
+
+let audioQueue: IChapter[] = [];
+let audioQueueIndex = -1;
 
 // ==========================================
 // SINGLE-INSTANCE NATIVE AUDIO ENGINE
@@ -108,7 +138,25 @@ let storeSnapshot: AudioStoreSnapshot = {
   status: globalStatus,
   currentTrack: globalCurrentTrack,
   currentTrackId: globalCurrentTrackId,
+  sleepTimerMode,
+  sleepTimerRemainingSec,
 };
+
+// Hydrate persisted playback rate on module init
+void AsyncStorage.getItem(PLAYBACK_RATE_STORAGE_KEY)
+  .then((raw) => {
+    if (!raw) return;
+    const parsed = parseFloat(raw);
+    if (Number.isFinite(parsed) && parsed >= 0.5 && parsed <= 2.5) {
+      globalPlaybackRate = parsed;
+      globalStatus = { ...globalStatus, playbackRate: parsed };
+      if (globalPlayer) applyRateToPlayer(globalPlayer, parsed);
+      emitSnapshot();
+    }
+  })
+  .catch(() => {});
+
+export const getCurrentPlaybackRate = (): number => globalPlaybackRate;
 
 export const getTrackId = (track?: IChapter | null): string => {
   if (!track) return "";
@@ -350,6 +398,8 @@ const emitSnapshot = () => {
     status: globalStatus,
     currentTrack: globalCurrentTrack,
     currentTrackId: globalCurrentTrackId,
+    sleepTimerMode,
+    sleepTimerRemainingSec,
   };
   stateListeners.forEach((l) => {
     try {
@@ -430,13 +480,262 @@ void ensureAudioSession();
 
 const isMongoChapterId = (id: string): boolean => /^[a-f\d]{24}$/i.test(id);
 
-const isSignedUrlExpired = (url?: string | null): boolean => {
-  if (!url || typeof url !== "string") return false;
+const extractSignedUrlExpiryMs = (url?: string | null): number | null => {
+  if (!url || typeof url !== "string") return null;
   const match = url.match(/[?&]exp=(\d+)/);
-  if (!match) return false;
+  if (!match) return null;
   const expMs = Number(match[1]);
-  if (!Number.isFinite(expMs)) return false;
-  return Date.now() + 60_000 >= expMs;
+  return Number.isFinite(expMs) && expMs > 0 ? expMs : null;
+};
+
+const isSignedUrlExpired = (
+  url?: string | null,
+  bufferMs: number = PRE_EXPIRY_REFRESH_MS
+): boolean => {
+  const expMs = extractSignedUrlExpiryMs(url);
+  if (!expMs) return false;
+  return Date.now() + bufferMs >= expMs;
+};
+
+export const getPrefetchedStreamUrl = (chapterId?: string | null): string | null => {
+  const id = String(chapterId || "").trim();
+  if (!id) return null;
+  const entry = prefetchedStreamCache.get(id);
+  if (!entry) return null;
+  if (Date.now() + PRE_EXPIRY_REFRESH_MS >= entry.expiresAt || isSignedUrlExpired(entry.url)) {
+    prefetchedStreamCache.delete(id);
+    return null;
+  }
+  return entry.url;
+};
+
+/**
+ * Lightweight in-memory stream URL prefetch (called when opening book/series detail screens)
+ * so tapping Play starts ExoPlayer immediately without waiting for the /stream waterfall.
+ */
+export const prefetchChapterStreamUrl = (chapterId?: string | null): Promise<string | null> => {
+  const id = String(chapterId || "").trim();
+  if (!id || !isMongoChapterId(id)) return Promise.resolve(null);
+  if (getSingleDownloadedSync(id)?.localUri) return Promise.resolve(null);
+
+  const cached = getPrefetchedStreamUrl(id);
+  if (cached) return Promise.resolve(cached);
+
+  const existing = inflightStreamPrefetches.get(id);
+  if (existing) return existing;
+
+  const task = (async (): Promise<string | null> => {
+    try {
+      const res = await api.get(`/chapter/${id}/stream`, { timeout: 5000 });
+      const freshUrl = String(res?.data?.streamUrl || "").trim();
+      if (!freshUrl) return null;
+      const expMs =
+        Number(res?.data?.expiresAt) ||
+        extractSignedUrlExpiryMs(freshUrl) ||
+        Date.now() + STREAM_PREFETCH_TTL_MS;
+
+      if (prefetchedStreamCache.size >= MAX_PREFETCHED_STREAM_URLS) {
+        const oldestKey = prefetchedStreamCache.keys().next().value;
+        if (oldestKey) prefetchedStreamCache.delete(oldestKey);
+      }
+
+      prefetchedStreamCache.set(id, {
+        url: freshUrl,
+        expiresAt: expMs,
+        duration: Number(res?.data?.duration) || undefined,
+        title: typeof res?.data?.title === "string" ? res.data.title : undefined,
+        fetchedAt: Date.now(),
+      });
+      return freshUrl;
+    } catch {
+      return null;
+    } finally {
+      inflightStreamPrefetches.delete(id);
+    }
+  })();
+
+  inflightStreamPrefetches.set(id, task);
+  return task;
+};
+
+const clearProactiveUrlRefresh = () => {
+  if (proactiveRefreshTimer) {
+    clearTimeout(proactiveRefreshTimer);
+    proactiveRefreshTimer = null;
+  }
+};
+
+const scheduleProactiveUrlRefresh = (trackId: string, url: string, loadToken: number) => {
+  clearProactiveUrlRefresh();
+  if (!trackId || !isMongoChapterId(trackId) || !url.startsWith("http")) return;
+  const expMs = extractSignedUrlExpiryMs(url);
+  if (!expMs) return;
+
+  const delayMs = expMs - Date.now() - PRE_EXPIRY_REFRESH_MS;
+  const safeDelay = Math.max(5_000, delayMs);
+
+  proactiveRefreshTimer = setTimeout(() => {
+    proactiveRefreshTimer = null;
+    if (loadToken !== currentLoadToken || globalCurrentTrackId !== trackId) return;
+    if (!globalStatus.playing || globalStatus.isCached || globalStatus.protocol === "local") {
+      return;
+    }
+    const resumeAt = globalStatus.currentTime || lastValidPlaybackSec || 0;
+    void tryRefreshStreamUrlAndResume(trackId, loadToken, resumeAt);
+  }, safeDelay);
+};
+
+// ==========================================
+// SLEEP TIMER (WITH 2s FADE-OUT)
+// ==========================================
+const clearSleepFade = () => {
+  if (sleepFadeTimer) {
+    clearInterval(sleepFadeTimer);
+    sleepFadeTimer = null;
+  }
+  if (preFadeVolume !== null) {
+    globalVolume = preFadeVolume;
+    preFadeVolume = null;
+    if (globalPlayer) applyVolumeToPlayer(globalPlayer, globalVolume);
+    notifyVolumeListeners(globalVolume);
+  }
+};
+
+const clearSleepTimerInternal = () => {
+  if (sleepTimerInterval) {
+    clearInterval(sleepTimerInterval);
+    sleepTimerInterval = null;
+  }
+  clearSleepFade();
+  sleepTimerMode = null;
+  sleepTimerEndAt = null;
+  sleepTimerRemainingSec = null;
+  emitSnapshot();
+};
+
+const executeSleepTimerPause = () => {
+  const savedVol = preFadeVolume ?? globalVolume;
+  if (sleepTimerInterval) {
+    clearInterval(sleepTimerInterval);
+    sleepTimerInterval = null;
+  }
+  if (sleepFadeTimer) {
+    clearInterval(sleepFadeTimer);
+    sleepFadeTimer = null;
+  }
+  sleepTimerMode = null;
+  sleepTimerEndAt = null;
+  sleepTimerRemainingSec = null;
+  preFadeVolume = null;
+
+  globalPlayIntent = false;
+  playIntentLockUntil = Date.now() + 600;
+  try {
+    globalPlayer?.pause();
+  } catch (_) {}
+  globalVolume = savedVol;
+  if (globalPlayer) applyVolumeToPlayer(globalPlayer, savedVol);
+  notifyVolumeListeners(savedVol);
+  persistPlaybackProgress(true);
+  updateGlobalStatus({ playing: false, isBuffering: false }, true);
+};
+
+const setSleepTimerInternal = (mode: SleepTimerMode) => {
+  if (mode === null) {
+    clearSleepTimerInternal();
+    return;
+  }
+  if (sleepTimerInterval) {
+    clearInterval(sleepTimerInterval);
+    sleepTimerInterval = null;
+  }
+  clearSleepFade();
+  sleepTimerMode = mode;
+
+  if (mode === "end_of_chapter") {
+    sleepTimerEndAt = null;
+    sleepTimerRemainingSec = null;
+    emitSnapshot();
+    return;
+  }
+
+  const durationMs = mode * 60 * 1000;
+  sleepTimerEndAt = Date.now() + durationMs;
+  sleepTimerRemainingSec = mode * 60;
+  emitSnapshot();
+
+  sleepTimerInterval = setInterval(() => {
+    if (!sleepTimerEndAt) {
+      clearSleepTimerInternal();
+      return;
+    }
+    const remainingMs = sleepTimerEndAt - Date.now();
+    if (remainingMs <= 0) {
+      executeSleepTimerPause();
+      return;
+    }
+    // Smooth 2-second volume fade-out right before pausing
+    if (remainingMs <= 2000 && !sleepFadeTimer) {
+      preFadeVolume = globalVolume;
+      const startVol = globalVolume;
+      const steps = 10;
+      let step = 0;
+      sleepFadeTimer = setInterval(() => {
+        step += 1;
+        const factor = Math.max(0, 1 - step / steps);
+        const faded = startVol * factor;
+        if (globalPlayer) applyVolumeToPlayer(globalPlayer, faded);
+        if (step >= steps && sleepFadeTimer) {
+          clearInterval(sleepFadeTimer);
+          sleepFadeTimer = null;
+        }
+      }, 200);
+    }
+
+    const nextSec = Math.ceil(remainingMs / 1000);
+    if (nextSec !== sleepTimerRemainingSec) {
+      sleepTimerRemainingSec = nextSec;
+      emitSnapshot();
+    }
+  }, 1000);
+};
+
+// ==========================================
+// SERIES QUEUE & AUTO-ADVANCE
+// ==========================================
+export const setAudioQueue = (chapters: IChapter[], currentIndex?: number) => {
+  audioQueue = Array.isArray(chapters) ? chapters.filter(Boolean) : [];
+  if (typeof currentIndex === "number" && currentIndex >= 0 && currentIndex < audioQueue.length) {
+    audioQueueIndex = currentIndex;
+  } else if (globalCurrentTrackId) {
+    const idx = audioQueue.findIndex((c) => getTrackId(c) === globalCurrentTrackId);
+    audioQueueIndex = idx;
+  } else {
+    audioQueueIndex = audioQueue.length > 0 ? 0 : -1;
+  }
+};
+
+const tryAutoAdvanceQueue = (finishedTrackId: string): boolean => {
+  if (audioQueue.length === 0) return false;
+  let idx = audioQueue.findIndex((c) => getTrackId(c) === finishedTrackId);
+  if (idx < 0) idx = audioQueueIndex;
+  if (idx < 0 || idx + 1 >= audioQueue.length) return false;
+
+  for (let i = idx + 1; i < audioQueue.length; i += 1) {
+    const candidate = audioQueue[i] as any;
+    if (!candidate || candidate.isLocked) continue;
+    const candidateId = getTrackId(candidate);
+    if (!candidateId) continue;
+    const candidateMedia = resolveBestStreamUrl(candidate) || getPrefetchedStreamUrl(candidateId) || "";
+    if (!candidateMedia && !isMongoChapterId(candidateId)) continue;
+    audioQueueIndex = i;
+    void playTrackInternal(
+      candidateMedia ? { ...candidate, streamUrl: candidateMedia, media: candidate.media || candidateMedia } : candidate,
+      0
+    );
+    return true;
+  }
+  return false;
 };
 
 const isLikelyExpiredOrHttpStreamError = (errMsg: string): boolean =>
@@ -603,6 +902,7 @@ const stopReadinessWatchdog = () => {
 
 const destroyActivePlayer = (clearLockScreen = false) => {
   stopReadinessWatchdog();
+  clearProactiveUrlRefresh();
   try {
     globalPlayerSub?.remove();
   } catch (_) {}
@@ -709,6 +1009,15 @@ const handleNativeStatus = (
         l(trackId);
       } catch (_) {}
     });
+
+    // Respect "end_of_chapter" sleep timer: pause cleanly & do not auto-advance
+    if (sleepTimerMode === "end_of_chapter") {
+      clearSleepTimerInternal();
+      return;
+    }
+
+    // Auto-advance to the next unlocked chapter in the series queue if available
+    tryAutoAdvanceQueue(trackId);
     return;
   }
 
@@ -1041,7 +1350,15 @@ const createNativeStreamPlayer = (uri: string): AudioPlayer => {
 const playTrackInternal = async (track: IChapter, initialPositionSec = 0) => {
   if (!track) return;
   const trackId = getTrackId(track);
-  const remoteUrl = resolveBestStreamUrl(track);
+  let remoteUrl = resolveBestStreamUrl(track);
+  // Instant 0ms hit from prefetched stream URL cache (e.g. SeriesOverview prefetch)
+  if (!remoteUrl || isSignedUrlExpired(remoteUrl)) {
+    const prefetched = getPrefetchedStreamUrl(trackId);
+    if (prefetched) {
+      remoteUrl = prefetched;
+      track = { ...track, streamUrl: prefetched, media: track.media || prefetched } as IChapter;
+    }
+  }
   const protocol = detectStreamProtocol(remoteUrl);
   const safeInitialSec =
     typeof initialPositionSec === "number" && !isNaN(initialPositionSec) && initialPositionSec > 0
@@ -1199,6 +1516,11 @@ const playTrackInternal = async (track: IChapter, initialPositionSec = 0) => {
     applyRateToPlayer(player, globalPlaybackRate);
     applyVolumeToPlayer(player, globalVolume);
     attachStatusListener(player, trackId, loadToken);
+
+    // Proactively refresh signed CDN URL 2 minutes before expiry during playback
+    if (!isCached && playbackUri.startsWith("http")) {
+      scheduleProactiveUrlRefresh(trackId, playbackUri, loadToken);
+    }
 
     // If initial seek is 0, request playback immediately; if > 0, handleNativeStatus seeks on STATE_READY first.
     if (safeInitialSec === 0) {
@@ -1436,6 +1758,7 @@ const setPlaybackRateInternal = (rate: number) => {
   globalPlaybackRate = rate;
   if (globalPlayer) applyRateToPlayer(globalPlayer, rate);
   updateGlobalStatus({ playbackRate: rate }, true);
+  void AsyncStorage.setItem(PLAYBACK_RATE_STORAGE_KEY, String(rate)).catch(() => {});
 };
 
 export const setVolumeDirect = (vol: number): number => {
@@ -1561,6 +1884,12 @@ export const useAudioBufferedAheadSec = (trackId?: string): number =>
 export const useAudioPlaybackRate = (): number =>
   useAudioSelector((s) => s.status.playbackRate || 1.0);
 
+export const useSleepTimerMode = (): SleepTimerMode =>
+  useAudioSelector((s) => s.sleepTimerMode);
+
+export const useSleepTimerRemainingSec = (): number | null =>
+  useAudioSelector((s) => s.sleepTimerRemainingSec);
+
 export const useAudioDuration = (trackId?: string): number =>
   useAudioSelector((s) =>
     trackId ? (s.currentTrackId === trackId ? s.status.duration || 0 : 0) : s.status.duration || 0
@@ -1596,6 +1925,11 @@ export const useGlobalAudioActions = () => {
   const seekTo = useCallback((sec: number) => seekToInternal(sec), []);
   const setPlaybackRate = useCallback((rate: number) => setPlaybackRateInternal(rate), []);
   const setVolume = useCallback((vol: number) => setVolumeDirect(vol), []);
+  const setSleepTimer = useCallback((mode: SleepTimerMode) => setSleepTimerInternal(mode), []);
+  const setQueue = useCallback(
+    (chapters: IChapter[], currentIndex?: number) => setAudioQueue(chapters, currentIndex),
+    []
+  );
   const removeAllTracks = useCallback(() => removeAllTracksInternal(), []);
   const preloadTrack = useCallback((_track: IChapter) => {
     // No-op: ExoPlayer's native 120MB SimpleCache handles streaming/seek caching
@@ -1620,6 +1954,8 @@ export const useGlobalAudioActions = () => {
       seekTo,
       setPlaybackRate,
       setVolume,
+      setSleepTimer,
+      setAudioQueue: setQueue,
       removeAllTracks,
       preloadTrack,
       updateTrackMetadata,
@@ -1632,6 +1968,8 @@ export const useGlobalAudioActions = () => {
       seekTo,
       setPlaybackRate,
       setVolume,
+      setSleepTimer,
+      setQueue,
       removeAllTracks,
       preloadTrack,
       updateTrackMetadata,

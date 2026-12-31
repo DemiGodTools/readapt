@@ -1,13 +1,124 @@
 import { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import { FlatList } from "react-native";
+import AsyncStorage from "@react-native-async-storage/async-storage";
 import { IChapter } from "../../types/Chapter";
-import { subscribeToPlaybackTime } from "../useGlobalAudio";
+import { subscribeToPlaybackTime, getCurrentPlaybackRate } from "../useGlobalAudio";
 import { triggerTactileHaptic } from "../../components/props/SmoothAudioSlider";
 
 export type LyricLine = { time: number; text: string };
 
 const MAX_LYRICS_CACHE_ENTRIES = 30;
+const LYRICS_DISK_PREFIX = "@lyrics_cache_v1_";
+const LYRICS_FETCH_TIMEOUT_MS = 10_000;
+const LYRICS_RETRY_DELAYS_MS = [600, 1500];
 const parsedLyricsCache = new Map<string, LyricLine[]>();
+const inflightLyricsFetches = new Map<string, Promise<LyricLine[]>>();
+
+const makeDiskKey = (bookId: string, urlOrKey: string): string => {
+  if (bookId) return `${LYRICS_DISK_PREFIX}${bookId}`;
+  let hash = 0;
+  for (let i = 0; i < urlOrKey.length; i += 1) {
+    hash = (hash * 31 + urlOrKey.charCodeAt(i)) >>> 0;
+  }
+  return `${LYRICS_DISK_PREFIX}u_${hash.toString(36)}`;
+};
+
+const readDiskLyrics = async (diskKey: string): Promise<LyricLine[] | null> => {
+  try {
+    const raw = await AsyncStorage.getItem(diskKey);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) && parsed.length > 0 ? parsed : null;
+  } catch {
+    return null;
+  }
+};
+
+const writeDiskLyrics = (diskKey: string, lines: LyricLine[]) => {
+  if (!Array.isArray(lines) || lines.length === 0) return;
+  AsyncStorage.setItem(diskKey, JSON.stringify(lines)).catch(() => {});
+};
+
+const fetchLyricsWithRetry = async (
+  url: string,
+  signal?: AbortSignal
+): Promise<LyricLine[]> => {
+  const existing = inflightLyricsFetches.get(url);
+  if (existing) return existing;
+
+  const task = (async (): Promise<LyricLine[]> => {
+    let lastErr: unknown;
+    for (let attempt = 0; attempt <= LYRICS_RETRY_DELAYS_MS.length; attempt += 1) {
+      if (signal?.aborted) {
+        throw new Error("aborted");
+      }
+      const attemptController = new AbortController();
+      const onParentAbort = () => attemptController.abort();
+      signal?.addEventListener("abort", onParentAbort);
+      const timer = setTimeout(() => attemptController.abort(), LYRICS_FETCH_TIMEOUT_MS);
+
+      try {
+        const res = await fetch(url, { signal: attemptController.signal });
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        const text = await res.text();
+        if (attemptController.signal.aborted) {
+          throw new Error("aborted");
+        }
+        const parsed = parseLyrics(text);
+        return parsed;
+      } catch (err) {
+        lastErr = err;
+        if (signal?.aborted) throw err;
+        const delay = LYRICS_RETRY_DELAYS_MS[attempt];
+        if (delay !== undefined) {
+          await new Promise((resolve) => setTimeout(resolve, delay));
+        }
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onParentAbort);
+      }
+    }
+    throw lastErr || new Error("Failed to fetch lyrics");
+  })().finally(() => {
+    inflightLyricsFetches.delete(url);
+  });
+
+  inflightLyricsFetches.set(url, task);
+  return task;
+};
+
+/**
+ * Prefetches remote lyrics into RAM + disk cache before the user flips to Lyrics,
+ * so opening the lyrics card is instant on both first and repeat opens.
+ */
+export const prefetchAudioLyrics = async (book?: IChapter | null): Promise<void> => {
+  const raw = extractRawLyricsField(book || null);
+  if (typeof raw !== "string") return;
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("http://") && !trimmed.startsWith("https://")) return;
+
+  const bookId = String((book as any)?._id || "");
+  if (getCachedLyrics(trimmed)) return;
+
+  const diskKey = makeDiskKey(bookId, trimmed);
+  const diskHit = await readDiskLyrics(diskKey);
+  if (diskHit) {
+    setCachedLyrics(trimmed, diskHit);
+    return;
+  }
+
+  try {
+    const parsed = await fetchLyricsWithRetry(trimmed);
+    if (parsed.length > 0) {
+      setCachedLyrics(trimmed, parsed);
+      writeDiskLyrics(diskKey, parsed);
+    }
+  } catch {
+    // Best-effort prefetch; UI hook handles retries cleanly if opened
+  }
+};
 
 const getCachedLyrics = (key: string): LyricLine[] | undefined => {
   const hit = parsedLyricsCache.get(key);
@@ -172,37 +283,53 @@ export const parseLyrics = (raw?: string | any): LyricLine[] => {
 export const findActiveLyricIndex = (
   lines: LyricLine[],
   currentSec: number,
-  hintIdx = -1
+  hintIdx = -1,
+  playbackRate?: number
 ): number => {
   const n = lines.length;
   if (n === 0) return -1;
-  const target = currentSec + 0.15;
 
-  if (hintIdx >= 0 && hintIdx < n && lines[hintIdx].time !== -1 && lines[hintIdx].time <= target) {
-    const nextIdx = hintIdx + 1;
-    if (nextIdx >= n || lines[nextIdx].time === -1 || lines[nextIdx].time > target) {
+  // Scale lead offset dynamically with playback rate so highlights stay crisp at 0.5x–2.0x
+  const rate =
+    typeof playbackRate === "number" && Number.isFinite(playbackRate)
+      ? playbackRate
+      : getCurrentPlaybackRate();
+  const leadOffset = 0.15 * Math.min(Math.max(rate || 1, 0.75), 1.6);
+  const target = currentSec + leadOffset;
+
+  // Fast-path check around hint index
+  if (hintIdx >= 0 && hintIdx < n && lines[hintIdx].time >= 0 && lines[hintIdx].time <= target) {
+    let nextTimed = hintIdx + 1;
+    while (nextTimed < n && lines[nextTimed].time < 0) nextTimed += 1;
+    if (nextTimed >= n || lines[nextTimed].time > target) {
       return hintIdx;
     }
-    if (
-      lines[nextIdx].time <= target &&
-      (nextIdx + 1 >= n || lines[nextIdx + 1].time === -1 || lines[nextIdx + 1].time > target)
-    ) {
-      return nextIdx;
+    let afterNextTimed = nextTimed + 1;
+    while (afterNextTimed < n && lines[afterNextTimed].time < 0) afterNextTimed += 1;
+    if (lines[nextTimed].time <= target && (afterNextTimed >= n || lines[afterNextTimed].time > target)) {
+      return nextTimed;
     }
   }
 
+  // Filter/separate timed lines before binary search so interleaved untimed (`time === -1`)
+  // entries never cause valid timed lines after them to be skipped.
+  const timedIndices: number[] = [];
+  for (let i = 0; i < n; i += 1) {
+    if (lines[i].time >= 0) {
+      timedIndices.push(i);
+    }
+  }
+  const m = timedIndices.length;
+  if (m === 0) return -1;
+
   let lo = 0;
-  let hi = n - 1;
+  let hi = m - 1;
   let best = -1;
   while (lo <= hi) {
     const mid = (lo + hi) >> 1;
-    const t = lines[mid].time;
-    if (t === -1) {
-      hi = mid - 1;
-      continue;
-    }
-    if (t <= target) {
-      best = mid;
+    const origIdx = timedIndices[mid];
+    if (lines[origIdx].time <= target) {
+      best = origIdx;
       lo = mid + 1;
     } else {
       hi = mid - 1;
@@ -244,6 +371,8 @@ export function useAudioLyrics({
 
   const [transcriptions, setTranscriptions] = useState<LyricLine[]>([]);
   const [isLyricsLoading, setIsLyricsLoading] = useState(false);
+  const [lyricsError, setLyricsError] = useState(false);
+  const [retryNonce, setRetryNonce] = useState(0);
   const [activeTranscriptionIndex, setActiveTranscriptionIndex] = useState(-1);
   const [isDetached, setIsDetached] = useState(false);
 
@@ -257,21 +386,28 @@ export function useAudioLyrics({
     setIsDetached(val);
   }, []);
 
+  const retryLyrics = useCallback(() => {
+    setLyricsError(false);
+    setRetryNonce((n) => n + 1);
+  }, []);
+
   // Reset active pointers cleanly on chapter switch
   useEffect(() => {
     activeLineRef.current = -1;
     setActiveTranscriptionIndex(-1);
+    setLyricsError(false);
     setDetachedState(false);
     isUserScrollingRef.current = false;
   }, [bookId, setDetachedState]);
 
-  // Lazy load + LRU cache + AbortController (never re-runs on Like/Comment mutations)
+  // Lazy load + RAM/disk LRU cache + timeout/retry + AbortController
   useEffect(() => {
     if (!enabled) return;
 
     if (!rawLyricsField) {
       setTranscriptions([]);
       setIsLyricsLoading(false);
+      setLyricsError(false);
       return;
     }
 
@@ -280,38 +416,60 @@ export function useAudioLyrics({
       const isRemoteUrl = trimmed.startsWith("http://") || trimmed.startsWith("https://");
 
       if (isRemoteUrl) {
-        const cached = getCachedLyrics(trimmed);
+        const cached = retryNonce === 0 ? getCachedLyrics(trimmed) : undefined;
         if (cached) {
           setTranscriptions(cached);
           setIsLyricsLoading(false);
+          setLyricsError(false);
           return;
         }
 
+        const diskKey = makeDiskKey(bookId, trimmed);
         const controller = new AbortController();
+        let active = true;
         setIsLyricsLoading(true);
+        setLyricsError(false);
 
-        fetch(trimmed, { signal: controller.signal })
-          .then(async (res) => {
-            if (!res.ok) throw new Error(`HTTP ${res.status}`);
-            const text = await res.text();
-            if (controller.signal.aborted) return;
-            const parsed = parseLyrics(text);
-            setCachedLyrics(trimmed, parsed);
-            setTranscriptions(parsed);
-          })
-          .catch((err) => {
-            if (!controller.signal.aborted) {
-              console.warn("Failed to fetch remote lyrics:", err?.message || err);
-              setTranscriptions([]);
+        const loadRemote = async () => {
+          if (retryNonce === 0) {
+            const diskHit = await readDiskLyrics(diskKey);
+            if (!active || controller.signal.aborted) return;
+            if (diskHit) {
+              setCachedLyrics(trimmed, diskHit);
+              setTranscriptions(diskHit);
+              setIsLyricsLoading(false);
+              setLyricsError(false);
+              return;
             }
-          })
-          .finally(() => {
-            if (!controller.signal.aborted) {
+          }
+
+          try {
+            const parsed = await fetchLyricsWithRetry(trimmed, controller.signal);
+            if (!active || controller.signal.aborted) return;
+            if (parsed.length > 0) {
+              setCachedLyrics(trimmed, parsed);
+              writeDiskLyrics(diskKey, parsed);
+            }
+            setTranscriptions(parsed);
+            setLyricsError(false);
+          } catch (err: any) {
+            if (!active || controller.signal.aborted) return;
+            console.warn("Failed to fetch remote lyrics:", err?.message || err);
+            setTranscriptions([]);
+            setLyricsError(true);
+          } finally {
+            if (active && !controller.signal.aborted) {
               setIsLyricsLoading(false);
             }
-          });
+          }
+        };
 
-        return () => controller.abort();
+        void loadRemote();
+
+        return () => {
+          active = false;
+          controller.abort();
+        };
       }
 
       const inlineCacheKey = bookId ? `inline:${bookId}:${trimmed.length}` : "";
@@ -320,6 +478,7 @@ export function useAudioLyrics({
         if (cached) {
           setTranscriptions(cached);
           setIsLyricsLoading(false);
+          setLyricsError(false);
           return;
         }
       }
@@ -327,13 +486,15 @@ export function useAudioLyrics({
       if (inlineCacheKey) setCachedLyrics(inlineCacheKey, parsed);
       setTranscriptions(parsed);
       setIsLyricsLoading(false);
+      setLyricsError(false);
       return;
     }
 
     const parsed = parseLyrics(rawLyricsField);
     setTranscriptions(parsed);
     setIsLyricsLoading(false);
-  }, [enabled, bookId, rawLyricsField]);
+    setLyricsError(false);
+  }, [enabled, bookId, rawLyricsField, retryNonce]);
 
   const hasTimedLyrics = useMemo(
     () => transcriptions.some((line) => line.time >= 0),
@@ -430,6 +591,9 @@ export function useAudioLyrics({
   return {
     transcriptions,
     isLyricsLoading,
+    lyricsError,
+    hasRawLyrics: Boolean(rawLyricsField),
+    retryLyrics,
     hasTimedLyrics,
     activeTranscriptionIndex,
     isDetached,

@@ -173,6 +173,7 @@ export const flushSync = async (): Promise<boolean> => {
             chapterId: entry.chapterId,
             readtill: entry.readtill,
             total: entry.total,
+            updatedAt: entry.updatedAt || Date.now(),
           })),
         },
         { timeout: 10000, headers: { "x-silent-offline": "1" } }

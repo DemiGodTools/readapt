@@ -2,7 +2,8 @@ import React, { useState, useEffect, useCallback, useMemo, memo } from "react";
 import { View, Text, Pressable, FlatList, ActivityIndicator, StyleSheet, Dimensions, Modal } from "react-native";
 import { Gesture, GestureDetector, GestureHandlerRootView } from "react-native-gesture-handler";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import Svg, { Path, Line, Circle, Polyline, Defs, LinearGradient, Stop, Rect } from "react-native-svg";
+import Svg, { Path, Line, Circle, Polyline } from "react-native-svg";
+import { LinearGradient } from "expo-linear-gradient";
 import Reanimated, {
   useAnimatedStyle,
   useSharedValue,
@@ -96,6 +97,7 @@ const LyricRow = memo(
 const LyricsCard = memo(
   ({
     book,
+    isBookLoading,
     isCurrentBookTrack,
     showLyrics,
     hasOpenedLyrics,
@@ -103,6 +105,7 @@ const LyricsCard = memo(
     currentTimeRef,
   }: {
     book: IChapter | null;
+    isBookLoading: boolean;
     isCurrentBookTrack: boolean;
     showLyrics: boolean;
     hasOpenedLyrics: boolean;
@@ -114,6 +117,9 @@ const LyricsCard = memo(
     const {
       transcriptions,
       isLyricsLoading,
+      lyricsError,
+      hasRawLyrics,
+      retryLyrics,
       hasTimedLyrics,
       activeTranscriptionIndex,
       isDetached,
@@ -160,10 +166,36 @@ const LyricsCard = memo(
           <Text style={styles.lyricsCardTitle}>LYRICS</Text>
         </View>
 
-        {!hasOpenedLyrics ? null : isLyricsLoading ? (
+        {!hasOpenedLyrics ? null : isLyricsLoading || (isBookLoading && !hasRawLyrics) ? (
           <View style={styles.emptyLyricsContainer}>
             <ActivityIndicator size="small" color={colors.accent} />
             <Text style={styles.emptyLyricsSub}>Loading lyrics...</Text>
+          </View>
+        ) : lyricsError ? (
+          <View style={styles.emptyLyricsContainer}>
+            <Svg
+              width={36}
+              height={36}
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="rgba(255,255,255,0.28)"
+              strokeWidth="1.6"
+            >
+              <Path d="M21.5 2v6h-6M2.5 22v-6h6M2 11.5a10 10 0 0 1 18.8-4.3M22 12.5a10 10 0 0 1-18.8 4.2" />
+            </Svg>
+            <Text style={styles.emptyLyricsTitle}>Couldn't Load Lyrics</Text>
+            <Text style={styles.emptyLyricsSub}>
+              Please check your connection and try again.
+            </Text>
+            <Pressable
+              style={styles.retryLyricsBtn}
+              onPress={() => {
+                triggerTactileHaptic("light");
+                retryLyrics();
+              }}
+            >
+              <Text style={styles.retryLyricsText}>Retry</Text>
+            </Pressable>
           </View>
         ) : transcriptions.length === 0 ? (
           <View style={styles.emptyLyricsContainer}>
@@ -231,30 +263,18 @@ const LyricsCard = memo(
             />
 
             {/* TOP FADE EDGE */}
-            <View pointerEvents="none" style={styles.lyricsFadeTop}>
-              <Svg width="100%" height="100%">
-                <Defs>
-                  <LinearGradient id="lyricsTopFade" x1="0" y1="0" x2="0" y2="1">
-                    <Stop offset="0" stopColor="#100c1c" stopOpacity="1" />
-                    <Stop offset="1" stopColor="#100c1c" stopOpacity="0" />
-                  </LinearGradient>
-                </Defs>
-                <Rect x="0" y="0" width="100%" height="100%" fill="url(#lyricsTopFade)" />
-              </Svg>
-            </View>
+            <LinearGradient
+              pointerEvents="none"
+              colors={["#100c1c", "rgba(16, 12, 28, 0)"]}
+              style={styles.lyricsFadeTop}
+            />
 
             {/* BOTTOM FADE EDGE */}
-            <View pointerEvents="none" style={styles.lyricsFadeBottom}>
-              <Svg width="100%" height="100%">
-                <Defs>
-                  <LinearGradient id="lyricsBottomFade" x1="0" y1="0" x2="0" y2="1">
-                    <Stop offset="0" stopColor="#100c1c" stopOpacity="0" />
-                    <Stop offset="1" stopColor="#100c1c" stopOpacity="1" />
-                  </LinearGradient>
-                </Defs>
-                <Rect x="0" y="0" width="100%" height="100%" fill="url(#lyricsBottomFade)" />
-              </Svg>
-            </View>
+            <LinearGradient
+              pointerEvents="none"
+              colors={["rgba(16, 12, 28, 0)", "#100c1c"]}
+              style={styles.lyricsFadeBottom}
+            />
           </View>
         )}
 
@@ -484,6 +504,7 @@ export const FullscreenAudioOverlay = memo(
               >
                 <LyricsCard
                   book={book}
+                  isBookLoading={isLoading}
                   isCurrentBookTrack={isCurrentBookTrack}
                   showLyrics={showLyrics}
                   hasOpenedLyrics={hasOpenedLyrics}
@@ -700,6 +721,18 @@ const styles = StyleSheet.create({
     color: colors.textGray,
     textAlign: "center",
     lineHeight: 18,
+  },
+  retryLyricsBtn: {
+    marginTop: 8,
+    paddingHorizontal: 18,
+    paddingVertical: 8,
+    borderRadius: 999,
+    backgroundColor: colors.accent,
+  },
+  retryLyricsText: {
+    color: "#ffffff",
+    fontSize: 12.5,
+    fontWeight: "700",
   },
   floatingSyncContainer: {
     position: "absolute",

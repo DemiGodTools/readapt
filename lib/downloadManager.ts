@@ -251,7 +251,7 @@ export const downloadChapter = async (
         throw new Error(`Download failed (HTTP ${status})`);
       }
 
-      // 2. Verify PDF integrity before committing so error HTML / truncated files are never saved
+      // 2. Verify PDF or Audio integrity before committing so error HTML / JSON / truncated files are never saved
       if (isPdf) {
         const { verifyPdfFileIntegrity } = await import('./pdfCacheManager');
         const check = await verifyPdfFileIntegrity(result.uri, false);
@@ -260,11 +260,23 @@ export const downloadChapter = async (
         }
         sizeBytes = check.size;
       } else {
-        const info = await FileSystem.getInfoAsync(result.uri);
-        sizeBytes = info.exists && 'size' in info ? Number(info.size || 0) : 0;
-        if (sizeBytes <= 0) {
-          throw new Error('Downloaded media file is empty');
+        const headers = (result as any)?.headers;
+        const ct = String(headers?.['content-type'] || headers?.['Content-Type'] || '').toLowerCase();
+        if (
+          ct &&
+          (ct.includes('text/html') ||
+            ct.includes('text/plain') ||
+            ct.includes('application/json') ||
+            ct.includes('application/xml'))
+        ) {
+          throw new Error(`Invalid audio content-type: ${ct}`);
         }
+        const { verifyAudioFileIntegrity } = await import('../hooks/AudioCacheManager');
+        const check = await verifyAudioFileIntegrity(result.uri);
+        if (!check.valid) {
+          throw new Error('Downloaded audio file is incomplete or corrupted');
+        }
+        sizeBytes = check.sizeBytes;
       }
 
       // 3. Atomic commit to final path
