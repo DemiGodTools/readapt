@@ -31,6 +31,7 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 
 import pallete from "../../lib/Colors";
 import CachedImage, { isRenderableUrl } from "../props/CachedImage";
+import { getOptimizedThumb } from "../../lib/imageUrl";
 import { api } from "../../lib/api";
 import { useUser } from "../../hooks/useUser";
 import { useToast } from "../../hooks/useToast";
@@ -85,22 +86,6 @@ const FALLBACK_POPULAR = [
 
 const FILTER_TABS = ["All", "Books", "Audio", "Series", "Frameworks"] as const;
 type FilterTab = (typeof FILTER_TABS)[number];
-
-const getOptimizedThumb = (url?: string, width = 180, height = 260): string => {
-  if (!url) {
-    return "https://images.unsplash.com/photo-1544716278-ca5e3f4abd8c?q=80&w=240&auto=format&fit=crop";
-  }
-  if (url.includes("cloudinary.com") && url.includes("/upload/")) {
-    return url.replace(
-      "/upload/",
-      `/upload/c_fill,w_${width},h_${height},q_auto,f_auto/`
-    );
-  }
-  if (url.includes("unsplash.com")) {
-    return `${url.split("?")[0]}?auto=format&fit=crop&w=${width}&h=${height}&q=80`;
-  }
-  return url;
-};
 
 const formatDurationBadge = (item: SearchIndexItem): string | null => {
   if (item.mediaType === "audio" && item.duration > 0) {

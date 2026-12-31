@@ -26,6 +26,7 @@ import Svg, { Path, Circle, Polyline, Line, Rect } from "react-native-svg";
 import { LinearGradient } from "expo-linear-gradient";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import CachedImage, { isRenderableUrl, prefetchImages } from "../../components/props/CachedImage";
+import { getOptimizedThumb } from "../../lib/imageUrl";
 import UserProfileSheet from "../../components/props/UserProfileSheet";
 import LevelCompletionModal from "../../components/props/LevelCompletionModal";
 import {
@@ -267,16 +268,6 @@ const getInitials = (name?: string): string => {
     return (parts[0].charAt(0) + parts[1].charAt(0)).toUpperCase();
   }
   return parts[0].charAt(0).toUpperCase();
-};
-
-const getOptimizedThumb = (url?: string, width = 960, height = 540): string => {
-  if (!url) {
-    return "https://images.unsplash.com/photo-1544716278-ca5e3f4abd8c?q=80&w=960&auto=format&fit=crop";
-  }
-  if (url.includes("cloudinary.com") && url.includes("/upload/")) {
-    return url.replace("/upload/", `/upload/c_fill,w_${width},h_${height},q_auto,f_auto/`);
-  }
-  return url;
 };
 
 const getJoinedSeriesId = (val: any): string | null => {
@@ -1909,28 +1900,6 @@ export default function SeriesOverview() {
   if (loading && !seriesData) {
     return (
       <View style={[styles.body, styles.centerState]}>
-        {ambientBackdropUri && (
-          <View pointerEvents="none" style={styles.ambientBackdropWrap}>
-            <CachedImage
-              uri={ambientBackdropUri}
-              style={styles.ambientBackdropImage}
-              blurRadius={Platform.OS === "ios" ? 36 : 22}
-              priority="high"
-              transition={0}
-              showInitial={false}
-              placeholder={<View />}
-            />
-            <LinearGradient
-              colors={[
-                "rgba(9, 11, 16, 0.36)",
-                "rgba(9, 11, 16, 0.78)",
-                SURFACE_BG,
-              ]}
-              locations={[0, 0.58, 1]}
-              style={StyleSheet.absoluteFillObject}
-            />
-          </View>
-        )}
         <ActivityIndicator size="large" color={accentColor} />
       </View>
     );
@@ -1989,7 +1958,7 @@ export default function SeriesOverview() {
             style={styles.ambientBackdropImage}
             blurRadius={Platform.OS === "ios" ? 36 : 22}
             priority="high"
-            transition={100}
+            transition={0}
             showInitial={false}
             placeholder={null}
           />

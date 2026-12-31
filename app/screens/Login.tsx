@@ -30,6 +30,7 @@ import { hydrateRecentReadsFromUser } from "../../lib/userStorage";
 import { useNetworkStatus } from "../../hooks/useNetwork";
 import { useUser } from "../../hooks/useUser";
 import { userHasCoreProfile } from "../../lib/onboarding";
+import CachedImage from "../../components/props/CachedImage";
 
 type Props = {
   route: RouteProp<ParamListBase, "Login">;
@@ -581,9 +582,13 @@ const Login = ({ navigation }: Props) => {
               >
                 <View style={styles.avatarWrapper}>
                   {cachedUser.image && !avatarError ? (
-                    <Image
-                      source={{ uri: cachedUser.image }}
+                    <CachedImage
+                      uri={cachedUser.image}
+                      label={cachedUser.name || cachedUser.email}
                       style={styles.avatarImage}
+                      letterSize={16}
+                      transition={0}
+                      priority="high"
                       onError={() => setAvatarError(true)}
                     />
                   ) : (

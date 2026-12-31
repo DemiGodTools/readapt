@@ -16,6 +16,7 @@ import { useNavigation, useFocusEffect } from "@react-navigation/native";
 import { NativeStackNavigationProp } from "@react-navigation/native-stack";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import CachedImage, { isRenderableUrl } from "../../components/props/CachedImage";
+import { getOptimizedThumb } from "../../lib/imageUrl";
 import SeriesCard from "../../components/props/SeriesCard";
 import Svg, { Path, Line, Circle } from "react-native-svg";
 import {
@@ -95,15 +96,6 @@ const formatCompactNumber = (number: number) => {
   if (number < 1000) return number.toString();
   if (number >= 1000 && number < 1000000) return (number / 1000).toFixed(1) + "K";
   return (number / 1000000).toFixed(1) + "M";
-};
-
-// Thumbnail helper
-const getOptimizedThumb = (url?: string) => {
-  if (!url) return "https://images.unsplash.com/photo-1544947950-fa07a98d237f?auto=format&fit=crop&w=240&q=80";
-  if (url.includes("unsplash.com")) {
-    return `${url.split("?")[0]}?auto=format&fit=crop&w=240&h=320&q=80`;
-  }
-  return url;
 };
 
 // Joined member count extraction

@@ -1,4 +1,4 @@
-import React, { memo } from "react";
+import React, { memo, useMemo } from "react";
 import { View, Text, StyleSheet, TouchableOpacity } from "react-native";
 import Svg, { Path, Circle, Polyline } from "react-native-svg";
 import { useNavigation } from "@react-navigation/native";
@@ -6,7 +6,6 @@ import type { IUser } from "../../types/User";
 import {
   getProfileCompletionInfo,
   userHasCoreProfile,
-  userIsProfileFullyCompleted,
 } from "../../lib/onboarding";
 
 const ACCENT = "#00D2B4";
@@ -21,12 +20,15 @@ interface Props {
 const CompleteProfileCard = memo(({ user, compact = false, style }: Props) => {
   const navigation = useNavigation<any>();
 
-  // Only show when Tier 1 (core profile) is done and Tier 2 is still incomplete
-  if (!userHasCoreProfile(user) || userIsProfileFullyCompleted(user)) {
+  const hasCore = useMemo(() => userHasCoreProfile(user), [user]);
+  const info = useMemo(() => getProfileCompletionInfo(user), [user]);
+
+  // Stay visible whenever Tier 1 (core profile) is done and actual completion is < 100%,
+  // even if the server already marked isProfileCompleted === true.
+  if (!hasCore || info.percent >= 100) {
     return null;
   }
 
-  const info = getProfileCompletionInfo(user);
   const subtitle =
     info.missingLabels.length > 0
       ? `Add ${info.missingLabels.slice(0, 2).join(" & ").toLowerCase()} to personalize your profile`
@@ -35,12 +37,17 @@ const CompleteProfileCard = memo(({ user, compact = false, style }: Props) => {
   return (
     <TouchableOpacity
       activeOpacity={0.86}
-      onPress={() =>
-        navigation.navigate("ProfileCreation", {
+      onPress={() => {
+        const params = {
           initialStep: info.nextTier2Step,
           resumeTier2: true,
-        })
-      }
+        };
+        if (typeof navigation.push === "function") {
+          navigation.push("ProfileCreation", params);
+        } else {
+          navigation.navigate("ProfileCreation", params);
+        }
+      }}
       style={[styles.card, compact && styles.cardCompact, style]}
     >
       <View style={styles.topRow}>
@@ -106,7 +113,7 @@ const styles = StyleSheet.create({
     borderColor: "rgba(0, 210, 180, 0.24)",
   },
   cardCompact: {
-    marginHorizontal: 0,
+    marginHorizontal: 16,
     marginBottom: 12,
   },
   topRow: {

@@ -257,6 +257,7 @@ const ContentCard = memo(
             label={finalBookData.title || "Untitled"}
             style={[styles.bookCover, isLocked && styles.bookCoverLocked]}
             letterSize={44}
+            priority="high"
           />
 
           {isLocked && (

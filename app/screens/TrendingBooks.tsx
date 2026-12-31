@@ -28,6 +28,7 @@ import * as Network from "expo-network";
 import axios from "axios";
 
 import CachedImage, { isRenderableUrl } from "../../components/props/CachedImage";
+import { getOptimizedThumb } from "../../lib/imageUrl";
 import pallete from "../../lib/Colors";
 import { publicApi } from "../../lib/api";
 import { fetchFeedShared, invalidateFeedCache } from "../../lib/feedClient";
@@ -175,15 +176,6 @@ const formatCompactNumber = (number: number) => {
   if (safe < 1000) return safe.toString();
   if (safe < 1_000_000) return (safe / 1000).toFixed(1) + "K";
   return (safe / 1_000_000).toFixed(1) + "M";
-};
-
-const getOptimizedThumb = (url?: string, w = 180, h = 240) => {
-  if (!url)
-    return "https://images.unsplash.com/photo-1544947950-fa07a98d237f?auto=format&fit=crop&w=200&q=80";
-  if (url.includes("unsplash.com")) {
-    return `${url.split("?")[0]}?auto=format&fit=crop&w=${w}&h=${h}&q=80`;
-  }
-  return url;
 };
 
 const getRankColor = (rank: number) => {

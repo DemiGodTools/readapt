@@ -35,7 +35,7 @@ import Svg, {
   RadialGradient,
   Stop,
 } from "react-native-svg";
-import { useNavigation, useRoute, RouteProp } from "@react-navigation/native";
+import { useNavigation, useRoute, useFocusEffect, RouteProp } from "@react-navigation/native";
 import * as ImagePicker from "expo-image-picker";
 import axios from "axios";
 import { useUser } from "../../hooks/useUser";
@@ -966,6 +966,7 @@ const ProfileCreation = () => {
   const [conflictInput, setConflictInput] = useState("");
   const [conflictError, setConflictError] = useState("");
   const [isResolvingConflict, setIsResolvingConflict] = useState(false);
+  const [androidKeyboardHeight, setAndroidKeyboardHeight] = useState(0);
 
   // Tier 2 state
   const [profession, setProfession] = useState<Profession>(
@@ -979,10 +980,18 @@ const ProfileCreation = () => {
   );
 
   const [completionPercent, setCompletionPercent] = useState(0);
+  const [progressTrackWidth, setProgressTrackWidth] = useState(
+    Math.max(180, SCREEN_WIDTH - 88)
+  );
+  const [confettiActive, setConfettiActive] = useState(false);
   const [burstOrigin, setBurstOrigin] = useState({
     x: SCREEN_WIDTH / 2,
     y: SCREEN_HEIGHT * 0.22,
   });
+
+  const previousCompletionPercentRef = useRef(0);
+  const hasCelebratedInitialStep6Ref = useRef(false);
+  const lastRenderedPercentRef = useRef(0);
 
   const tickAnchorRef = useRef<View>(null);
   const progressAnim = useRef(new Animated.Value(0)).current;
@@ -1021,6 +1030,79 @@ const ProfileCreation = () => {
       })
       .catch(() => {});
   }, [step, isConnected, user]);
+
+  // Android-safe keyboard height tracking (prevents Gboard clipping on Steps 1, 5, and 6)
+  useEffect(() => {
+    if (Platform.OS !== "android") return;
+    const showSub = Keyboard.addListener("keyboardDidShow", (e) => {
+      if (isMountedRef.current) {
+        setAndroidKeyboardHeight(e.endCoordinates?.height || 0);
+      }
+    });
+    const hideSub = Keyboard.addListener("keyboardDidHide", () => {
+      if (isMountedRef.current) {
+        setAndroidKeyboardHeight(0);
+      }
+    });
+    return () => {
+      showSub.remove();
+      hideSub.remove();
+    };
+  }, []);
+
+  // Re-sync state cleanly when ProfileCreation is re-entered with new route params
+  const lastRouteParamsKeyRef = useRef(
+    `${route.params?.initialStep ?? "none"}:${resumeTier2 ? "1" : "0"}`
+  );
+  useEffect(() => {
+    const nextKey = `${route.params?.initialStep ?? "none"}:${resumeTier2 ? "1" : "0"}`;
+    if (nextKey === lastRouteParamsKeyRef.current) return;
+    lastRouteParamsKeyRef.current = nextKey;
+
+    const paramStep = route.params?.initialStep;
+    if (typeof paramStep === "number" && paramStep >= 0 && paramStep <= 5) {
+      setStep(paramStep);
+    } else if (resumeTier2 && userHasCoreProfile(user)) {
+      setStep(getProfileCompletionInfo(user).nextTier2Step);
+    }
+    setIsCheckingUsername(false);
+    setReturnToCompleteStep(false);
+    setUploadStatus(existingRemotePhoto ? "success" : "idle");
+    setUploadError(null);
+    uploadLoopRef.current?.stop();
+    uploadFillRef.current?.stop();
+    stepOpacity.setValue(1);
+    stepTranslateY.setValue(0);
+  }, [
+    route.params?.initialStep,
+    resumeTier2,
+    user,
+    existingRemotePhoto,
+    stepOpacity,
+    stepTranslateY,
+  ]);
+
+  // Stop background upload spinner loops and restore opacity cleanly when screen loses focus
+  useFocusEffect(
+    useCallback(() => {
+      stepOpacity.setValue(1);
+      stepTranslateY.setValue(0);
+      return () => {
+        uploadLoopRef.current?.stop();
+        uploadFillRef.current?.stop();
+        stepOpacity.setValue(1);
+        stepTranslateY.setValue(0);
+        if (debounceTimerRef.current) {
+          clearTimeout(debounceTimerRef.current);
+          debounceTimerRef.current = null;
+        }
+        if (abortControllerRef.current) {
+          abortControllerRef.current.abort();
+          abortControllerRef.current = null;
+        }
+      };
+    }, [stepOpacity, stepTranslateY])
+  );
 
   // If user finished hydrating one frame after mount, jump straight to the right initial step
   useEffect(() => {
@@ -1085,7 +1167,7 @@ const ProfileCreation = () => {
     }).start();
   }, [step, progressAnim]);
 
-  // Smooth, flicker-free micro fade transition (no horizontal slide, no hardware texture flash)
+  // Subtle flicker-free transition without dimming the whole stage
   useEffect(() => {
     if (!hasMountedStepRef.current) {
       hasMountedStepRef.current = true;
@@ -1093,70 +1175,120 @@ const ProfileCreation = () => {
     }
     stepOpacity.stopAnimation();
     stepTranslateY.stopAnimation();
-    stepOpacity.setValue(0.65);
-    stepTranslateY.setValue(6);
+    stepOpacity.setValue(0.96);
+    stepTranslateY.setValue(5);
 
     const transition = Animated.parallel([
       Animated.timing(stepOpacity, {
         toValue: 1,
-        duration: 140,
+        duration: 120,
         easing: Easing.out(Easing.quad),
         useNativeDriver: true,
       }),
       Animated.timing(stepTranslateY, {
         toValue: 0,
-        duration: 150,
+        duration: 140,
         easing: Easing.out(Easing.cubic),
         useNativeDriver: true,
       }),
     ]);
 
     transition.start();
-    return () => transition.stop();
+    return () => {
+      transition.stop();
+      stepOpacity.setValue(1);
+      stepTranslateY.setValue(0);
+    };
   }, [step, stepOpacity, stepTranslateY]);
 
   useEffect(() => {
-    if (step === COMPLETE_STEP) {
-      Keyboard.dismiss();
-      setCompletionPercent(0);
-      finalProgressFill.setValue(0);
+    if (step !== COMPLETE_STEP) {
+      setConfettiActive(false);
+      return;
+    }
+
+    Keyboard.dismiss();
+    const targetPercent = Math.max(50, finalCompletionPercent);
+    const isFirstArrival = !hasCelebratedInitialStep6Ref.current;
+    const startPercent = isFirstArrival
+      ? 0
+      : Math.min(previousCompletionPercentRef.current, targetPercent);
+    const shouldCelebrate = isFirstArrival || targetPercent >= 100;
+
+    hasCelebratedInitialStep6Ref.current = true;
+    previousCompletionPercentRef.current = targetPercent;
+
+    setConfettiActive(shouldCelebrate);
+    finalProgressFill.stopAnimation();
+    finalProgressFill.setValue(startPercent / 100);
+    lastRenderedPercentRef.current = startPercent;
+    setCompletionPercent(startPercent);
+
+    if (isFirstArrival) {
       finalCardReveal.setValue(0);
+    } else {
+      finalCardReveal.setValue(1);
+    }
 
-      const hapticTimer = setTimeout(() => {
-        try {
-          if (Platform.OS === "android") {
-            Vibration.vibrate([0, 30, 50, 45]);
-          } else {
-            Vibration.vibrate(45);
-          }
-        } catch {}
-      }, BURST_DELAY_MS);
+    const hapticTimer = shouldCelebrate
+      ? setTimeout(() => {
+          try {
+            if (Platform.OS === "android") {
+              Vibration.vibrate([0, 30, 50, 45]);
+            } else {
+              Vibration.vibrate(45);
+            }
+          } catch {}
+        }, BURST_DELAY_MS)
+      : null;
 
-      const listenerId = finalProgressFill.addListener((state) => {
-        if (isMountedRef.current) {
-          setCompletionPercent(Math.round(state.value * 100));
-        }
-      });
+    const animDuration = isFirstArrival ? 880 : 480;
+    const animStart = Date.now();
+    let rafId: number | null = null;
 
-      Animated.timing(finalProgressFill, {
-        toValue: Math.max(0.5, finalCompletionPercent / 100),
-        duration: 1050,
-        easing: Easing.out(Easing.cubic),
-        useNativeDriver: false,
-      }).start(() => {
+    // Integer-deduped counter tick (avoids per-frame JS setState thrashing)
+    const tickCounter = () => {
+      if (!isMountedRef.current) return;
+      const elapsed = Date.now() - animStart;
+      const t = Math.min(1, elapsed / animDuration);
+      const eased = 1 - Math.pow(1 - t, 3);
+      const nextInt = Math.round(startPercent + (targetPercent - startPercent) * eased);
+      if (nextInt !== lastRenderedPercentRef.current) {
+        lastRenderedPercentRef.current = nextInt;
+        setCompletionPercent(nextInt);
+      }
+      if (t < 1) {
+        rafId = requestAnimationFrame(tickCounter);
+      }
+    };
+    rafId = requestAnimationFrame(tickCounter);
+
+    // 60fps UI-thread transform animation (zero layout thrash)
+    Animated.timing(finalProgressFill, {
+      toValue: targetPercent / 100,
+      duration: animDuration,
+      easing: Easing.out(Easing.cubic),
+      useNativeDriver: true,
+    }).start(() => {
+      if (!isMountedRef.current) return;
+      if (lastRenderedPercentRef.current !== targetPercent) {
+        lastRenderedPercentRef.current = targetPercent;
+        setCompletionPercent(targetPercent);
+      }
+      if (isFirstArrival) {
         Animated.spring(finalCardReveal, {
           toValue: 1,
           damping: 14,
           stiffness: 140,
           useNativeDriver: true,
         }).start();
-      });
+      }
+    });
 
-      return () => {
-        clearTimeout(hapticTimer);
-        finalProgressFill.removeListener(listenerId);
-      };
-    }
+    return () => {
+      if (hapticTimer) clearTimeout(hapticTimer);
+      if (rafId !== null) cancelAnimationFrame(rafId);
+    };
   }, [step, finalCardReveal, finalProgressFill, finalCompletionPercent]);
 
   useEffect(() => {
@@ -1847,6 +1979,22 @@ const ProfileCreation = () => {
     navigation,
   ]);
 
+  const persistCurrentTier2Fields = useCallback(() => {
+    const tier2Data = {
+      profession: profession.trim(),
+      bio: bio.trim(),
+      interests,
+    };
+    if (updateUser) {
+      updateUser({
+        ...tier2Data,
+        hasCoreProfile: true,
+        isProfileCompleted: true,
+      });
+    }
+    void syncFinishInBackground(tier2Data);
+  }, [profession, bio, interests, updateUser, syncFinishInBackground]);
+
   const handleNext = useCallback(() => {
     Keyboard.dismiss();
     void trackEvent("onboarding_step_completed", {
@@ -1854,36 +2002,16 @@ const ProfileCreation = () => {
       tier: step <= 2 ? 1 : 2,
     });
     if (returnToCompleteStep) {
-      // Save updated Tier 2 fields behind the scenes if returning from Profession step
-      if (step === 4) {
-        const tier2Data = {
-          profession: profession.trim(),
-          bio: bio.trim(),
-          interests,
-        };
-        if (updateUser) {
-          updateUser({
-            ...tier2Data,
-            hasCoreProfile: true,
-            isProfileCompleted: true,
-          });
-        }
-        void syncFinishInBackground(tier2Data);
+      // Persist any entered Tier 2 fields so DataContext/backend stay in sync with Step 6
+      if (step >= 3 && step <= 5) {
+        persistCurrentTier2Fields();
       }
       setReturnToCompleteStep(false);
       setStep(COMPLETE_STEP);
       return;
     }
     setStep((prev) => Math.min(prev + 1, COMPLETE_STEP));
-  }, [
-    step,
-    returnToCompleteStep,
-    profession,
-    bio,
-    interests,
-    updateUser,
-    syncFinishInBackground,
-  ]);
+  }, [step, returnToCompleteStep, persistCurrentTier2Fields]);
 
   const handleSkipTier2 = useCallback(() => {
     Keyboard.dismiss();
@@ -1891,6 +2019,9 @@ const ProfileCreation = () => {
       at_step: step,
       tier: 2,
     });
+    // Persist whatever Tier 2 fields the user already filled (e.g. Step 4 profession
+    // before tapping Skip on Step 5) so Home/Profile CompleteProfileCard never drifts.
+    persistCurrentTier2Fields();
     if (returnToCompleteStep) {
       setReturnToCompleteStep(false);
       setStep(COMPLETE_STEP);
@@ -1898,10 +2029,11 @@ const ProfileCreation = () => {
     }
     if (resumeTier2 && navigation.canGoBack()) {
       navigation.goBack();
-    } else {
-      handleContinueToHome();
+      return;
     }
-  }, [step, returnToCompleteStep, resumeTier2, navigation, handleContinueToHome]);
+    // Initial onboarding: always land on Step 6 so the user sees progress + missing-item pills
+    setStep(COMPLETE_STEP);
+  }, [step, returnToCompleteStep, resumeTier2, navigation, persistCurrentTier2Fields]);
 
   const handleJumpToMissingStep = useCallback((targetStep: 3 | 4 | 5) => {
     setReturnToCompleteStep(true);
@@ -1929,17 +2061,6 @@ const ProfileCreation = () => {
         userId: cleanUsername,
         visibility,
         hasCoreProfile: true,
-        ...(isFreshTest
-          ? {
-              isProfileCompleted: false,
-              profession: "",
-              bio: "",
-              interests: [],
-              image: "",
-              imageMd: "",
-              imageSm: "",
-            }
-          : {}),
       });
     }
 
@@ -1952,7 +2073,7 @@ const ProfileCreation = () => {
       username: cleanUsername,
       visibility,
     });
-  }, [name, username, visibility, isFreshTest, updateUser, syncTier1InBackground]);
+  }, [name, username, visibility, updateUser, syncTier1InBackground]);
 
   // INSTANT Step 5 → Step 6 Celebration (0ms wait! Saves optimistically behind the scenes)
   const handleFinishTier2 = useCallback(() => {
@@ -2003,14 +2124,19 @@ const ProfileCreation = () => {
     outputRange: ["0%", "100%"],
   });
 
-  const finalProgressWidthStr = finalProgressFill.interpolate({
+  const finalProgressTranslateX = finalProgressFill.interpolate({
     inputRange: [0, 1],
-    outputRange: ["0%", "100%"],
+    outputRange: [-progressTrackWidth, 0],
   });
 
   const cardExpandY = finalCardReveal.interpolate({
     inputRange: [0, 1],
     outputRange: [28, 0],
+  });
+
+  const cardExpandScale = finalCardReveal.interpolate({
+    inputRange: [0, 1],
+    outputRange: [0.97, 1],
   });
 
   /* ------------------------------------------------------------------------
@@ -2621,8 +2747,21 @@ const ProfileCreation = () => {
             <Text style={styles.progressLabel}>Profile Progress</Text>
             <Text style={styles.progressValue}>{completionPercent}%</Text>
           </View>
-          <View style={styles.progressBarTrack}>
-            <Animated.View style={[styles.progressBarFill, { width: finalProgressWidthStr }]}>
+          <View
+            style={styles.progressBarTrack}
+            onLayout={(e) => {
+              const w = e.nativeEvent.layout.width;
+              if (w > 0 && Math.abs(w - progressTrackWidth) > 1) {
+                setProgressTrackWidth(w);
+              }
+            }}
+          >
+            <Animated.View
+              style={[
+                styles.progressBarFill,
+                { transform: [{ translateX: finalProgressTranslateX }] },
+              ]}
+            >
               <LinearGradient
                 colors={[THEME.tealLight, THEME.tealPrimary, THEME.tealDeep]}
                 start={{ x: 0, y: 0 }}
@@ -2713,7 +2852,10 @@ const ProfileCreation = () => {
             <Animated.View
               style={{
                 opacity: finalCardReveal,
-                transform: [{ translateY: cardExpandY }],
+                transform: [
+                  { translateY: cardExpandY },
+                  { scale: cardExpandScale },
+                ],
                 marginTop: 18,
               }}
             >
@@ -2843,6 +2985,10 @@ const ProfileCreation = () => {
               setConflictInput("");
               setConflictError("");
               setReturnToCompleteStep(false);
+              previousCompletionPercentRef.current = 0;
+              hasCelebratedInitialStep6Ref.current = false;
+              lastRenderedPercentRef.current = 0;
+              setConfettiActive(false);
               setVisibility("Public");
               setLocalPhotoUri(null);
               setRemotePhotoUrl(null);
@@ -2915,7 +3061,7 @@ const ProfileCreation = () => {
       />
 
       <RadialConfettiBurst
-        active={step === COMPLETE_STEP}
+        active={step === COMPLETE_STEP && confettiActive}
         originX={burstOrigin.x}
         originY={burstOrigin.y}
       />
@@ -2957,20 +3103,29 @@ const ProfileCreation = () => {
         {step === 0 ? (
           renderIntro()
         ) : step === COMPLETE_STEP ? (
-          <View
-            style={[
-              styles.fixedFinalContainer,
+          <ScrollView
+            style={styles.stepStage}
+            contentContainerStyle={[
+              styles.fixedFinalScrollContent,
               {
                 paddingTop: insets.top + 14,
-                paddingBottom: Math.max(insets.bottom + 16, 24),
+                paddingBottom:
+                  Math.max(insets.bottom + 16, 24) +
+                  (Platform.OS === "android" ? androidKeyboardHeight : 0),
               },
             ]}
+            showsVerticalScrollIndicator={false}
+            keyboardShouldPersistTaps="handled"
+            keyboardDismissMode="on-drag"
           >
             {renderSuccess()}
-          </View>
+          </ScrollView>
         ) : (
           <ScrollView
-            contentContainerStyle={[styles.scrollContent, { paddingBottom: 24 }]}
+            contentContainerStyle={[
+              styles.scrollContent,
+              { paddingBottom: 24 },
+            ]}
             showsVerticalScrollIndicator={false}
             keyboardShouldPersistTaps="handled"
             keyboardDismissMode="on-drag"
@@ -2985,7 +3140,11 @@ const ProfileCreation = () => {
         <View
           style={[
             styles.footer,
-            { paddingBottom: Math.max(insets.bottom + 14, 20) },
+            {
+              paddingBottom:
+                Math.max(insets.bottom + 14, 20) +
+                (Platform.OS === "android" ? androidKeyboardHeight : 0),
+            },
           ]}
         >
           <View style={styles.footerRow}>
@@ -3062,6 +3221,10 @@ const styles = StyleSheet.create({
   },
   fixedFinalContainer: {
     flex: 1,
+    paddingHorizontal: 24,
+  },
+  fixedFinalScrollContent: {
+    flexGrow: 1,
     paddingHorizontal: 24,
   },
   header: {
@@ -3670,6 +3833,7 @@ const styles = StyleSheet.create({
     color: THEME.tealPrimary,
     fontSize: 14.5,
     fontWeight: "800",
+    fontVariant: ["tabular-nums"],
   },
   progressBarTrack: {
     width: "100%",
@@ -3679,6 +3843,7 @@ const styles = StyleSheet.create({
     overflow: "hidden",
   },
   progressBarFill: {
+    width: "100%",
     height: "100%",
     borderRadius: 5,
     overflow: "hidden",

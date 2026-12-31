@@ -132,6 +132,7 @@ const SeriesCard = ({
             label={title}
             style={styles.seriesImage}
             letterSize={isSubtleMini ? 26 : 44}
+            priority="high"
           />
 
           {/* Most Joined Badge (Top-Left, strictly single winning series) */}

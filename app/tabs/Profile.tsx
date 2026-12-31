@@ -2018,7 +2018,7 @@ const ProfileScreen = () => {
         </Pressable>
 
         {/* Resume Tier 2 Profile Polish Banner */}
-        <CompleteProfileCard user={user} compact />
+        <CompleteProfileCard user={user} />
 
         {/* Streak */}
         <Pressable

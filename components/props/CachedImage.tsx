@@ -2,6 +2,8 @@ import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "
 import { AppState, StyleSheet, Text, View, type StyleProp, type ViewStyle } from "react-native";
 import { Image as ExpoImage, type ImageContentFit } from "expo-image";
 import { LinearGradient } from "expo-linear-gradient";
+import * as Network from "expo-network";
+import { getThumbFallbackUrl } from "../../lib/imageUrl";
 
 /**
  * CachedImage
@@ -90,6 +92,29 @@ const gradientFor = (seed: string): [string, string] => {
 };
 
 /* -------------------------------------------------------------------------
+ * Shared lightweight network state (1 native listener for all images)
+ * ---------------------------------------------------------------------- */
+let sharedNetworkConnected = true;
+let networkListenerInitialized = false;
+
+const ensureNetworkListener = () => {
+  if (networkListenerInitialized) return;
+  networkListenerInitialized = true;
+  try {
+    Network.getNetworkStateAsync()
+      .then((state) => {
+        sharedNetworkConnected =
+          state.isConnected !== false && state.isInternetReachable !== false;
+      })
+      .catch(() => {});
+    Network.addNetworkStateListener((state) => {
+      sharedNetworkConnected =
+        state.isConnected !== false && state.isInternetReachable !== false;
+    });
+  } catch {}
+};
+
+/* -------------------------------------------------------------------------
  * Prefetching
  * ---------------------------------------------------------------------- */
 const warmed = new Set<string>();
@@ -98,16 +123,26 @@ const MAX_WARM_ENTRIES = 400;
 /**
  * Warms the native image cache in batches of 4: enough to stay ahead of the
  * user without saturating the JS thread or the radio.
+ *
+ * IMPORTANT: expo-image v3 `prefetch()` only accepts raw URL strings (no custom
+ * `cacheKey`). Skipping URLs whose `stableKey !== url` prevents mismatched cache
+ * writes that would otherwise force `<CachedImage>` to download the same image twice.
  */
 export const prefetchImages = async (
   urls: Array<string | undefined | null>
 ): Promise<void> => {
+  ensureNetworkListener();
+  if (!sharedNetworkConnected) return;
+
   const uniquePending = new Map<string, string>();
   for (const url of urls) {
     if (!isRenderableUrl(url)) continue;
-    const key = getStableImageCacheKey(url);
+    const trimmed = url.trim();
+    const key = getStableImageCacheKey(trimmed);
+    // Avoid double-downloading when rotating/canonicalized URL keys differ from raw URL
+    if (key !== trimmed) continue;
     if (!warmed.has(key) && !uniquePending.has(key)) {
-      uniquePending.set(key, url.trim());
+      uniquePending.set(key, trimmed);
     }
   }
   if (uniquePending.size === 0) return;
@@ -118,15 +153,12 @@ export const prefetchImages = async (
     await Promise.allSettled(
       batch.map(async ([stableKey, url]) => {
         try {
-          // Skip network prefetch when the asset is already on disk under our stable cacheKey.
           const cachedPath = await ExpoImage.getCachePathAsync(stableKey).catch(() => null);
           if (cachedPath) {
             if (warmed.size >= MAX_WARM_ENTRIES) warmed.clear();
             warmed.add(stableKey);
             return;
           }
-          // expo-image v3 prefetch() accepts URL strings only (not { uri, cacheKey }).
-          // Only mark warmed when native prefetch actually resolves true so failures can retry.
           const ok = await ExpoImage.prefetch(url, IMAGE_CACHE_POLICY);
           if (ok) {
             if (warmed.size >= MAX_WARM_ENTRIES) warmed.clear();
@@ -150,7 +182,7 @@ type CachedImageProps = {
   style?: StyleProp<ViewStyle>;
   contentFit?: ImageContentFit;
   priority?: ImagePriority;
-  /** Fade-in duration on first paint. Use ~0 for avatars, 200+ for covers. */
+  /** Fade-in duration on first paint. Defaults to 0 for instant cached renders. */
   transition?: number;
   /** Size of the placeholder initial. Defaults are tuned for covers. */
   letterSize?: number;
@@ -173,7 +205,7 @@ const CachedImage = ({
   style,
   contentFit = "cover",
   priority = "normal",
-  transition = 220,
+  transition = 0,
   letterSize = 40,
   showInitial = true,
   placeholder,
@@ -183,30 +215,37 @@ const CachedImage = ({
   onError,
   children,
 }: CachedImageProps) => {
+  ensureNetworkListener();
   const [failed, setFailed] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [retryCount, setRetryCount] = useState(0);
+  const [useFallbackOriginal, setUseFallbackOriginal] = useState(false);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [from, to] = gradientFor(label || "readapt");
   const initial = label.trim().charAt(0).toUpperCase();
 
-  const stableKey = getStableImageCacheKey(uri);
-  const prevStableKeyRef = useRef<string>(stableKey);
+  const thumbFallbackUri = useMemo(() => getThumbFallbackUrl(uri), [uri]);
+  const effectiveUri =
+    useFallbackOriginal && thumbFallbackUri ? thumbFallbackUri : uri;
+
+  const baseStableKey = getStableImageCacheKey(uri);
+  const stableKey = getStableImageCacheKey(effectiveUri);
+  const prevBaseStableKeyRef = useRef<string>(baseStableKey);
   const onLoadRef = useRef(onLoad);
   onLoadRef.current = onLoad;
   const onErrorRef = useRef(onError);
   onErrorRef.current = onError;
 
   const source = useMemo(() => {
-    if (!isRenderableUrl(uri)) return undefined;
-    const trimmed = uri.trim();
+    if (!isRenderableUrl(effectiveUri)) return undefined;
+    const trimmed = effectiveUri.trim();
     if (headers) {
       return stableKey
         ? { uri: trimmed, headers, cacheKey: stableKey }
         : { uri: trimmed, headers };
     }
     return stableKey ? { uri: trimmed, cacheKey: stableKey } : { uri: trimmed };
-  }, [uri, headers, stableKey]);
+  }, [effectiveUri, headers, stableKey]);
 
   const handleLoad = useCallback(() => {
     setLoaded(true);
@@ -214,12 +253,37 @@ const CachedImage = ({
   }, []);
 
   const handleError = useCallback(() => {
+    // Seamless fallback: if a deterministic `-sm.webp` thumbnail is missing in B2
+    // (legacy object), immediately load the original `<baseName>.webp`.
+    if (!useFallbackOriginal && thumbFallbackUri) {
+      if (retryTimerRef.current) {
+        clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+      setUseFallbackOriginal(true);
+      setFailed(false);
+      setLoaded(false);
+      setRetryCount(0);
+      return;
+    }
+
+    // Do not start retry storms while offline
+    if (!sharedNetworkConnected) {
+      setFailed(true);
+      onErrorRef.current?.();
+      return;
+    }
+
     setRetryCount((prev) => {
       if (prev < 3) {
         const delays = [800, 2000, 4500];
         const delay = delays[prev] ?? 3000;
         if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
         retryTimerRef.current = setTimeout(() => {
+          if (!sharedNetworkConnected) {
+            setFailed(true);
+            return;
+          }
           setFailed(false);
           setRetryCount((c) => c + 1);
         }, delay);
@@ -229,18 +293,19 @@ const CachedImage = ({
       onErrorRef.current?.();
       return prev;
     });
-  }, []);
+  }, [useFallbackOriginal, thumbFallbackUri]);
 
   // A new source deserves a fresh attempt, but ignore rotating CDN signature refreshes for the same asset.
   useEffect(() => {
-    if (prevStableKeyRef.current === stableKey && loaded) {
+    if (prevBaseStableKeyRef.current === baseStableKey && loaded) {
       return;
     }
-    prevStableKeyRef.current = stableKey;
+    prevBaseStableKeyRef.current = baseStableKey;
     if (retryTimerRef.current) {
       clearTimeout(retryTimerRef.current);
       retryTimerRef.current = null;
     }
+    setUseFallbackOriginal(false);
     setFailed(false);
     setLoaded(false);
     setRetryCount(0);
@@ -250,23 +315,22 @@ const CachedImage = ({
         retryTimerRef.current = null;
       }
     };
-  }, [stableKey]);
+  }, [baseStableKey]);
 
-  // Recover failed images when the app returns to foreground so transient
-  // first-login / offline errors don't stay stuck on the initial placeholder.
+  // Recover failed images when the app returns to foreground (only when online)
   useEffect(() => {
-    if (!failed || !isRenderableUrl(uri)) return;
+    if (!failed || !isRenderableUrl(effectiveUri)) return;
     const sub = AppState.addEventListener("change", (state) => {
-      if (state === "active") {
+      if (state === "active" && sharedNetworkConnected) {
         setFailed(false);
         setLoaded(false);
         setRetryCount((c) => c + 1);
       }
     });
     return () => sub.remove();
-  }, [failed, uri]);
+  }, [failed, effectiveUri]);
 
-  const showImage = isRenderableUrl(uri) && !failed;
+  const showImage = isRenderableUrl(effectiveUri) && !failed;
   const showPlaceholder = !showImage || !loaded;
 
   return (
