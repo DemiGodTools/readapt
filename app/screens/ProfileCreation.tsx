@@ -68,7 +68,6 @@ import type { RootStackParamList } from "../../components/nav/MainNavigation";
 
 const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get("window");
 
-const AnimatedPath = Animated.createAnimatedComponent(Path);
 const AnimatedCircle = Animated.createAnimatedComponent(Circle);
 
 /* --------------------------------------------------------------------------
@@ -109,9 +108,6 @@ type Profession =
 
 type Visibility = "Public" | "Private";
 type UploadStatus = "idle" | "uploading" | "success" | "error";
-
-// TODO(TEMP): Set back to false / remove after onboarding testing
-const TEMP_FRESH_TEST_MODE = true;
 
 // Steps:
 // 0 = Intro
@@ -315,7 +311,9 @@ const CONFETTI_COLORS = [
   "#FFFFFF",
 ];
 
-const BURST_DELAY_MS = 220;
+const BURST_DELAY_MS = 180;
+const CONFETTI_COUNT = Platform.OS === "android" ? 30 : 36;
+const CONFETTI_TOTAL_DURATION_MS = 1280;
 
 interface ConfettiPieceConfig {
   id: number;
@@ -323,8 +321,7 @@ interface ConfettiPieceConfig {
   peakY: number;
   endX: number;
   endY: number;
-  totalDuration: number;
-  stagger: number;
+  staggerRatio: number;
   width: number;
   height: number;
   color: string;
@@ -332,191 +329,276 @@ interface ConfettiPieceConfig {
   rotations: number;
 }
 
-const RadialConfettiBurst = ({
-  active,
-  originX,
-  originY,
-}: {
-  active: boolean;
-  originX: number;
-  originY: number;
-}) => {
-  const [finished, setFinished] = useState(false);
+const RadialConfettiBurst = memo(
+  ({
+    active,
+    originX,
+    originY,
+    burstKey,
+  }: {
+    active: boolean;
+    originX: number;
+    originY: number;
+    burstKey: number;
+  }) => {
+    const [finished, setFinished] = useState(false);
+    const sharedProgress = useRef(new Animated.Value(0)).current;
+    // Lock burst origin per activation so async measureInWindow updates never jump particles mid-flight
+    const lockedOriginRef = useRef({ x: originX, y: originY });
+    const lastBurstKeyRef = useRef<number>(-1);
 
-  const pieces = useMemo<ConfettiPieceConfig[]>(() => {
-    return Array.from({ length: 56 }, (_, i) => {
-      const shapeRoll = i % 5;
-      const shape: "ribbon" | "rect" | "circle" =
-        shapeRoll === 0 ? "circle" : shapeRoll <= 2 ? "ribbon" : "rect";
+    if (active && burstKey !== lastBurstKeyRef.current) {
+      lastBurstKeyRef.current = burstKey;
+      lockedOriginRef.current = { x: originX, y: originY };
+    }
 
-      const isSideBurst = i % 7 === 0;
-      const angleDeg = isSideBurst
-        ? i % 2 === 0
-          ? -182 + Math.random() * 17
-          : -15 + Math.random() * 17
-        : -165 + Math.random() * 150;
+    const pieces = useMemo<ConfettiPieceConfig[]>(() => {
+      return Array.from({ length: CONFETTI_COUNT }, (_, i) => {
+        const shapeRoll = i % 5;
+        const shape: "ribbon" | "rect" | "circle" =
+          shapeRoll === 0 ? "circle" : shapeRoll <= 2 ? "ribbon" : "rect";
 
-      const angleRad = (angleDeg * Math.PI) / 180;
-      const velocityRadius = isSideBurst
-        ? 105 + Math.random() * 80
-        : 110 + Math.random() * 130;
+        const isSideBurst = i % 6 === 0;
+        const angleDeg = isSideBurst
+          ? i % 2 === 0
+            ? -182 + Math.random() * 17
+            : -15 + Math.random() * 17
+          : -165 + Math.random() * 150;
 
-      const peakX = Math.cos(angleRad) * velocityRadius;
-      const peakY = Math.sin(angleRad) * velocityRadius;
+        const angleRad = (angleDeg * Math.PI) / 180;
+        const velocityRadius = isSideBurst
+          ? 105 + Math.random() * 80
+          : 110 + Math.random() * 130;
 
-      const endX = peakX + (Math.random() - 0.5) * 44;
-      const endY = peakY + 85 + Math.random() * 80;
+        const peakX = Math.cos(angleRad) * velocityRadius;
+        const peakY = Math.sin(angleRad) * velocityRadius;
+
+        const endX = peakX + (Math.random() - 0.5) * 44;
+        const endY = peakY + 85 + Math.random() * 80;
+
+        return {
+          id: i,
+          peakX,
+          peakY,
+          endX,
+          endY,
+          staggerRatio: (i % 6) * 0.012,
+          width: shape === "circle" ? 7.5 : shape === "ribbon" ? 6 : 9,
+          height: shape === "circle" ? 7.5 : shape === "ribbon" ? 15 : 6,
+          color: CONFETTI_COLORS[i % CONFETTI_COLORS.length],
+          shape,
+          rotations: (Math.random() > 0.5 ? 1 : -1) * (220 + Math.random() * 320),
+        };
+      });
+    }, []);
+
+    useEffect(() => {
+      if (!active) {
+        sharedProgress.stopAnimation();
+        sharedProgress.setValue(0);
+        setFinished(false);
+        return;
+      }
+
+      setFinished(false);
+      sharedProgress.stopAnimation();
+      sharedProgress.setValue(0);
+
+      const anim = Animated.sequence([
+        Animated.delay(BURST_DELAY_MS),
+        Animated.timing(sharedProgress, {
+          toValue: 1,
+          duration: CONFETTI_TOTAL_DURATION_MS,
+          easing: Easing.out(Easing.cubic),
+          useNativeDriver: true,
+        }),
+      ]);
+
+      anim.start(({ finished: didFinish }) => {
+        if (didFinish) {
+          setFinished(true);
+        }
+      });
+
+      return () => {
+        anim.stop();
+      };
+    }, [active, burstKey, sharedProgress]);
+
+    if (!active || finished) return null;
+
+    const lockedX = lockedOriginRef.current.x;
+    const lockedY = lockedOriginRef.current.y;
+
+    return (
+      <View style={StyleSheet.absoluteFill} pointerEvents="none">
+        {pieces.map((item) => (
+          <SingleConfettiPiece
+            key={item.id}
+            config={item}
+            progress={sharedProgress}
+            originX={lockedX}
+            originY={lockedY}
+          />
+        ))}
+      </View>
+    );
+  }
+);
+
+const SingleConfettiPiece = memo(
+  ({
+    config,
+    progress,
+    originX,
+    originY,
+  }: {
+    config: ConfettiPieceConfig;
+    progress: Animated.Value;
+    originX: number;
+    originY: number;
+  }) => {
+    const animatedStyle = useMemo(() => {
+      const s = config.staggerRatio;
+      const startX = originX - config.width / 2;
+      const startY = originY - config.height / 2;
+      const peakT = Math.min(0.45, 0.32 + s);
+      const fadeStart = Math.min(0.88, 0.62 + s);
 
       return {
-        id: i,
-        peakX,
-        peakY,
-        endX,
-        endY,
-        totalDuration: 1000 + Math.random() * 340,
-        stagger: Math.random() * 35,
-        width: shape === "circle" ? 7 : shape === "ribbon" ? 5.5 : 8.5,
-        height: shape === "circle" ? 7 : shape === "ribbon" ? 14 : 5.5,
-        color: CONFETTI_COLORS[i % CONFETTI_COLORS.length],
-        shape,
-        rotations: (Math.random() > 0.5 ? 1 : -1) * (220 + Math.random() * 320),
-      };
-    });
-  }, []);
-
-  useEffect(() => {
-    if (!active) {
-      setFinished(false);
-      return;
-    }
-    const timer = setTimeout(() => setFinished(true), BURST_DELAY_MS + 1400);
-    return () => clearTimeout(timer);
-  }, [active]);
-
-  if (!active || finished) return null;
-
-  return (
-    <View style={StyleSheet.absoluteFill} pointerEvents="none">
-      {pieces.map((item) => (
-        <SingleConfettiPiece
-          key={item.id}
-          config={item}
-          originX={originX}
-          originY={originY}
-        />
-      ))}
-    </View>
-  );
-};
-
-const SingleConfettiPiece = ({
-  config,
-  originX,
-  originY,
-}: {
-  config: ConfettiPieceConfig;
-  originX: number;
-  originY: number;
-}) => {
-  const progress = useRef(new Animated.Value(0)).current;
-
-  useEffect(() => {
-    progress.setValue(0);
-    const anim = Animated.sequence([
-      Animated.delay(BURST_DELAY_MS + config.stagger),
-      Animated.timing(progress, {
-        toValue: 1,
-        duration: config.totalDuration,
-        easing: Easing.out(Easing.cubic),
-        useNativeDriver: true,
-      }),
-    ]);
-    anim.start();
-    return () => anim.stop();
-  }, [config, progress]);
-
-  const translateX = progress.interpolate({
-    inputRange: [0, 0.36, 1],
-    outputRange: [
-      originX - config.width / 2,
-      originX - config.width / 2 + config.peakX,
-      originX - config.width / 2 + config.endX,
-    ],
-  });
-
-  const translateY = progress.interpolate({
-    inputRange: [0, 0.36, 1],
-    outputRange: [
-      originY - config.height / 2,
-      originY - config.height / 2 + config.peakY,
-      originY - config.height / 2 + config.endY,
-    ],
-  });
-
-  const scale = progress.interpolate({
-    inputRange: [0, 0.12, 0.85, 1],
-    outputRange: [0.15, 1.1, 0.9, 0.6],
-  });
-
-  const scaleX = progress.interpolate({
-    inputRange: [0, 0.25, 0.5, 0.75, 1],
-    outputRange: [1, 0.35, 0.95, 0.35, 0.85],
-  });
-
-  const rotateZ = progress.interpolate({
-    inputRange: [0, 1],
-    outputRange: ["0deg", `${config.rotations}deg`],
-  });
-
-  const opacity = progress.interpolate({
-    inputRange: [0, 0.06, 0.62, 0.92, 1],
-    outputRange: [0, 1, 0.92, 0, 0],
-  });
-
-  return (
-    <Animated.View
-      style={{
-        position: "absolute",
+        position: "absolute" as const,
         top: 0,
         left: 0,
         width: config.width,
         height: config.height,
         borderRadius: config.shape === "circle" ? config.width / 2 : 2,
         backgroundColor: config.color,
-        opacity,
+        opacity: progress.interpolate({
+          inputRange: [0, s, Math.min(0.16, s + 0.06), fadeStart, 0.94, 1],
+          outputRange: [0, 0, 1, 0.92, 0, 0],
+          extrapolate: "clamp",
+        }),
         transform: [
-          { translateX },
-          { translateY },
-          { scale },
-          { scaleX },
-          { rotateZ },
+          {
+            translateX: progress.interpolate({
+              inputRange: [0, s, peakT, 1],
+              outputRange: [startX, startX, startX + config.peakX, startX + config.endX],
+              extrapolate: "clamp",
+            }),
+          },
+          {
+            translateY: progress.interpolate({
+              inputRange: [0, s, peakT, 1],
+              outputRange: [startY, startY, startY + config.peakY, startY + config.endY],
+              extrapolate: "clamp",
+            }),
+          },
+          {
+            scale: progress.interpolate({
+              inputRange: [0, s, Math.min(0.22, s + 0.12), 0.85, 1],
+              outputRange: [0.15, 0.15, 1.1, 0.9, 0.6],
+              extrapolate: "clamp",
+            }),
+          },
+          {
+            scaleX: progress.interpolate({
+              inputRange: [0, 0.25, 0.5, 0.75, 1],
+              outputRange: [1, 0.35, 0.95, 0.35, 0.85],
+              extrapolate: "clamp",
+            }),
+          },
+          {
+            rotateZ: progress.interpolate({
+              inputRange: [0, s, 1],
+              outputRange: ["0deg", "0deg", `${config.rotations}deg`],
+              extrapolate: "clamp",
+            }),
+          },
         ],
-      }}
-    />
-  );
-};
+      };
+    }, [config, progress, originX, originY]);
+
+    return <Animated.View style={animatedStyle} />;
+  }
+);
 
 /* --------------------------------------------------------------------------
- * Stroke-Drawn Success Checkmark + Shockwave Badge
+ * Isolated Zero-Re-Render Percentage Counter (Native TextInput setNativeProps)
  * ----------------------------------------------------------------------- */
-const CompletedTickBadge = () => {
-  const badgeScale = useRef(new Animated.Value(0.5)).current;
+const ProgressPercentText = memo(
+  ({
+    progressAnim,
+    startPercent,
+    targetPercent,
+  }: {
+    progressAnim: Animated.Value;
+    startPercent: number;
+    targetPercent: number;
+  }) => {
+    const inputRef = useRef<TextInput>(null);
+    const lastIntRef = useRef<number>(Math.round(startPercent));
+
+    useEffect(() => {
+      const safeStart = Math.round(startPercent);
+      const safeTarget = Math.round(targetPercent);
+      lastIntRef.current = safeStart;
+      inputRef.current?.setNativeProps({ text: `${safeStart}%` });
+
+      const id = progressAnim.addListener(({ value }) => {
+        const clamped = Math.max(0, Math.min(1, value));
+        const rawPct = clamped * 100;
+        const pct =
+          Math.abs(rawPct - safeTarget) < 0.15
+            ? safeTarget
+            : Math.round(rawPct);
+        if (pct !== lastIntRef.current) {
+          lastIntRef.current = pct;
+          inputRef.current?.setNativeProps({ text: `${pct}%` });
+        }
+      });
+
+      return () => {
+        progressAnim.removeListener(id);
+      };
+    }, [progressAnim, startPercent, targetPercent]);
+
+    return (
+      <TextInput
+        ref={inputRef}
+        editable={false}
+        scrollEnabled={false}
+        underlineColorAndroid="transparent"
+        pointerEvents="none"
+        defaultValue={`${Math.round(startPercent)}%`}
+        style={[styles.progressValue, styles.progressValueInput]}
+      />
+    );
+  }
+);
+
+/* --------------------------------------------------------------------------
+ * 100% UI-Thread Success Checkmark + Shockwave Badge
+ * ----------------------------------------------------------------------- */
+const CompletedTickBadge = memo(() => {
+  const badgeScale = useRef(new Animated.Value(0.55)).current;
   const badgeOpacity = useRef(new Animated.Value(0)).current;
-  const checkDraw = useRef(new Animated.Value(56)).current;
+  const tickScale = useRef(new Animated.Value(0.4)).current;
+  const tickOpacity = useRef(new Animated.Value(0)).current;
   const shockwaveScale = useRef(new Animated.Value(0.8)).current;
   const shockwaveOpacity = useRef(new Animated.Value(0)).current;
 
   useEffect(() => {
-    badgeScale.setValue(0.5);
+    badgeScale.setValue(0.55);
     badgeOpacity.setValue(0);
-    checkDraw.setValue(56);
+    tickScale.setValue(0.4);
+    tickOpacity.setValue(0);
     shockwaveScale.setValue(0.8);
     shockwaveOpacity.setValue(0);
 
     const badgePop = Animated.parallel([
       Animated.timing(badgeOpacity, {
         toValue: 1,
-        duration: 130,
+        duration: 120,
         useNativeDriver: true,
       }),
       Animated.spring(badgeScale, {
@@ -528,14 +610,23 @@ const CompletedTickBadge = () => {
       }),
     ]);
 
-    const tickDraw = Animated.sequence([
-      Animated.delay(110),
-      Animated.timing(checkDraw, {
-        toValue: 0,
-        duration: 240,
-        easing: Easing.bezier(0.22, 0.9, 0.32, 1),
-        useNativeDriver: false,
-      }),
+    const tickPop = Animated.sequence([
+      Animated.delay(90),
+      Animated.parallel([
+        Animated.timing(tickOpacity, {
+          toValue: 1,
+          duration: 120,
+          easing: Easing.out(Easing.quad),
+          useNativeDriver: true,
+        }),
+        Animated.spring(tickScale, {
+          toValue: 1,
+          damping: 12,
+          stiffness: 260,
+          mass: 0.7,
+          useNativeDriver: true,
+        }),
+      ]),
     ]);
 
     const shockwavePulse = Animated.sequence([
@@ -543,7 +634,7 @@ const CompletedTickBadge = () => {
       Animated.parallel([
         Animated.timing(shockwaveScale, {
           toValue: 1.85,
-          duration: 480,
+          duration: 460,
           easing: Easing.out(Easing.cubic),
           useNativeDriver: true,
         }),
@@ -555,7 +646,7 @@ const CompletedTickBadge = () => {
           }),
           Animated.timing(shockwaveOpacity, {
             toValue: 0,
-            duration: 445,
+            duration: 425,
             easing: Easing.out(Easing.quad),
             useNativeDriver: true,
           }),
@@ -563,13 +654,20 @@ const CompletedTickBadge = () => {
       ]),
     ]);
 
-    const composite = Animated.parallel([badgePop, tickDraw, shockwavePulse]);
+    const composite = Animated.parallel([badgePop, tickPop, shockwavePulse]);
     composite.start();
     return () => composite.stop();
-  }, [badgeOpacity, badgeScale, checkDraw, shockwaveOpacity, shockwaveScale]);
+  }, [
+    badgeOpacity,
+    badgeScale,
+    shockwaveOpacity,
+    shockwaveScale,
+    tickOpacity,
+    tickScale,
+  ]);
 
   return (
-    <View style={styles.completedTickWrap} collapsable={false}>
+    <View style={styles.completedTickWrap}>
       <Animated.View
         pointerEvents="none"
         style={{
@@ -584,9 +682,11 @@ const CompletedTickBadge = () => {
         }}
       />
       <Animated.View
-        collapsable={false}
         style={{
-          padding: 4,
+          width: 116,
+          height: 116,
+          alignItems: "center",
+          justifyContent: "center",
           opacity: badgeOpacity,
           transform: [{ scale: badgeScale }],
         }}
@@ -600,7 +700,7 @@ const CompletedTickBadge = () => {
             </RadialGradient>
           </Defs>
           <Circle cx="58" cy="58" r="54" fill="url(#doneHalo)" />
-          <AnimatedCircle
+          <Circle
             cx="58"
             cy="58"
             r="34"
@@ -608,20 +708,29 @@ const CompletedTickBadge = () => {
             stroke={THEME.tealPrimary}
             strokeWidth="3.2"
           />
-          <AnimatedPath
-            d="M44 58.5 L53.5 68 L73 48.5"
-            stroke="#FFFFFF"
-            strokeWidth="5"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            strokeDasharray="56"
-            strokeDashoffset={checkDraw}
-          />
         </Svg>
+        <Animated.View
+          pointerEvents="none"
+          style={{
+            position: "absolute",
+            opacity: tickOpacity,
+            transform: [{ scale: tickScale }],
+          }}
+        >
+          <Svg width={42} height={42} viewBox="0 0 42 42" fill="none">
+            <Path
+              d="M9.5 21.5 L17.5 29.5 L33 13"
+              stroke="#FFFFFF"
+              strokeWidth="4.6"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </Svg>
+        </Animated.View>
       </Animated.View>
     </View>
   );
-};
+});
 
 /* --------------------------------------------------------------------------
  * Profession & Interest Icons
@@ -903,10 +1012,8 @@ const ProfileCreation = () => {
   const { isConnected } = useNetworkStatus();
 
   const resumeTier2 = Boolean(route.params?.resumeTier2);
-  const isFreshTest = TEMP_FRESH_TEST_MODE && !resumeTier2;
 
   const resolvedInitialStep = useMemo(() => {
-    if (isFreshTest) return 0;
     const paramStep = route.params?.initialStep;
     if (typeof paramStep === "number" && paramStep >= 0 && paramStep <= 5) {
       return paramStep;
@@ -915,7 +1022,7 @@ const ProfileCreation = () => {
       return getProfileCompletionInfo(user).nextTier2Step;
     }
     return 0;
-  }, [isFreshTest, route.params?.initialStep, user]);
+  }, [route.params?.initialStep, user]);
 
   const [step, setStep] = useState<number>(resolvedInitialStep);
   const hasSyncedInitialStepRef = useRef(Boolean(user));
@@ -923,7 +1030,6 @@ const ProfileCreation = () => {
 
   // Separate local preview URI from verified remote URL
   const existingRemotePhoto =
-    !isFreshTest &&
     user?.image &&
     typeof user.image === "string" &&
     !user.image.startsWith("file://") &&
@@ -940,10 +1046,10 @@ const ProfileCreation = () => {
   const displayedPhotoUri = localPhotoUri || remotePhotoUrl;
 
   // Tier 1 state
-  const [name, setName] = useState(isFreshTest ? "" : user?.name || "");
+  const [name, setName] = useState(user?.name || "");
   const initialHasCore = userHasCoreProfile(user);
   const initialHandleIsAuto =
-    isFreshTest || (!initialHasCore && isAutoGeneratedHandle(user?.userId));
+    !initialHasCore && isAutoGeneratedHandle(user?.userId);
   const [username, setUsername] = useState(
     initialHandleIsAuto ? "" : user?.userId || ""
   );
@@ -956,7 +1062,7 @@ const ProfileCreation = () => {
   );
   const [usernameSuggestions, setUsernameSuggestions] = useState<string[]>([]);
   const [visibility, setVisibility] = useState<Visibility>(
-    isFreshTest ? "Public" : (user?.visibility as Visibility) || "Public"
+    (user?.visibility as Visibility) || "Public"
   );
 
   // Step 6 missing-item direct return loop & non-disruptive username conflict state
@@ -970,28 +1076,44 @@ const ProfileCreation = () => {
 
   // Tier 2 state
   const [profession, setProfession] = useState<Profession>(
-    isFreshTest ? "" : (user?.profession as Profession) || ""
+    (user?.profession as Profession) || ""
   );
-  const [bio, setBio] = useState(isFreshTest ? "" : user?.bio || "");
+  const [bio, setBio] = useState(user?.bio || "");
   const [interests, setInterests] = useState<string[]>(
-    !isFreshTest && Array.isArray(user?.interests) && user.interests.length > 0
+    Array.isArray(user?.interests) && user.interests.length > 0
       ? user.interests
       : []
   );
 
-  const [completionPercent, setCompletionPercent] = useState(0);
-  const [progressTrackWidth, setProgressTrackWidth] = useState(
-    Math.max(180, SCREEN_WIDTH - 88)
-  );
-  const [confettiActive, setConfettiActive] = useState(false);
+  const initialResumePercent = useMemo(() => {
+    if (!resumeTier2 || !user) return 0;
+    return getProfileCompletionInfo(user).percent;
+    // Intentionally captured once on mount as the pre-edit baseline
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const [burstOrigin, setBurstOrigin] = useState({
     x: SCREEN_WIDTH / 2,
     y: SCREEN_HEIGHT * 0.22,
   });
 
-  const previousCompletionPercentRef = useRef(0);
+  const previousCompletionPercentRef = useRef(initialResumePercent);
   const hasCelebratedInitialStep6Ref = useRef(false);
-  const lastRenderedPercentRef = useRef(0);
+  const step6StartPercentRef = useRef(initialResumePercent);
+  const step6TargetPercentRef = useRef(initialResumePercent);
+  const step6ShouldCelebrateRef = useRef(true);
+  const step6BurstKeyRef = useRef(0);
+  const step6ActiveEntryRef = useRef(false);
+
+  const stepRef = useRef(step);
+  stepRef.current = step;
+  const pendingUsernameConflictRef = useRef(pendingUsernameConflict);
+  pendingUsernameConflictRef.current = pendingUsernameConflict;
+
+  const deferredSideEffectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null
+  );
+  const pendingSideEffectFnRef = useRef<(() => void) | null>(null);
 
   const tickAnchorRef = useRef<View>(null);
   const progressAnim = useRef(new Animated.Value(0)).current;
@@ -1031,18 +1153,22 @@ const ProfileCreation = () => {
       .catch(() => {});
   }, [step, isConnected, user]);
 
-  // Android-safe keyboard height tracking (prevents Gboard clipping on Steps 1, 5, and 6)
+  // Android-safe keyboard height tracking (prevents Gboard clipping on Steps 1, 5, and 6 conflict input)
   useEffect(() => {
     if (Platform.OS !== "android") return;
     const showSub = Keyboard.addListener("keyboardDidShow", (e) => {
-      if (isMountedRef.current) {
-        setAndroidKeyboardHeight(e.endCoordinates?.height || 0);
+      if (!isMountedRef.current) return;
+      if (stepRef.current === COMPLETE_STEP && !pendingUsernameConflictRef.current) {
+        return;
       }
+      setAndroidKeyboardHeight(e.endCoordinates?.height || 0);
     });
     const hideSub = Keyboard.addListener("keyboardDidHide", () => {
-      if (isMountedRef.current) {
-        setAndroidKeyboardHeight(0);
+      if (!isMountedRef.current) return;
+      if (stepRef.current === COMPLETE_STEP && !pendingUsernameConflictRef.current) {
+        return;
       }
+      setAndroidKeyboardHeight(0);
     });
     return () => {
       showSub.remove();
@@ -1106,7 +1232,7 @@ const ProfileCreation = () => {
 
   // If user finished hydrating one frame after mount, jump straight to the right initial step
   useEffect(() => {
-    if (isFreshTest || hasSyncedInitialStepRef.current || !user) return;
+    if (hasSyncedInitialStepRef.current || !user) return;
     hasSyncedInitialStepRef.current = true;
     const paramStep = route.params?.initialStep;
     if (typeof paramStep === "number" && paramStep >= 0 && paramStep <= 5) {
@@ -1114,7 +1240,7 @@ const ProfileCreation = () => {
     } else if (userHasCoreProfile(user) && !user?.isProfileCompleted) {
       setStep(getProfileCompletionInfo(user).nextTier2Step);
     }
-  }, [isFreshTest, user, route.params?.initialStep]);
+  }, [user, route.params?.initialStep]);
 
   const finalCompletionPercent = useMemo(
     () =>
@@ -1126,6 +1252,55 @@ const ProfileCreation = () => {
         interests,
       }).percent,
     [displayedPhotoUri, profession, bio, interests]
+  );
+  const finalCompletionPercentRef = useRef(finalCompletionPercent);
+  finalCompletionPercentRef.current = finalCompletionPercent;
+
+  // Synchronously latch Step 6 entry parameters on the first render of COMPLETE_STEP
+  // so confetti and counter start on frame 1 with zero extra useEffect re-render pass.
+  if (step === COMPLETE_STEP && !step6ActiveEntryRef.current) {
+    step6ActiveEntryRef.current = true;
+    const targetPercent = Math.max(50, finalCompletionPercent);
+    const isFirstArrival = !hasCelebratedInitialStep6Ref.current;
+    const startPercent = isFirstArrival
+      ? Math.min(previousCompletionPercentRef.current, targetPercent)
+      : Math.min(previousCompletionPercentRef.current, targetPercent);
+    const shouldCelebrate = isFirstArrival || targetPercent >= 100;
+
+    step6StartPercentRef.current = startPercent;
+    step6TargetPercentRef.current = targetPercent;
+    step6ShouldCelebrateRef.current = shouldCelebrate;
+    if (shouldCelebrate) {
+      step6BurstKeyRef.current += 1;
+    }
+    hasCelebratedInitialStep6Ref.current = true;
+    previousCompletionPercentRef.current = targetPercent;
+  } else if (step !== COMPLETE_STEP && step6ActiveEntryRef.current) {
+    step6ActiveEntryRef.current = false;
+  }
+
+  const flushDeferredSideEffect = useCallback(() => {
+    if (deferredSideEffectTimerRef.current) {
+      clearTimeout(deferredSideEffectTimerRef.current);
+      deferredSideEffectTimerRef.current = null;
+    }
+    const fn = pendingSideEffectFnRef.current;
+    pendingSideEffectFnRef.current = null;
+    if (fn) fn();
+  }, []);
+
+  const scheduleDeferredSideEffect = useCallback(
+    (fn: () => void, delayMs: number = 450) => {
+      flushDeferredSideEffect();
+      pendingSideEffectFnRef.current = fn;
+      deferredSideEffectTimerRef.current = setTimeout(() => {
+        deferredSideEffectTimerRef.current = null;
+        const pending = pendingSideEffectFnRef.current;
+        pendingSideEffectFnRef.current = null;
+        if (pending) pending();
+      }, delayMs);
+    },
+    [flushDeferredSideEffect]
   );
 
   const measureTickOrigin = useCallback(() => {
@@ -1159,8 +1334,13 @@ const ProfileCreation = () => {
   }, [step, resumeTier2]);
 
   useEffect(() => {
+    if (step === 0 || step === COMPLETE_STEP) {
+      progressAnim.stopAnimation();
+      progressAnim.setValue(0);
+      return;
+    }
     Animated.timing(progressAnim, {
-      toValue: step === 0 || step === COMPLETE_STEP ? 0 : step / TOTAL_FORM_STEPS,
+      toValue: step / TOTAL_FORM_STEPS,
       duration: 260,
       easing: Easing.out(Easing.cubic),
       useNativeDriver: false,
@@ -1203,32 +1383,19 @@ const ProfileCreation = () => {
 
   useEffect(() => {
     if (step !== COMPLETE_STEP) {
-      setConfettiActive(false);
       return;
     }
 
     Keyboard.dismiss();
-    const targetPercent = Math.max(50, finalCompletionPercent);
-    const isFirstArrival = !hasCelebratedInitialStep6Ref.current;
-    const startPercent = isFirstArrival
-      ? 0
-      : Math.min(previousCompletionPercentRef.current, targetPercent);
-    const shouldCelebrate = isFirstArrival || targetPercent >= 100;
+    const startPercent = step6StartPercentRef.current;
+    const targetPercent = step6TargetPercentRef.current;
+    const shouldCelebrate = step6ShouldCelebrateRef.current;
+    const isReturnVisit = step6BurstKeyRef.current > 1;
 
-    hasCelebratedInitialStep6Ref.current = true;
-    previousCompletionPercentRef.current = targetPercent;
-
-    setConfettiActive(shouldCelebrate);
     finalProgressFill.stopAnimation();
     finalProgressFill.setValue(startPercent / 100);
-    lastRenderedPercentRef.current = startPercent;
-    setCompletionPercent(startPercent);
-
-    if (isFirstArrival) {
-      finalCardReveal.setValue(0);
-    } else {
-      finalCardReveal.setValue(1);
-    }
+    finalCardReveal.stopAnimation();
+    finalCardReveal.setValue(isReturnVisit ? 1 : 0);
 
     const hapticTimer = shouldCelebrate
       ? setTimeout(() => {
@@ -1242,54 +1409,40 @@ const ProfileCreation = () => {
         }, BURST_DELAY_MS)
       : null;
 
-    const animDuration = isFirstArrival ? 880 : 480;
-    const animStart = Date.now();
-    let rafId: number | null = null;
+    const animDuration = isReturnVisit ? 480 : 880;
 
-    // Integer-deduped counter tick (avoids per-frame JS setState thrashing)
-    const tickCounter = () => {
-      if (!isMountedRef.current) return;
-      const elapsed = Date.now() - animStart;
-      const t = Math.min(1, elapsed / animDuration);
-      const eased = 1 - Math.pow(1 - t, 3);
-      const nextInt = Math.round(startPercent + (targetPercent - startPercent) * eased);
-      if (nextInt !== lastRenderedPercentRef.current) {
-        lastRenderedPercentRef.current = nextInt;
-        setCompletionPercent(nextInt);
-      }
-      if (t < 1) {
-        rafId = requestAnimationFrame(tickCounter);
-      }
-    };
-    rafId = requestAnimationFrame(tickCounter);
+    // 100% UI-thread animations running concurrently: zero JS stalls, synced bar + card + counter
+    const animations: Animated.CompositeAnimation[] = [
+      Animated.timing(finalProgressFill, {
+        toValue: targetPercent / 100,
+        duration: animDuration,
+        easing: Easing.out(Easing.cubic),
+        useNativeDriver: true,
+      }),
+    ];
 
-    // 60fps UI-thread transform animation (zero layout thrash)
-    Animated.timing(finalProgressFill, {
-      toValue: targetPercent / 100,
-      duration: animDuration,
-      easing: Easing.out(Easing.cubic),
-      useNativeDriver: true,
-    }).start(() => {
-      if (!isMountedRef.current) return;
-      if (lastRenderedPercentRef.current !== targetPercent) {
-        lastRenderedPercentRef.current = targetPercent;
-        setCompletionPercent(targetPercent);
-      }
-      if (isFirstArrival) {
-        Animated.spring(finalCardReveal, {
-          toValue: 1,
-          damping: 14,
-          stiffness: 140,
-          useNativeDriver: true,
-        }).start();
-      }
-    });
+    if (!isReturnVisit) {
+      animations.push(
+        Animated.sequence([
+          Animated.delay(120),
+          Animated.timing(finalCardReveal, {
+            toValue: 1,
+            duration: 300,
+            easing: Easing.out(Easing.cubic),
+            useNativeDriver: true,
+          }),
+        ])
+      );
+    }
+
+    const composite = Animated.parallel(animations);
+    composite.start();
 
     return () => {
+      composite.stop();
       if (hapticTimer) clearTimeout(hapticTimer);
-      if (rafId !== null) cancelAnimationFrame(rafId);
     };
-  }, [step, finalCardReveal, finalProgressFill, finalCompletionPercent]);
+  }, [step, finalCardReveal, finalProgressFill]);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -1298,6 +1451,7 @@ const ProfileCreation = () => {
       checkReqIdRef.current += 1;
       uploadLoopRef.current?.stop();
       uploadFillRef.current?.stop();
+      flushDeferredSideEffect();
       if (debounceTimerRef.current) {
         clearTimeout(debounceTimerRef.current);
         debounceTimerRef.current = null;
@@ -1307,7 +1461,7 @@ const ProfileCreation = () => {
         abortControllerRef.current = null;
       }
     };
-  }, []);
+  }, [flushDeferredSideEffect]);
 
   /* ------------------------------------------------------------------------
    * Photo Selection: Persistent 3-Variant Queue + Zero-Friction Background Sync
@@ -1732,7 +1886,7 @@ const ProfileCreation = () => {
   // Only auto-suggest & hit /check-username once user enters Step 1 (avoids wasted cold-start hit on Step 0)
   useEffect(() => {
     if (step < 1 || hasSuggestedUsernameRef.current) return;
-    if (!isFreshTest && userHasCoreProfile(user) && user?.userId && !isAutoGeneratedHandle(user.userId)) {
+    if (userHasCoreProfile(user) && user?.userId && !isAutoGeneratedHandle(user.userId)) {
       hasSuggestedUsernameRef.current = true;
       return;
     }
@@ -1741,7 +1895,7 @@ const ProfileCreation = () => {
     hasSuggestedUsernameRef.current = true;
     setUsername(suggestion);
     checkUsernameAvailability(suggestion);
-  }, [isFreshTest, step, user, name, checkUsernameAvailability]);
+  }, [step, user, name, checkUsernameAvailability]);
 
   /* ------------------------------------------------------------------------
    * Persistent Single-Writer Background Sync (zero races, zero dropped edits)
@@ -1751,20 +1905,7 @@ const ProfileCreation = () => {
       if (res.status === "synced" && res.user && updateUser && isMountedRef.current) {
         setPendingUsernameConflict(null);
         setConflictError("");
-        updateUser({
-          ...res.user,
-          ...(isFreshTest && step < COMPLETE_STEP
-            ? {
-                isProfileCompleted: false,
-                profession: "",
-                bio: "",
-                interests: [],
-                image: "",
-                imageMd: "",
-                imageSm: "",
-              }
-            : {}),
-        });
+        updateUser(res.user);
       } else if (res.status === "conflict_409") {
         void trackEvent("onboarding_username_error", { reason: "conflict_409" });
         if (isMountedRef.current) {
@@ -1791,7 +1932,7 @@ const ProfileCreation = () => {
         });
       }
     },
-    [isFreshTest, step, updateUser, username]
+    [updateUser, username]
   );
 
   const handleResolveConflictUsername = useCallback(
@@ -1904,15 +2045,17 @@ const ProfileCreation = () => {
    * Navigation Helpers & Android Hardware BackHandler
    * --------------------------------------------------------------------- */
   const handleContinueToHome = useCallback(() => {
+    flushDeferredSideEffect();
     navigation.reset({ index: 0, routes: [{ name: "Tabs" }] });
-  }, [navigation]);
+  }, [flushDeferredSideEffect, navigation]);
 
   const handleViewProfile = useCallback(() => {
+    flushDeferredSideEffect();
     navigation.reset({
       index: 0,
       routes: [{ name: "Tabs", params: { screen: "Profile" } }],
     });
-  }, [navigation]);
+  }, [flushDeferredSideEffect, navigation]);
 
   const handleBack = useCallback(() => {
     if (returnToCompleteStep) {
@@ -1997,43 +2140,101 @@ const ProfileCreation = () => {
 
   const handleNext = useCallback(() => {
     Keyboard.dismiss();
+    if (returnToCompleteStep) {
+      const currentStep = step;
+      const tier2Data = {
+        profession: profession.trim(),
+        bio: bio.trim(),
+        interests,
+      };
+      setReturnToCompleteStep(false);
+      setStep(COMPLETE_STEP);
+      // Defer analytics, UserContext broadcast, AsyncStorage, and API sync off frame 1
+      scheduleDeferredSideEffect(() => {
+        void trackEvent("onboarding_step_completed", {
+          step: currentStep,
+          tier: currentStep <= 2 ? 1 : 2,
+        });
+        if (currentStep >= 3 && currentStep <= 5) {
+          if (updateUser) {
+            updateUser({
+              ...tier2Data,
+              hasCoreProfile: true,
+              isProfileCompleted: true,
+            });
+          }
+          void syncFinishInBackground(tier2Data);
+        }
+      });
+      return;
+    }
     void trackEvent("onboarding_step_completed", {
       step,
       tier: step <= 2 ? 1 : 2,
     });
-    if (returnToCompleteStep) {
-      // Persist any entered Tier 2 fields so DataContext/backend stay in sync with Step 6
-      if (step >= 3 && step <= 5) {
-        persistCurrentTier2Fields();
-      }
-      setReturnToCompleteStep(false);
-      setStep(COMPLETE_STEP);
-      return;
-    }
     setStep((prev) => Math.min(prev + 1, COMPLETE_STEP));
-  }, [step, returnToCompleteStep, persistCurrentTier2Fields]);
+  }, [
+    step,
+    returnToCompleteStep,
+    profession,
+    bio,
+    interests,
+    updateUser,
+    syncFinishInBackground,
+    scheduleDeferredSideEffect,
+  ]);
 
   const handleSkipTier2 = useCallback(() => {
     Keyboard.dismiss();
+    const atStep = step;
+    const tier2Data = {
+      profession: profession.trim(),
+      bio: bio.trim(),
+      interests,
+    };
+
+    if (returnToCompleteStep || !(resumeTier2 && navigation.canGoBack())) {
+      if (returnToCompleteStep) {
+        setReturnToCompleteStep(false);
+      }
+      // Initial onboarding / return loop: transition to Step 6 immediately, defer heavy side-effects off frame 1
+      setStep(COMPLETE_STEP);
+      scheduleDeferredSideEffect(() => {
+        void trackEvent("onboarding_skipped", {
+          at_step: atStep,
+          tier: 2,
+        });
+        if (updateUser) {
+          updateUser({
+            ...tier2Data,
+            hasCoreProfile: true,
+            isProfileCompleted: true,
+          });
+        }
+        void syncFinishInBackground(tier2Data);
+      });
+      return;
+    }
+
     void trackEvent("onboarding_skipped", {
-      at_step: step,
+      at_step: atStep,
       tier: 2,
     });
-    // Persist whatever Tier 2 fields the user already filled (e.g. Step 4 profession
-    // before tapping Skip on Step 5) so Home/Profile CompleteProfileCard never drifts.
     persistCurrentTier2Fields();
-    if (returnToCompleteStep) {
-      setReturnToCompleteStep(false);
-      setStep(COMPLETE_STEP);
-      return;
-    }
-    if (resumeTier2 && navigation.canGoBack()) {
-      navigation.goBack();
-      return;
-    }
-    // Initial onboarding: always land on Step 6 so the user sees progress + missing-item pills
-    setStep(COMPLETE_STEP);
-  }, [step, returnToCompleteStep, resumeTier2, navigation, persistCurrentTier2Fields]);
+    navigation.goBack();
+  }, [
+    step,
+    profession,
+    bio,
+    interests,
+    returnToCompleteStep,
+    resumeTier2,
+    navigation,
+    updateUser,
+    syncFinishInBackground,
+    scheduleDeferredSideEffect,
+    persistCurrentTier2Fields,
+  ]);
 
   const handleJumpToMissingStep = useCallback((targetStep: 3 | 4 | 5) => {
     setReturnToCompleteStep(true);
@@ -2075,7 +2276,7 @@ const ProfileCreation = () => {
     });
   }, [name, username, visibility, updateUser, syncTier1InBackground]);
 
-  // INSTANT Step 5 → Step 6 Celebration (0ms wait! Saves optimistically behind the scenes)
+  // INSTANT Step 5 → Step 6 Celebration (0ms wait! Heavy side-effects deferred off frame 1)
   const handleFinishTier2 = useCallback(() => {
     Keyboard.dismiss();
     const tier2Data = {
@@ -2083,27 +2284,41 @@ const ProfileCreation = () => {
       bio: bio.trim(),
       interests,
     };
-
-    if (updateUser) {
-      updateUser({
-        ...tier2Data,
-        hasCoreProfile: true,
-        isProfileCompleted: true,
-      });
-    }
-
-    void trackEvent("onboarding_step_completed", { step: 5, tier: 2 });
-    void trackEvent("onboarding_completed", {
-      has_photo: Boolean(remotePhotoUrl),
-      has_profession: Boolean(tier2Data.profession),
-      has_bio: Boolean(tier2Data.bio),
-      interests_count: interests.length,
-    });
+    const hasPhoto = Boolean(remotePhotoUrl);
 
     setReturnToCompleteStep(false);
     setStep(COMPLETE_STEP);
-    void syncFinishInBackground(tier2Data);
-  }, [profession, bio, interests, remotePhotoUrl, updateUser, syncFinishInBackground]);
+
+    // Defer UserContext broadcast, AsyncStorage write, analytics, and API sync off frame 1
+    // so Step 6 entrance animations run unobstructed at 60fps.
+    scheduleDeferredSideEffect(() => {
+      if (updateUser) {
+        updateUser({
+          ...tier2Data,
+          hasCoreProfile: true,
+          isProfileCompleted: true,
+        });
+      }
+
+      void trackEvent("onboarding_step_completed", { step: 5, tier: 2 });
+      void trackEvent("onboarding_completed", {
+        has_photo: hasPhoto,
+        has_profession: Boolean(tier2Data.profession),
+        has_bio: Boolean(tier2Data.bio),
+        interests_count: tier2Data.interests.length,
+      });
+
+      void syncFinishInBackground(tier2Data);
+    });
+  }, [
+    profession,
+    bio,
+    interests,
+    remotePhotoUrl,
+    updateUser,
+    syncFinishInBackground,
+    scheduleDeferredSideEffect,
+  ]);
 
   const isFormStep = step >= 1 && step <= TOTAL_FORM_STEPS;
   const isTier2Step = step >= 3 && step <= 5;
@@ -2122,11 +2337,6 @@ const ProfileCreation = () => {
   const progressWidth = progressAnim.interpolate({
     inputRange: [0, 1],
     outputRange: ["0%", "100%"],
-  });
-
-  const finalProgressTranslateX = finalProgressFill.interpolate({
-    inputRange: [0, 1],
-    outputRange: [-progressTrackWidth, 0],
   });
 
   const cardExpandY = finalCardReveal.interpolate({
@@ -2727,7 +2937,7 @@ const ProfileCreation = () => {
     }
 
     return (
-      <View style={styles.finalScreenWrapper} collapsable={false}>
+      <View style={styles.finalScreenWrapper}>
         <View style={styles.finalHeaderBlock}>
           <View ref={tickAnchorRef} onLayout={handleTickLayout} collapsable={false}>
             <CompletedTickBadge />
@@ -2745,21 +2955,20 @@ const ProfileCreation = () => {
         <View style={styles.summaryCard}>
           <View style={styles.progressRow}>
             <Text style={styles.progressLabel}>Profile Progress</Text>
-            <Text style={styles.progressValue}>{completionPercent}%</Text>
+            <ProgressPercentText
+              progressAnim={finalProgressFill}
+              startPercent={step6StartPercentRef.current}
+              targetPercent={step6TargetPercentRef.current}
+            />
           </View>
-          <View
-            style={styles.progressBarTrack}
-            onLayout={(e) => {
-              const w = e.nativeEvent.layout.width;
-              if (w > 0 && Math.abs(w - progressTrackWidth) > 1) {
-                setProgressTrackWidth(w);
-              }
-            }}
-          >
+          <View style={styles.progressBarTrack}>
             <Animated.View
               style={[
                 styles.progressBarFill,
-                { transform: [{ translateX: finalProgressTranslateX }] },
+                {
+                  transformOrigin: "left",
+                  transform: [{ scaleX: finalProgressFill }],
+                },
               ]}
             >
               <LinearGradient
@@ -2971,42 +3180,6 @@ const ProfileCreation = () => {
             )}
           </TouchableOpacity>
         </View>
-
-        {TEMP_FRESH_TEST_MODE && (
-          <TouchableOpacity
-            activeOpacity={0.7}
-            onPress={() => {
-              setName("");
-              setUsername("");
-              setIsUsernameAvailable(null);
-              setUsernameFeedback("");
-              setUsernameSuggestions([]);
-              setPendingUsernameConflict(null);
-              setConflictInput("");
-              setConflictError("");
-              setReturnToCompleteStep(false);
-              previousCompletionPercentRef.current = 0;
-              hasCelebratedInitialStep6Ref.current = false;
-              lastRenderedPercentRef.current = 0;
-              setConfettiActive(false);
-              setVisibility("Public");
-              setLocalPhotoUri(null);
-              setRemotePhotoUrl(null);
-              setUploadStatus("idle");
-              setUploadError(null);
-              setProfession("");
-              setBio("");
-              setInterests([]);
-              hasSuggestedUsernameRef.current = false;
-              setStep(0);
-            }}
-            style={{ alignSelf: "center", marginTop: 12, paddingVertical: 6 }}
-          >
-            <Text style={{ color: THEME.tealLight, fontSize: 13, fontWeight: "700" }}>
-              ↺ Reset & Test Again
-            </Text>
-          </TouchableOpacity>
-        )}
       </View>
     );
   };
@@ -3061,9 +3234,10 @@ const ProfileCreation = () => {
       />
 
       <RadialConfettiBurst
-        active={step === COMPLETE_STEP && confettiActive}
+        active={step === COMPLETE_STEP && step6ShouldCelebrateRef.current}
         originX={burstOrigin.x}
         originY={burstOrigin.y}
+        burstKey={step6BurstKeyRef.current}
       />
 
       {/* Header Navigation (Steps 1-5) — fixed right slot prevents progress bar width snap */}
@@ -3111,7 +3285,9 @@ const ProfileCreation = () => {
                 paddingTop: insets.top + 14,
                 paddingBottom:
                   Math.max(insets.bottom + 16, 24) +
-                  (Platform.OS === "android" ? androidKeyboardHeight : 0),
+                  (Platform.OS === "android" && pendingUsernameConflict
+                    ? androidKeyboardHeight
+                    : 0),
               },
             ]}
             showsVerticalScrollIndicator={false}
@@ -3834,6 +4010,14 @@ const styles = StyleSheet.create({
     fontSize: 14.5,
     fontWeight: "800",
     fontVariant: ["tabular-nums"],
+  },
+  progressValueInput: {
+    paddingVertical: 0,
+    paddingHorizontal: 0,
+    margin: 0,
+    textAlign: "right",
+    includeFontPadding: false,
+    minWidth: 42,
   },
   progressBarTrack: {
     width: "100%",

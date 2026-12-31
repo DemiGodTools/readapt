@@ -128,8 +128,11 @@ export default function MainNavigation() {
       if (!isLoggedIn) {
         setInitialPage("Login");
       } else if (!loadingUser) {
-        // TODO(TEMP): Revert after onboarding testing
-        setInitialPage("ProfileCreation");
+        if (userHasCoreProfile(user)) {
+          setInitialPage("Tabs");
+        } else {
+          setInitialPage("ProfileCreation");
+        }
       }
       const timer = setTimeout(() => {
         flushPendingNotificationNavigation();

@@ -32,8 +32,11 @@ const SplashScreen = ({ route, navigation }: Props) => {
       if (!isLoggedIn) {
         navigation.replace("Login");
       } else if (!loadingUser) {
-        // TODO(TEMP): Revert after onboarding testing
-        navigation.replace("ProfileCreation", { initialStep: 0 });
+        if (userHasCoreProfile(user)) {
+          navigation.replace("Tabs");
+        } else {
+          navigation.replace("ProfileCreation", { initialStep: 0 });
+        }
       }
     }
   }, [isLoading, isLoggedIn, loadingUser, user, navigation]);
