@@ -108,12 +108,6 @@ import SmoothAudioSlider, {
   triggerTactileHaptic,
 } from "../../components/props/SmoothAudioSlider";
 import PlaybackButtons from "../../components/audio/PlaybackButtons";
-import {
-  DEFAULT_AUDIO_THEME,
-  extractAudioControlTheme,
-  resolveAudioControlTheme,
-  type AudioControlTheme,
-} from "../../lib/coverPalette";
 import ChapterDetailsPanel from "../../components/audio/ChapterDetailsPanel";
 import FullscreenAudioOverlay from "../../components/audio/FullscreenAudioOverlay";
 import ChapterActionBar from "../../components/reader-shared/ChapterActionBar";
@@ -130,6 +124,15 @@ const colors = {
   textGray: "#9ca3af",
   textWhite: "#ffffff",
   surfaceVariant: "rgba(255, 255, 255, 0.08)",
+};
+
+const isSignedAudioUrlExpired = (url?: string | null): boolean => {
+  if (!url || typeof url !== "string") return false;
+  const match = url.match(/[?&]exp=(\d+)/);
+  if (!match) return false;
+  const expMs = Number(match[1]);
+  if (!Number.isFinite(expMs)) return false;
+  return Date.now() + 60_000 >= expMs;
 };
 
 const { height: SCREEN_HEIGHT } = Dimensions.get("window");
@@ -249,7 +252,9 @@ const {
   const [showQnaComments, setShowQnaComments] = useState(false);
   const [isQnaLoading, setIsQnaLoading] = useState(false);
   const [seriesData, setSeriesData] = useState<ISeries | null>(null);
-  const [relatedStandaloneBooks, setRelatedStandaloneBooks] = useState<any[]>([]);
+  const [relatedStandaloneBooks, setRelatedStandaloneBooks] = useState<any[]>(
+    () => getCachedRelatedBooks(chapterId) || []
+  );
   const [isRelatedLoading, setIsRelatedLoading] = useState(false);
   const [resolvedChapterId, setResolvedChapterId] = useState<string>("");
   const [ownerSeriesLookup, setOwnerSeriesLookup] = useState<{
@@ -412,27 +417,6 @@ const {
   const activeBookId = getTrackId(book);
   const isCurrentBookTrack = Boolean(activeBookId && currentTrackId === activeBookId);
   const isPlaying = useAudioIsPlaying(activeBookId);
-  const [audioControlTheme, setAudioControlTheme] = useState<AudioControlTheme>(
-    () => resolveAudioControlTheme(book)
-  );
-
-  // Extract cover-based contrasting control theme asynchronously AFTER transition settles
-  // so native color sampling never competes with audio startup buffering on mount.
-  useEffect(() => {
-    const syncTheme = resolveAudioControlTheme(book);
-    setAudioControlTheme(syncTheme);
-    if (!isScreenSettled || !book?.cover || syncTheme.isDynamic) return;
-
-    let cancelled = false;
-    extractAudioControlTheme(book).then((theme) => {
-      if (!cancelled) {
-        setAudioControlTheme(theme ?? DEFAULT_AUDIO_THEME);
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [isScreenSettled, book?._id, book?.cover, (book as any)?.accentColor, (book as any)?.dominantColor]);
   const liveTrackDuration = useAudioDuration(activeBookId);
   const audioError = useAudioError(activeBookId);
 
@@ -736,7 +720,11 @@ const {
         matchingInit?.content?.media ||
         ""
     ).trim();
-    if (initPlayable) return;
+    const isInitStale =
+      !initPlayable ||
+      initPlayable.startsWith("file://") ||
+      isSignedAudioUrlExpired(initPlayable);
+    if (!isInitStale) return;
 
     const controller = new AbortController();
     api
@@ -1241,53 +1229,52 @@ const {
     (book as any)?.category?._id || (book as any)?.category || ""
   );
   useEffect(() => {
-    // Do not assume "standalone" until chapter metadata AND owning-series lookup have resolved.
-    if (
-      !relatedBookId ||
-      !hasRelatedBook ||
-      isRelatedSeriesBook ||
-      !hasResolvedChapterMeta
-    ) {
+    if (!relatedBookId || isRelatedSeriesBook) {
       setRelatedStandaloneBooks([]);
       setIsRelatedLoading(false);
       return;
     }
 
-    let isMounted = true;
     const cached = getCachedRelatedBooks(relatedBookId);
     if (cached && cached.length > 0) {
       setRelatedStandaloneBooks(cached);
       setIsRelatedLoading(false);
-    } else {
-      setRelatedStandaloneBooks([]);
+    }
+
+    if (!hasRelatedBook || !hasResolvedChapterMeta) {
+      if (!cached || cached.length === 0) {
+        setIsRelatedLoading(true);
+      }
+      return;
+    }
+
+    let isMounted = true;
+    if (!cached || cached.length === 0) {
       setIsRelatedLoading(true);
     }
 
-    const timer = setTimeout(() => {
-      resolveRelatedStandaloneBooks({
-        book: relatedBookRef.current,
-        accessToken,
-        isConnected,
-        onUpdate: (fresh) => {
-          if (isMounted && fresh.length > 0) {
-            setRelatedStandaloneBooks(fresh);
-            setIsRelatedLoading(false);
-          }
-        },
-      })
-        .then((items) => {
-          if (!isMounted) return;
-          if (items.length > 0) setRelatedStandaloneBooks(items);
+    resolveRelatedStandaloneBooks({
+      book: relatedBookRef.current,
+      accessToken,
+      isConnected,
+      onUpdate: (fresh) => {
+        if (isMounted && fresh.length > 0) {
+          setRelatedStandaloneBooks(fresh);
           setIsRelatedLoading(false);
-        })
-        .catch(() => {
-          if (isMounted) setIsRelatedLoading(false);
-        });
-    }, 60);
+        }
+      },
+    })
+      .then((items) => {
+        if (!isMounted) return;
+        if (items.length > 0) setRelatedStandaloneBooks(items);
+        setIsRelatedLoading(false);
+      })
+      .catch(() => {
+        if (isMounted) setIsRelatedLoading(false);
+      });
 
     return () => {
       isMounted = false;
-      clearTimeout(timer);
     };
   }, [
     relatedBookId,
@@ -1409,12 +1396,15 @@ const {
       updateRecentReads();
       (navigation as any).setParams({
         bookId: nextId,
+        seekTime: undefined,
         initialBookData: enrichedNext,
       });
       resetInfo();
       setBook(enrichedNext);
       const playableUrl = enrichedNext.streamUrl || enrichedNext.media || "";
-      if (playableUrl) {
+      if (playableUrl && !isSignedAudioUrlExpired(playableUrl)) {
+        lastAutoStartedBookIdRef.current = nextId;
+        lastHandledSeekKeyRef.current = `${nextId}:auto`;
         void playTrack({ ...enrichedNext, media: playableUrl }, 0);
       } else {
         pause();
@@ -1712,9 +1702,6 @@ const {
                   duration={durationSec}
                   onSeek={seekToSec}
                   disabled={!canSeek}
-                  minimumTrackTintColor={audioControlTheme.primary}
-                  maximumTrackTintColor={audioControlTheme.trackBg}
-                  thumbTintColor={audioControlTheme.thumb}
                   active={!showFullscreen}
                   toc={book?.toc}
                   seeking={isAudioSeeking}
@@ -1729,7 +1716,6 @@ const {
                 source={book}
                 canSeek={canSeek}
                 initialPositionSec={lastSavedPlayRef.current ?? 0}
-                theme={audioControlTheme}
               />
               {Boolean(audioError) && (
                 <Text
@@ -1793,7 +1779,7 @@ const {
           </View>
         </View>
 
-        {!isScreenSettled ? null : isFrameworkSeries ? (
+        {!isScreenSettled && relatedStandaloneBooks.length === 0 && !isSeriesContent ? null : isFrameworkSeries ? (
           <FrameworkLevelProgress
             currentChapter={book}
             seriesData={seriesData}
@@ -1865,14 +1851,17 @@ const {
                   } else {
                     navigation.setParams({
                       bookId: nextId,
+                      seekTime: undefined,
                       initialBookData: enrichedNextBook,
                     } as any);
                     resetInfo();
                     setBook(enrichedNextBook);
-                    // Only call playTrack immediately if a playable URL is already present;
+                    // Only call playTrack immediately if a fresh playable URL is already present;
                     // otherwise pause the previous track immediately so old audio never plays under the new chapter.
                     const playableUrl = enrichedNextBook.streamUrl || enrichedNextBook.media || "";
-                    if (playableUrl) {
+                    if (playableUrl && !isSignedAudioUrlExpired(playableUrl)) {
+                      lastAutoStartedBookIdRef.current = nextId;
+                      lastHandledSeekKeyRef.current = `${nextId}:auto`;
                       void playTrack({ ...enrichedNextBook, media: playableUrl }, 0);
                     } else {
                       pause();
@@ -1919,6 +1908,7 @@ const {
                     if (isAudio) {
                       navigation.setParams({
                         bookId: nextId,
+                        seekTime: undefined,
                         initialBookData: relBook,
                         isFramework: false,
                         seriesType: undefined,
@@ -1927,7 +1917,9 @@ const {
                       resetInfo();
                       setBook(relBook);
                       const playableUrl = relBook.streamUrl || relBook.media || "";
-                      if (playableUrl) {
+                      if (playableUrl && !isSignedAudioUrlExpired(playableUrl)) {
+                        lastAutoStartedBookIdRef.current = nextId;
+                        lastHandledSeekKeyRef.current = `${nextId}:auto`;
                         void playTrack(
                           {
                             ...relBook,

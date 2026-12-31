@@ -36,6 +36,7 @@ type Props = {
   learWidth?: number;
   fileSize?: string;
   series?: any;
+  category?: any;
 };
 
 type NavigationProp = NativeStackNavigationProp<RootStackParamList>;
@@ -82,6 +83,7 @@ const Contentprogress: React.FC<Props> = memo(
     learWidth,
     fileSize,
     series,
+    category,
   }) => {
     const navigation = useNavigation<NavigationProp>();
     const { user } = useUser();
@@ -176,6 +178,8 @@ const Contentprogress: React.FC<Props> = memo(
             media: media || undefined,
             duration: totalSec > 0 ? totalSec : undefined,
             total: totalSec > 0 ? totalSec : undefined,
+            ...(series !== undefined ? { series } : {}),
+            ...(category !== undefined ? { category } : {}),
           },
         });
       } else {
@@ -192,6 +196,8 @@ const Contentprogress: React.FC<Props> = memo(
             type: "pdf",
             media: media || undefined,
             total: resolvedTotalPages > 0 ? resolvedTotalPages : undefined,
+            ...(series !== undefined ? { series } : {}),
+            ...(category !== undefined ? { category } : {}),
           },
         });
       }

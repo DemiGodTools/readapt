@@ -162,7 +162,7 @@ const buildLocalPool = async (): Promise<{
   pool: any[];
   excluded: Set<string>;
 }> => {
-  if (poolCache && Date.now() - poolCache.at < 60 * 1000) {
+  if (poolCache && Date.now() - poolCache.at < 5 * 60 * 1000) {
     return poolCache;
   }
 
@@ -329,7 +329,7 @@ export const resolveRelatedStandaloneBooks = async ({
       if (catId) {
         try {
           const catRes = await api.get(`/chapter/by-category/${catId}?limit=12`, {
-            timeout: 8000,
+            timeout: 5000,
           });
           const payload = catRes?.data?.data;
           const freshList = Array.isArray(payload) ? payload : payload?.chapters;
@@ -341,7 +341,7 @@ export const resolveRelatedStandaloneBooks = async ({
 
       if (next.length < RELATED_COUNT && accessToken) {
         try {
-          const feedRes = await api.get("/feed", { timeout: 8000 });
+          const feedRes = await api.get("/feed", { timeout: 5000 });
           const payload = feedRes?.data?.data ?? feedRes?.data;
           if (payload) {
             const feedExcluded = new Set(excluded);

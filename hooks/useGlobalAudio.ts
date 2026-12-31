@@ -430,6 +430,15 @@ void ensureAudioSession();
 
 const isMongoChapterId = (id: string): boolean => /^[a-f\d]{24}$/i.test(id);
 
+const isSignedUrlExpired = (url?: string | null): boolean => {
+  if (!url || typeof url !== "string") return false;
+  const match = url.match(/[?&]exp=(\d+)/);
+  if (!match) return false;
+  const expMs = Number(match[1]);
+  if (!Number.isFinite(expMs)) return false;
+  return Date.now() + 60_000 >= expMs;
+};
+
 const isLikelyExpiredOrHttpStreamError = (errMsg: string): boolean =>
   /\b(403|401|forbidden|expired|unauthorized|response code:\s*40[13]|http\s*40[13]|bad http status|source error)\b/i.test(
     errMsg
@@ -970,7 +979,7 @@ const attachStatusListener = (player: AudioPlayer, trackId: string, loadToken: n
   stopReadinessWatchdog();
   const startedAt = Date.now();
   const isLocal = globalStatus.protocol === "local" || globalStatus.isCached;
-  const maxStallMs = isLocal ? 7000 : 22000;
+  const maxStallMs = isLocal ? 7000 : 12000;
 
   readinessWatchdogTimer = setInterval(() => {
     if (loadToken !== currentLoadToken || globalPlayer !== player || globalCurrentTrackId !== trackId) {
@@ -1040,7 +1049,7 @@ const playTrackInternal = async (track: IChapter, initialPositionSec = 0) => {
       : 0;
 
   const isStuckBuffering =
-    globalStatus.isBuffering && bufferingStartedAt > 0 && Date.now() - bufferingStartedAt > 12000;
+    globalStatus.isBuffering && bufferingStartedAt > 0 && Date.now() - bufferingStartedAt > 8000;
 
   // Already loaded cleanly on our single native player -> resume/seek directly
   if (
@@ -1165,6 +1174,19 @@ const playTrackInternal = async (track: IChapter, initialPositionSec = 0) => {
   }
 
   if (loadToken !== currentLoadToken) return;
+
+  // If a remote signed URL is already expired before starting ExoPlayer, refresh it
+  // immediately instead of letting ExoPlayer hang or fail with HTTP 403.
+  if (
+    !isCached &&
+    playbackUri.startsWith("http") &&
+    isSignedUrlExpired(playbackUri) &&
+    isMongoChapterId(trackId) &&
+    urlRefreshedToken !== loadToken
+  ) {
+    const refreshed = await tryRefreshStreamUrlAndResume(trackId, loadToken, safeInitialSec);
+    if (refreshed || loadToken !== currentLoadToken) return;
+  }
 
   try {
     const resolvedProtocol = detectStreamProtocol(playbackUri);

@@ -185,7 +185,9 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
   >({});
 
   // Related content state
-  const [relatedStandaloneBooks, setRelatedStandaloneBooks] = useState<any[]>([]);
+  const [relatedStandaloneBooks, setRelatedStandaloneBooks] = useState<any[]>(
+    () => getCachedRelatedBooks(activeChapterId) || []
+  );
   const [isRelatedLoading, setIsRelatedLoading] = useState(false);
   const [ownerSeriesLookup, setOwnerSeriesLookup] = useState<{
     chapterId: string;
@@ -544,12 +546,23 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
     userHasDraggedRef.current = false;
     currentScrollYRef.current = MORPH_DISTANCE;
     scrollY.setValue(MORPH_DISTANCE);
-    requestAnimationFrame(() => {
-      scrollRef.current?.scrollTo({ y: MORPH_DISTANCE, animated: false });
+    const rafId = requestAnimationFrame(() => {
+      if (!userHasDraggedRef.current && isLockedRef.current) {
+        scrollRef.current?.scrollTo({ y: MORPH_DISTANCE, animated: false });
+        scrollY.setValue(MORPH_DISTANCE);
+      }
     });
+    const alignTimerId = setTimeout(() => {
+      if (!userHasDraggedRef.current && isLockedRef.current) {
+        scrollRef.current?.scrollTo({ y: MORPH_DISTANCE, animated: false });
+        scrollY.setValue(MORPH_DISTANCE);
+      }
+    }, 80);
 
     const cleanupSession = startSessionLoad();
     return () => {
+      cancelAnimationFrame(rafId);
+      clearTimeout(alignTimerId);
       cleanupSession?.();
     };
   }, [activeChapterId]);
@@ -624,52 +637,52 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
   );
 
   useEffect(() => {
-    if (
-      !relatedBookId ||
-      !hasRelatedBook ||
-      isRelatedSeriesBook ||
-      !hasResolvedChapterMeta
-    ) {
+    if (!relatedBookId || isRelatedSeriesBook) {
       setRelatedStandaloneBooks([]);
       setIsRelatedLoading(false);
       return;
     }
 
-    let isMounted = true;
     const cached = getCachedRelatedBooks(relatedBookId);
     if (cached && cached.length > 0) {
       setRelatedStandaloneBooks(cached);
       setIsRelatedLoading(false);
-    } else {
-      setRelatedStandaloneBooks([]);
+    }
+
+    if (!hasRelatedBook || !hasResolvedChapterMeta) {
+      if (!cached || cached.length === 0) {
+        setIsRelatedLoading(true);
+      }
+      return;
+    }
+
+    let isMounted = true;
+    if (!cached || cached.length === 0) {
       setIsRelatedLoading(true);
     }
 
-    const timer = setTimeout(() => {
-      resolveRelatedStandaloneBooks({
-        book: relatedBookRef.current,
-        accessToken,
-        isConnected,
-        onUpdate: (fresh) => {
-          if (isMounted && fresh.length > 0) {
-            setRelatedStandaloneBooks(fresh);
-            setIsRelatedLoading(false);
-          }
-        },
-      })
-        .then((items) => {
-          if (!isMounted) return;
-          if (items.length > 0) setRelatedStandaloneBooks(items);
+    resolveRelatedStandaloneBooks({
+      book: relatedBookRef.current,
+      accessToken,
+      isConnected,
+      onUpdate: (fresh) => {
+        if (isMounted && fresh.length > 0) {
+          setRelatedStandaloneBooks(fresh);
           setIsRelatedLoading(false);
-        })
-        .catch(() => {
-          if (isMounted) setIsRelatedLoading(false);
-        });
-    }, 60);
+        }
+      },
+    })
+      .then((items) => {
+        if (!isMounted) return;
+        if (items.length > 0) setRelatedStandaloneBooks(items);
+        setIsRelatedLoading(false);
+      })
+      .catch(() => {
+        if (isMounted) setIsRelatedLoading(false);
+      });
 
     return () => {
       isMounted = false;
-      clearTimeout(timer);
     };
   }, [
     relatedBookId,
@@ -926,16 +939,21 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
     snapTo(MORPH_DISTANCE);
   }, [snapTo]);
 
-  const alignInitialCollapsedScroll = useCallback(() => {
-    if (userHasDraggedRef.current || !isLockedRef.current) return;
-    scrollRef.current?.scrollTo({ y: MORPH_DISTANCE, animated: false });
-    scrollY.setValue(MORPH_DISTANCE);
-    currentScrollYRef.current = MORPH_DISTANCE;
-    didInitScrollRef.current = true;
-  }, [scrollY]);
+  const alignInitialCollapsedScroll = useCallback(
+    (contentHeight?: number) => {
+      if (userHasDraggedRef.current || !isLockedRef.current) return;
+      scrollRef.current?.scrollTo({ y: MORPH_DISTANCE, animated: false });
+      scrollY.setValue(MORPH_DISTANCE);
+      currentScrollYRef.current = MORPH_DISTANCE;
+      if (typeof contentHeight === "number" && contentHeight > MORPH_DISTANCE + 40) {
+        didInitScrollRef.current = true;
+      }
+    },
+    [scrollY]
+  );
 
   const handleScrollLayout = useCallback(() => {
-    if (!didInitScrollRef.current) {
+    if (!userHasDraggedRef.current && isLockedRef.current) {
       alignInitialCollapsedScroll();
     }
   }, [alignInitialCollapsedScroll]);
@@ -943,7 +961,7 @@ const BookReaderScreen = ({ route, navigation }: Props) => {
   const handleScrollContentSizeChange = useCallback(
     (_w: number, h: number) => {
       if (!userHasDraggedRef.current && isLockedRef.current && h > MORPH_DISTANCE) {
-        alignInitialCollapsedScroll();
+        alignInitialCollapsedScroll(h);
       }
     },
     [alignInitialCollapsedScroll]

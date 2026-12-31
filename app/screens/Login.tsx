@@ -260,7 +260,7 @@ const Login = ({ navigation }: Props) => {
   useEffect(() => {
     if (!isLoading && isLoggedIn && !loadingUser && !isHandlingLoginRef.current) {
       if (user && !userHasCoreProfile(user)) {
-        navigation.replace("ProfileCreation", { initialStep: 1 });
+        navigation.replace("ProfileCreation", { initialStep: 0 });
       } else {
         navigation.replace("Tabs");
       }

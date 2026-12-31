@@ -26,7 +26,7 @@ export const RESERVED_USERNAMES = new Set([
 
 const usernameAvailabilityCache = new Map<
   string,
-  { available: boolean; message: string; ts: number }
+  { available: boolean; message: string; suggestions?: string[]; ts: number }
 >();
 
 export const getCachedUsernameResult = (username: string) => {
@@ -43,7 +43,8 @@ export const getCachedUsernameResult = (username: string) => {
 export const setCachedUsernameResult = (
   username: string,
   available: boolean,
-  message: string
+  message: string,
+  suggestions?: string[]
 ) => {
   const key = username.trim().toLowerCase();
   if (usernameAvailabilityCache.size >= USERNAME_CACHE_MAX) {
@@ -53,6 +54,9 @@ export const setCachedUsernameResult = (
   usernameAvailabilityCache.set(key, {
     available,
     message,
+    ...(Array.isArray(suggestions) && suggestions.length > 0
+      ? { suggestions }
+      : {}),
     ts: Date.now(),
   });
 };
@@ -168,7 +172,12 @@ export interface PendingProfilePayload {
 export type FlushProfileSyncResult =
   | { status: "empty" }
   | { status: "synced"; user?: Partial<IUser> }
-  | { status: "conflict_409"; message: string; username?: string }
+  | {
+      status: "conflict_409";
+      message: string;
+      username?: string;
+      suggestions?: string[];
+    }
   | { status: "error"; message: string; errorCode?: string };
 
 let memoryPendingPayload: PendingProfilePayload | null = null;
@@ -301,15 +310,36 @@ export const flushPendingProfileSync = async (
           const message =
             err?.response?.data?.message ||
             "This username is already taken. Please choose another.";
+          const suggestions: string[] = Array.isArray(
+            err?.response?.data?.suggestions
+          )
+            ? err.response.data.suggestions
+                .filter((s: unknown): s is string => typeof s === "string" && s.trim().length > 0)
+                .slice(0, 3)
+            : [];
           const conflictUsername = pending.username;
           if (conflictUsername) {
             invalidateUsernameCache(conflictUsername);
           }
-          // Only drop the conflicting core revision if it matches what failed
+          // Preserve all other pending fields (name, visibility, profession, bio, interests)
+          // and only clear the conflicting username so user edits are never lost.
           if (memoryPendingPayload && memoryPendingPayload.rev === targetRev) {
-            await clearPendingProfileSync();
+            const preserved: PendingProfilePayload = {
+              ...memoryPendingPayload,
+              username: undefined,
+            };
+            memoryPendingPayload = preserved;
+            await AsyncStorage.setItem(
+              PENDING_PROFILE_SYNC_KEY,
+              JSON.stringify(preserved)
+            ).catch(() => {});
           }
-          return { status: "conflict_409", message, username: conflictUsername };
+          return {
+            status: "conflict_409",
+            message,
+            username: conflictUsername,
+            suggestions,
+          };
         }
 
         return {
